@@ -12,7 +12,9 @@ import type { SessionContextSection } from './session-context-budget';
 import { collectArchitectureNotice } from './hook-protocol';
 import { resolveCapabilityOwnership } from '../../effects/state/resolve-effective-state';
 import { payloadString } from './hook-input';
-import { isSeatSessionSource, seatLaunchModel, seatResetIdentity } from '../../core/board/seat-reset';
+import { isSeatSessionSource, SEAT_ENV, seatLaunchModel, seatResetIdentity } from '../../core/board/seat-reset';
+import { agySeatBrief } from '../../core/board/seat-launch';
+import { LAUNCH_SEAT_IDS, SEAT_TOOLS, type SeatTool } from '../../core/board/seats-settings';
 import { recordSeatSession } from '../../effects/board/seat-reset';
 import { AGY_REVIEW_LAUNCH_ENV, recordAgyReviewSession } from '../../effects/board/agy-review-session';
 
@@ -30,7 +32,7 @@ function textResult(value: { readonly exitCode: number; readonly stdout: string;
     ...(value.exitCode === 0 && value.systemMessage ? { systemMessage: value.systemMessage } : {}),
     ...(diagnostics ? { diagnostics } : {}),
     ...(value.reason ? { reason: value.reason } : {}),
-    ...(value.exitCode === 0 && value.permission ? { permission: value.permission } : {}),
+    ...(value.permission && (value.exitCode === 0 || value.permission.decision === 'deny') ? { permission: value.permission } : {}),
   };
 }
 
@@ -55,18 +57,37 @@ function seatSessionDiagnostic(context: HookHandlerContext): string {
   const source = payloadString(context.payload, 'source');
   if (identity === null || !isSeatSessionSource(source) || transcriptPath === '') return '';
   try {
+    const host = context.identity.host;
     recordSeatSession(identity, { sessionId: context.identity.sessionId, transcriptPath, source,
-      host: context.identity.host === 'antigravity' ? 'antigravity' : context.identity.host === 'pi' ? 'pi' : 'claude', ...seatLaunchModel(context.env) }, context.now);
+      host: host === 'antigravity' || host === 'pi' ? host : 'claude', ...seatLaunchModel(context.env) }, context.now);
     return '';
   } catch (error) {
     return `repo-harness: seat session not recorded: ${(error as Error).message}\n`;
   }
 }
 
+function antigravitySeatBrief(context: HookHandlerContext): SessionContextSection | null {
+  const seatValue = context.env[SEAT_ENV];
+  const toolList = context.env.REPO_HARNESS_SEAT_TOOLS;
+  if (context.identity.host !== 'antigravity' || seatValue === undefined || toolList === undefined) return null;
+  const seat = LAUNCH_SEAT_IDS.find(value => value === seatValue);
+  const tools = toolList.split(',');
+  const section = { id: 'agy-seat-brief', priority: 1, mandatory: true, source: 'rh seats argv' };
+  if (seat === undefined) return { ...section, content: '[SeatBrief] Invalid REPO_HARNESS_SEAT. Start the seat with rh seats launch.' };
+  if (!tools.every((tool): tool is SeatTool => SEAT_TOOLS.includes(tool as SeatTool))) {
+    return { ...section, content: '[SeatBrief] Invalid REPO_HARNESS_SEAT_TOOLS. Start the seat with rh seats launch.' };
+  }
+  return { ...section, content: agySeatBrief(seat, {
+    runtime: 'agy', advisor_model: null, ...seatLaunchModel(context.env), tools, fleet: [],
+  }) };
+}
+
 function runSessionContext(context: HookHandlerContext): HookHandlerResult {
   const seatDiagnostic = seatSessionDiagnostic(context);
   const resolution = context.collector.getEffectiveState();
   const sections: SessionContextSection[] = [...buildSessionStartSections(resolution), EDIT_GUARD_SCOPE_SECTION];
+  const seatBrief = antigravitySeatBrief(context);
+  if (seatBrief) sections.push(seatBrief);
   const notice = resolution.ok ? collectArchitectureNotice(context.repoRoot, () => resolution.state.capability_ownership, { env: context.env }, 'session-start') : {};
   if (notice.content) sections.push({ id: 'architecture-debt', priority: 2, mandatory: true, content: notice.content, source: 'rh arch debt --json', systemMessage: notice.systemMessage });
   const systemMessage = sections.map((section) => section.systemMessage).filter(Boolean).join('\n');

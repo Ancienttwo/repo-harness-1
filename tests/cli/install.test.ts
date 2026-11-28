@@ -139,7 +139,9 @@ test.skipIf(process.platform === 'win32')('Antigravity install --report-language
     expect(install.status, install.stdout + install.stderr).toBe(0);
     const hookMember = JSON.parse(fs.readFileSync(hooks, 'utf8'))['repo-harness'];
     expect(hookMember?.enabled).not.toBe(false);
-    expect(Array.isArray(hookMember?.PreToolUse)).toBe(true);
+    expect(hookMember.PreToolUse).toContainEqual({
+      matcher: 'ask_question', hooks: [{ type: 'command', command: expect.stringMatching(/ PreToolUse --route question$/), timeout: 30 }],
+    });
     expect(hookMember.PreInvocation).toEqual([{ type: 'command', command: expect.stringMatching(/ UserPromptSubmit --route inbox$/), timeout: 30 }]);
     const rulesContent = fs.readFileSync(rules, 'utf8');
     expect(rulesContent).toContain('# My Antigravity Notes\n\nKeep personal rules.');
@@ -265,7 +267,11 @@ test.skipIf(process.platform === 'win32')('Antigravity skills planner, doctor, C
     expect(hasRecordedAntigravityState(env, true)).toBe(false);
     expect(configureAntigravityCodegraphStep(home, env)).toBeUndefined();
     expect(checkAntigravitySkills(env)).toMatchObject({ id: 'antigravity-skills', status: 'na' });
-    const noopUpdate = antigravityCli(home, ['update', '--target', 'antigravity', '--no-cli']);
+    const args = ['update', '--target', 'antigravity', '--no-cli'];
+    const noopPreview = antigravityCli(home, [...args, '--dry-run', '--json']);
+    expect(noopPreview.status, noopPreview.stdout + noopPreview.stderr).toBe(0);
+    expect(JSON.parse(noopPreview.stdout).host_config.items).toEqual([]);
+    const noopUpdate = antigravityCli(home, args);
     expect(noopUpdate.status, noopUpdate.stdout + noopUpdate.stderr).toBe(0);
     expect(fs.existsSync(path.join(home, '.gemini', 'config', 'hooks.json'))).toBe(false);
     expect(fs.existsSync(agentFile)).toBe(true);
@@ -276,7 +282,7 @@ test.skipIf(process.platform === 'win32')('Antigravity skills planner, doctor, C
     const updateDry = antigravityCli(home, ['update', '--target', 'antigravity', '--no-cli', '--dry-run', '--json']);
     expect(updateDry.status, updateDry.stderr).toBe(0);
     expect(JSON.parse(updateDry.stdout).host_config.items.some((item: { path: string }) => item.path === agentFile || item.path === agentDir)).toBe(false);
-    const update = antigravityCli(home, ['update', '--target', 'antigravity', '--no-cli']);
+    const update = antigravityCli(home, args);
     expect(update.status, update.stdout + update.stderr).toBe(0);
     expect(fs.readFileSync(agentFile, 'utf8')).toBe(agentContent);
     expect(readLedger(hostConfigPaths(env)).paths[agentFile]).toBeDefined();

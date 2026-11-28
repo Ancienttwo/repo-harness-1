@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,16 +9,19 @@ import { isRecord } from '../../../core/evidence/is-record';
 import { jsonFragment, jsonFragmentValue } from '../../../core/host-config/json-fragment';
 import { shellQuote } from '../../../core/shell-quote';
 import { facadesForSelection, hostSkillPlacements, parseSkillSurfaceCatalog } from '../../../core/skill-surface/catalog';
+import type { HostConfigLedger } from '../../../core/host-config/types';
 import type { PluginId, SurfaceOwner } from '../../../core/skill-surface/plugin-manifest';
 import {
   ANTIGRAVITY_HOOK_SELECTOR,
   AntigravityHooksPathError,
+  antigravityAgentsDirHostPath,
   antigravityGlobalRulesHostPath,
   antigravityGlobalRulesPath,
   antigravityHooksPath,
   antigravityHostPath,
   antigravitySkillsDirHostPath,
   checkAntigravityPath,
+  checkAntigravityRecordPath,
   decode,
   openHostConfigGate,
   ownsPathEntry,
@@ -26,9 +29,11 @@ import {
   resolveUserConfigFile,
   type HostConfigFileChange,
   type HostConfigPathWrite,
+  type HostConfigRevertEntry,
 } from '../../../effects/host-config/gate';
-import { antigravityDirMatches, partitionPathRecords, pathRecordKey } from '../../../effects/host-config/path-records';
+import { antigravityDirMatches, partitionPathRecords, pathRecordKey, type PathRecords } from '../../../effects/host-config/path-records';
 import { hostConfigPaths, observeFile, readLedger, readProjectedLedger } from '../../../effects/host-config/store';
+import { observeEntryIdentity } from '../../../effects/host-config/whole-path';
 import { antigravitySkillRoot } from '../../../effects/host-skill-roots';
 import { requireHome } from '../../../effects/repo-harness-home';
 import { ANTIGRAVITY_GUARD_DENIAL, antigravityHookMatcher } from '../../hook/host-adapter';
@@ -40,7 +45,7 @@ import {
   inspectGlobalContext,
   preflightGlobalContextRefresh,
 } from '../global-context';
-import { defaultPluginSelection, readInstallState } from '../install-profile';
+import { antigravitySeatAgentRecords, defaultPluginSelection, readInstallState, unrecordedAntigravitySeatAgents } from '../install-profile';
 import { installStatePendingMigration, planInstallStateMigration } from '../install-state-migration';
 import { enabledPlugins } from '../install-state';
 import { buildAntigravityHooks } from '../managed-entries';
@@ -536,6 +541,81 @@ export function planAntigravitySkills(
   }
 
   return { projections, writes, retiredKeys, actions, refusals: plannedWrites.refusals };
+}
+
+interface SeatAgentRetirementPlan {
+  readonly records: PathRecords;
+  readonly files: readonly HostConfigRevertEntry[];
+  readonly directories: readonly { path: string; action: 'prune' | 'release_absent' | 'release_changed' | 'kept'; reason: string }[];
+  readonly preserved: readonly { path: string; reason: string; blocked: boolean }[];
+  readonly rootBlocked: boolean;
+}
+
+export function planAntigravitySeatAgentRetirement(
+  env: NodeJS.ProcessEnv,
+  ledger: HostConfigLedger,
+  pathRecords: PathRecords = ledger.paths,
+): SeatAgentRetirementPlan {
+  const paths = hostConfigPaths(env);
+  const agentsDir = antigravityAgentsDirHostPath(env, paths);
+  const records = antigravitySeatAgentRecords(agentsDir, pathRecords);
+  const files: HostConfigRevertEntry[] = [];
+  const directories: SeatAgentRetirementPlan['directories'][number][] = [];
+  const preserved: SeatAgentRetirementPlan['preserved'][number][] = [];
+  try { checkAntigravityPath(agentsDir, 'directory'); }
+  catch (error) {
+    if (!(error instanceof AntigravityHooksPathError)) throw error;
+    const rootBlocked = Object.keys(records).length > 0;
+    preserved.push({ path: agentsDir, reason: error.message, blocked: rootBlocked });
+    return { records, files, directories, preserved, rootBlocked };
+  }
+  for (const path of unrecordedAntigravitySeatAgents(agentsDir, records)) {
+    preserved.push({ path, reason: 'no removable core ownership record for this seat agent', blocked: false });
+  }
+
+  const gone = new Set<string>();
+  const parents = new Set<string>();
+  for (const [path, record] of Object.entries(records)) {
+    try { checkAntigravityRecordPath(path, env, paths); }
+    catch (error) {
+      if (!(error instanceof AntigravityHooksPathError)) throw error;
+      preserved.push({ path, reason: error.message, blocked: true });
+      continue;
+    }
+    const entry = planPathRevertEntry(paths, path, record);
+    files.push(entry);
+    if (entry.action === 'kept_edited') continue;
+    gone.add(path);
+    parents.add(dirname(path));
+    parents.add(agentsDir);
+  }
+
+  // A parent is empty after retirement only if every entry is already absent or goes in this plan.
+  for (const path of [...ledger.directories].sort((a, b) => b.length - a.length)) {
+    if (![...parents].some(parent => antigravityDirMatches(parent, path))) continue;
+    const current = observeEntryIdentity(path);
+    const expected = ledger.directory_identities?.[path];
+    if (current === null) {
+      directories.push({ path, action: 'release_absent', reason: 'directory already absent; its ownership record goes' });
+    } else if (expected === undefined || current !== expected) {
+      directories.push({ path, action: 'release_changed', reason: 'directory identity changed or is unproved; directory kept and its ownership record goes' });
+    } else if (readdirSync(path).some(name => !gone.has(join(path, name)))) {
+      directories.push({ path, action: 'kept', reason: 'directory holds other entries; kept' });
+    } else {
+      directories.push({ path, action: 'prune', reason: 'empty owned directory; removed after commit' });
+      gone.add(path);
+    }
+  }
+  return { records, files, directories, preserved, rootBlocked: false };
+}
+
+/** Apply the file operations inside the transaction. Run the returned cleanup after commit. */
+export function applyAntigravitySeatAgentRetirement(plan: SeatAgentRetirementPlan, env: NodeJS.ProcessEnv, transaction: string): () => void {
+  const gate = openHostConfigGate({ env });
+  const reverts = plan.files.filter(entry => entry.action !== 'kept_edited');
+  if (reverts.length) gate.revertPaths(reverts.map(entry => entry.path), { transaction, expected: reverts });
+  const directories = plan.directories.filter(entry => entry.action !== 'kept').map(entry => entry.path);
+  return () => gate.cleanupAntigravityAgentDirectories(directories);
 }
 
 export const antigravityTarget: AgentTarget<'antigravity'> = {
