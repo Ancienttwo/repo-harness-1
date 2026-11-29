@@ -3,7 +3,7 @@
 ## Release scope
 
 - Release date is 2026-11-29 (amends the 2026-11-28 prep from `#3666` before publication; no `v0.38.1` tag or npm package exists yet). The release includes `repo-harness` and `repo-harness-operator-web`.
-- The parent release is 0.38.0, tagged `v0.38.0` at `08e0d594f5de2b659359872fce10e3d223cc89a3`. The base source is `b053ad9d65d49723f72aa74f321d6e3bacc3d396` (before this amend/reset PR and the follow-up `0.38.1` cut PR). The range `v0.38.0..b053ad9d6` has 22 commits. Each commit below was read back from Git on 2026-11-29 and its PR number came from the commit's associated pull request.
+- The parent release is 0.38.0, tagged `v0.38.0` at `08e0d594f5de2b659359872fce10e3d223cc89a3`. The base source is `daeb4c36fe2c848f72463443dbef00d49ea30a68`. The range `v0.38.0..daeb4c36f` has 23 commits. Each commit below was read back from Git on 2026-11-29 and its PR number came from the commit's associated pull request.
 
 | PR | Commit | Change |
 |---|---|---|
@@ -29,6 +29,7 @@
 | [#3695](https://github.com/aimpact-inc/repo-harness/pull/3695) | `33fb34a3b` | Reset superseded `#3666` 0.38.1 version stamps before release cut (`#3665`) |
 | [#3696](https://github.com/aimpact-inc/repo-harness/pull/3696) | `c9f088f93` | Prior 0.38.1 release cut superseded by `#3694` hold (`#3665`) |
 | [#3697](https://github.com/aimpact-inc/repo-harness/pull/3697) | `b053ad9d6` | Prioritize native `agy` defaults for Antigravity seats and `council` Carbon, and enforce Antigravity Hosts enablement across `runDispatch`, `rh quota`, and `rh seats council --dry-run` (`#3694`) |
+| [#3699](https://github.com/aimpact-inc/repo-harness/pull/3699) | `daeb4c36f` | Amend `0.38.1` CHANGELOG and filing for `#3694` and `#3678`, consume `3694.changed.md`, and reset superseded `0.38.1` version stamps before final cut (`#3665`) |
 
 This prep PR changes no architecture document or product code. `docs/architecture/modules/**` and `docs/architecture/archimap.html` reflect `#3688` (`6d4d4dab8`), and any follow-up projection stays with the rolling `archctx/projection` PR.
 
@@ -45,14 +46,14 @@ This prep PR changes no architecture document or product code. `docs/architectur
 
 ## Verification
 
-The amended prep branch starts at `b053ad9d6`. Verification commands below are recorded on 2026-11-29 (macOS arm64, Bun 1.4.3).
+The amended prep branch `release/0.38.1-recut` starts at `daeb4c36f`. Verification commands below are recorded on 2026-11-29 (macOS arm64, Bun 1.4.3).
 
 | Command | Result |
 |---|---|
 | `bun run check:type` | pass (exit 0) |
 | `bun run check:reference-configs` | pass (`projection OK: 22 docs`) |
 | `bun scripts/check-changelog-released-sections.ts --base origin/main` | pass (135 released sections keep their bytes; 0.38.1 holds no tag) |
-| `bun scripts/check-skill-version.ts` | pass |
+| `bun scripts/check-skill-version.ts` | pass (`repo-harness=0.38.1, template=0.38.1`) |
 | `bun scripts/check-archimap-links.ts` | pass (`{"dead":[],"missing":[]}`) |
 | `bun scripts/check-released-managed-values.ts` | pass (`assets/released-managed-values.v1.json matches 110 release tags`) |
 | `bash scripts/check-context-files.sh` | pass (`[ContextScan] SAFE`) |
@@ -61,7 +62,13 @@ The amended prep branch starts at `b053ad9d6`. Verification commands below are r
 
 ## Acceptance environment
 
-The upgrade rehearsal for the post-`#3694` cut runs on the follow-up `0.38.1` cut branch (superseding the prior `24ffdcfbd7a75a4ee6b602f40d3b9afecc174230` rehearsal run https://github.com/aimpact-inc/repo-harness/actions/runs/46180969380).
+The upgrade rehearsal passed for the post-`#3694` release set. Run: https://github.com/aimpact-inc/repo-harness/actions/runs/46220238023 (`probe.yml`, lane `release-rehearsal`, `ubuntu-latest`, ref `release/0.38.1-recut` at `7b56240ba07777f3e98f5ee68ab1180b00477d9e`, conclusion `success`, superseding the pre-`#3694` rehearsal run `46180969380`). The job log holds these lines:
+
+- `[probe] head 7b56240ba07777f3e98f5ee68ab1180b00477d9e`
+- `[rehearsal] parent 0.38.0 -> candidate 0.38.1 (archctx pin 0.18.5)`
+- `[rehearsal] OK: 0.38.0 -> 0.38.1`
+- `TARBALL SERVED repo-harness 0.38.1`
+- `TARBALL SERVED repo-harness-operator-web 0.38.1`
 
 Additional host-specific evidence recorded on the merged issues:
 
