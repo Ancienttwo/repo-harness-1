@@ -17,7 +17,8 @@ import { DEFAULT_SEATS_CONFIG, MODEL_FAMILY_LABELS, NATIVE_SEATS_PRESET, ROUTING
 import { SEAT_POOL_STALE_MS, buildSeatPool, emptySeatPoolProbe } from '../../src/core/board/seat-pool';
 import { fetchSeatsSettings } from '../../src/operator-web/seats';
 import { readSeatsSettings, seatsSettingsWriteRoute, SEATS_CONFIGURATION_FAILURES } from '../../src/effects/operator/seats-settings-route';
-import { applySeatsSettings, readSeatsConfiguration } from '../../src/effects/board/seats-configuration';
+import { applySeatsSettings, probeAgySeat, readSeatsConfiguration, resolveAgyInstallation } from '../../src/effects/board/seats-configuration';
+import { agyProbeEnv, readAgyCatalogOffThread } from '../../src/effects/board/seats-catalog';
 import { buildSeatLaunch } from '../../src/core/board/seat-launch';
 import { migrateSeatsConfiguration } from '../../src/effects/board/seats-migration';
 import { buildQuotaReport, OPERATOR_QUOTA_PATH, unknownQuotaReading } from '../../src/core/board/quota';
@@ -608,6 +609,12 @@ function installAgy(home: string, catalog: AgyCatalogFixture, release?: string):
   writeFileSync(join(bin, 'agy'), `#!${process.execPath}\n${agyCatalogScript(catalog, undefined, undefined, release)}`, { mode: 0o755 });
 }
 
+/** The routing and session values that a probe forwards, and the variables that must stay out across the whole list. */
+const PROBE_ROUTED = ['HTTP_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'HTTPS_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'AGY_LLM_GATEWAY_URL', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+  'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] as const;
+const PROBE_CREDENTIALS = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_LLM_GATEWAY_API_KEY'] as const;
+
 async function seats(harness: Harness): Promise<ReturnType<typeof decodeSeatsSettings>> {
   const response = await fetch(`${harness.server.url}/api/v1/settings/seats`);
   expect(response.status).toBe(200);
@@ -1165,6 +1172,93 @@ describe('seat settings routes', () => {
     const read = await pending;
     expect(read.status).toBe(200);
     expect(decodeSeatsSettings(await read.json()).ranges.agy_models).toContainEqual({ id: 'gemini-4-hydrogen', efforts: ['high'] });
+  });
+
+  test('a catalog probe forces the auto-updater off and forwards only credential-free session values', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'repo-harness-agy-probe-env-'));
+    /** One stub that records its own environment, and the three real reads that reach it. */
+    const observe = async (name: string, shell: Readonly<Record<string, string>>): Promise<{ update: string | null; routed: [string, string][]; credentials: string[] }[]> => {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      const record = join(dir, 'observed.jsonl');
+      const agy = join(dir, 'agy');
+      writeFileSync(agy, `#!${process.execPath}
+require('node:fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify({
+  update: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
+  routed: ${JSON.stringify(PROBE_ROUTED)}.flatMap(entry => process.env[entry] === undefined ? [] : [[entry, process.env[entry]]]),
+  credentials: ${JSON.stringify(PROBE_CREDENTIALS)}.filter(entry => process.env[entry] !== undefined),
+}) + '\\n');
+${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 0o755 });
+      const env = { HOME: dir, PATH: process.env.PATH ?? '', OAR_ANTIGRAVITY_BIN: agy, AGY_CLI_DISABLE_AUTO_UPDATE: 'false', ...shell };
+      // The worker thread, the catalog child, and OAR's own installation read each reach the same stub.
+      expect((await readAgyCatalogOffThread(env)).kind).toBe('available');
+      expect((await resolveAgyInstallation(env)).kind).toBe('available');
+      expect(probeAgySeat(env).kind).toBe('available');
+      return readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    };
+    try {
+      const clean = {
+        HTTP_PROXY: 'http://proxy.example:3128', https_proxy: 'socks5://proxy.example:1080', ALL_PROXY: 'socks5h://proxy.example:1080',
+        NO_PROXY: 'localhost,127.0.0.1,.example', NODE_EXTRA_CA_CERTS: join(root, 'ca.pem'), SSL_CERT_FILE: join(root, 'ca.pem'),
+        AGY_LLM_GATEWAY_URL: 'https://gateway.example:8443', XDG_CONFIG_HOME: join(root, 'config'),
+        XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'), XDG_CACHE_HOME: join(root, 'cache'),
+        XDG_RUNTIME_DIR: join(root, 'run'), DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(root, 'bus')}`,
+      };
+      const forwarded = await observe('clean', clean);
+      expect(forwarded.length).toBeGreaterThan(1);
+      for (const row of forwarded) {
+        expect(row.update).toBe('true');
+        expect(row.credentials).toEqual([]);
+        expect(Object.fromEntries(row.routed)).toEqual(clean);
+      }
+      const refused = await observe('credentialed', {
+        http_proxy: 'http://user:pass@proxy.example:3128', HTTPS_PROXY: 'https://user:pass@proxy.example:8443',
+        all_proxy: 'http://proxy.example:1080?token=secret', no_proxy: 'proxy.example?token=secret',
+        AGY_LLM_GATEWAY_URL: 'https://gateway.example/v1?token=secret',
+        GEMINI_API_KEY: 'synthetic-gemini', GOOGLE_API_KEY: 'synthetic-google', AGY_LLM_GATEWAY_API_KEY: 'synthetic-gateway',
+      });
+      expect(refused.length).toBeGreaterThan(1);
+      for (const row of refused) {
+        expect(row.update).toBe('true');
+        expect(row.routed).toEqual([]);
+        expect(row.credentials).toEqual([]);
+      }
+      // A bypass list that spaces its entries still holds: dropping it would send an internal host through the proxy.
+      const spaced = await observe('no-proxy-spaces', {
+        HTTPS_PROXY: 'http://proxy.example:3128', NO_PROXY: 'localhost, .googleapis.com', no_proxy: 'localhost, .corp.example',
+      });
+      expect(spaced.length).toBeGreaterThan(1);
+      for (const row of spaced) {
+        expect(row.update).toBe('true');
+        expect(Object.fromEntries(row.routed)).toEqual({
+          HTTPS_PROXY: 'http://proxy.example:3128', NO_PROXY: 'localhost,.googleapis.com', no_proxy: 'localhost,.corp.example',
+        });
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test.each([
+    ['NO_PROXY with spaces around its entries', { NO_PROXY: 'localhost, .googleapis.com' }, { NO_PROXY: 'localhost,.googleapis.com' }],
+    ['no_proxy with spaces around its entries', { no_proxy: 'localhost, .corp.example' }, { no_proxy: 'localhost,.corp.example' }],
+    ['NO_PROXY with internal whitespace', { NO_PROXY: 'local host' }, {}],
+    ['NO_PROXY with whitespace and commas only', { NO_PROXY: ' , ' }, {}],
+    ['NO_PROXY with a control character', { NO_PROXY: 'localhost,\n.corp' }, {}],
+    ['NO_PROXY with a user marker', { NO_PROXY: 'localhost,@corp' }, {}],
+    ['NO_PROXY with a query marker', { NO_PROXY: 'localhost,?token' }, {}],
+    ['NO_PROXY with a fragment marker', { NO_PROXY: 'localhost,#corp' }, {}],
+    ['a proxy URL with a trailing newline', { HTTPS_PROXY: 'http://proxy.example:3128\n' }, {}],
+    ['a proxy URL with an empty query', { HTTPS_PROXY: 'http://proxy.example:3128?' }, {}],
+    ['a proxy URL with an empty fragment', { HTTPS_PROXY: 'http://proxy.example:3128#' }, {}],
+    ['a hostless SOCKS URL', { ALL_PROXY: 'socks5://' }, {}],
+    ['a proxy URL with an empty user', { http_proxy: 'http://@proxy.example:3128' }, {}],
+    ['a gateway path normalized to the root', { AGY_LLM_GATEWAY_URL: 'https://gateway.example/tenant/../' }, {}],
+    ['an origin-only gateway on its default port', { AGY_LLM_GATEWAY_URL: 'https://gateway.example:443/' }, { AGY_LLM_GATEWAY_URL: 'https://gateway.example:443/' }],
+    ['a proxy URL with a path', { HTTP_PROXY: 'http://proxy.example:3128/some/path' }, { HTTP_PROXY: 'http://proxy.example:3128/some/path' }],
+    ['a CA path with a control character', { NODE_EXTRA_CA_CERTS: '/tmp/ca.pem\n' }, {}],
+    ['a CA path with an ASCII space', { NODE_EXTRA_CA_CERTS: '/tmp/My Certs/ca.pem' }, { NODE_EXTRA_CA_CERTS: '/tmp/My Certs/ca.pem' }],
+  ] as const)('agyProbeEnv admits %s only as a credential-free value', (label, shell, expected) => {
+    const probe = agyProbeEnv({ ...shell });
+    expect(Object.fromEntries(Object.keys(shell).flatMap(name => probe[name] === undefined ? [] : [[name, probe[name]]])), label).toEqual(expected);
   });
 
   test('an unreadable agy catalog keeps a stored agy effort, refuses a changed one and accepts the Default', async () => {
