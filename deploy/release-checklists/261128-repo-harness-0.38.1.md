@@ -3,7 +3,7 @@
 ## Release scope
 
 - Release date is 2026-11-29 (amends the 2026-11-28 prep from `#3666` before publication; no `v0.38.1` tag or npm package exists yet). The release includes `repo-harness` and `repo-harness-operator-web`.
-- The parent release is 0.38.0, tagged `v0.38.0` at `08e0d594f5de2b659359872fce10e3d223cc89a3`. The base source is `17dabb71b34a620cba364913b8d9e449ef990239`. The range `v0.38.0..17dabb71b` has 29 commits. Each commit below was read back from Git on 2026-11-29 and its PR number came from the commit's associated pull request.
+- The parent release is 0.38.0, tagged `v0.38.0` at `08e0d594f5de2b659359872fce10e3d223cc89a3`. The base source is `e4858a8d5c521efcfa4a28a853482dd3dc572920`. The range `v0.38.0..e4858a8d5` has 30 commits. Each commit below was read back from Git on 2026-11-29 and its PR number came from the commit's associated pull request.
 
 | PR | Commit | Change |
 |---|---|---|
@@ -36,6 +36,7 @@
 | [#3710](https://github.com/aimpact-inc/repo-harness/pull/3710) | `6792bb787` | Enforce `AGY_CLI_DISABLE_AUTO_UPDATE=true` and strip API-key env vars in Setup `agent-runtime-probe.ts` (`#3706`) |
 | [#3708](https://github.com/aimpact-inc/repo-harness/pull/3708) | `64e94060f` | Retire `agy -p /usage` polling, `agy_saving_below_remaining` (`rh update` migration), `agyReserved`, and Carbon advisor auto-downgrade; exempt `unavailable` accounts from auto-pilot unknown-quota blocking (`#3702`) |
 | [#3711](https://github.com/aimpact-inc/repo-harness/pull/3711) | `17dabb71b` | Pin `AGY_DISABLE_AUTO_UPDATE_ENV=true` on Board native `agy` launches and probes, keep API keys stripped, and forward value-validated credential-free routing env in `agyProbeEnv` (`#3705`) |
+| [#3712](https://github.com/aimpact-inc/repo-harness/pull/3712) | `e4858a8d5` | Amend `0.38.1` CHANGELOG and filing for `#3701` (`#3702`–`#3706`) and reset superseded `0.38.1` version stamps before final cut (`#3665`) |
 
 This prep PR changes no architecture document or product code. `docs/architecture/modules/**` and `docs/architecture/archimap.html` reflect `#3688` (`6d4d4dab8`), and any follow-up projection stays with the rolling `archctx/projection` PR.
 
@@ -52,14 +53,14 @@ This prep PR changes no architecture document or product code. `docs/architectur
 
 ## Verification
 
-The amended prep branch `chore/3665-amend-0-38-1-for-3701` starts at `17dabb71b`. Verification commands below are recorded on 2026-11-29 (macOS arm64, Bun 1.4.3).
+The cut branch `release/0.38.1-recut-3701` starts at `e4858a8d5`. Verification commands below are recorded on 2026-11-29 (macOS arm64, Bun 1.4.3).
 
 | Command | Result |
 |---|---|
 | `bun run check:type` | pass (exit 0) |
 | `bun run check:reference-configs` | pass (`projection OK: 22 docs`) |
 | `bun scripts/check-changelog-released-sections.ts --base origin/main` | pass (135 released sections keep their bytes; 0.38.1 holds no tag) |
-| `bun scripts/check-skill-version.ts` | pass (`repo-harness=0.38.0, template=0.38.0` on stamp-reset PR before final `0.38.1` cut) |
+| `bun scripts/check-skill-version.ts` | pass (`repo-harness=0.38.1, template=0.38.1`) |
 | `bun scripts/check-archimap-links.ts` | pass (`{"dead":[],"missing":[]}`) |
 | `bun scripts/check-released-managed-values.ts` | pass (`assets/released-managed-values.v1.json matches 110 release tags`) |
 | `bash scripts/check-context-files.sh` | pass (`[ContextScan] SAFE`) |
@@ -68,9 +69,9 @@ The amended prep branch `chore/3665-amend-0-38-1-for-3701` starts at `17dabb71b`
 
 ## Acceptance environment
 
-The prior upgrade rehearsal passed for the pre-`#3701` release set (`#3700`, ref `release/0.38.1-recut` at `7b56240ba07777f3e98f5ee68ab1180b00477d9e`, run https://github.com/aimpact-inc/repo-harness/actions/runs/46220238023, superseding pre-`#3694` run `46180969380`). A fresh post-`#3701` `release-rehearsal` runs on the follow-up `0.38.1` cut PR (`release/0.38.1-recut-3701`). The prior job log holds these lines:
+The upgrade rehearsal passed for the post-`#3701` release set (`release/0.38.1-recut-3701` at `3da1e37a62ee9930717e5d0a300fee17ebc9c719`, run https://github.com/aimpact-inc/repo-harness/actions/runs/46237369408, `probe.yml`, lane `release-rehearsal`, `ubuntu-latest`, conclusion `success`, superseding pre-`#3701` run `46220238023` and pre-`#3694` run `46180969380`). The job log holds these lines:
 
-- `[probe] head 7b56240ba07777f3e98f5ee68ab1180b00477d9e`
+- `[probe] head 3da1e37a62ee9930717e5d0a300fee17ebc9c719`
 - `[rehearsal] parent 0.38.0 -> candidate 0.38.1 (archctx pin 0.18.5)`
 - `[rehearsal] OK: 0.38.0 -> 0.38.1`
 - `TARBALL SERVED repo-harness 0.38.1`
