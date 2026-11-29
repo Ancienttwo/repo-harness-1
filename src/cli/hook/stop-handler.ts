@@ -39,8 +39,24 @@ export interface StopHandlerResult {
  * the turn: the next Stop publishes again from the same ledger.
  */
 export function runStopHandler(opts: StopHandlerInput): StopHandlerResult {
-  const repoRoot = opts.collector.getRepoRoot();
   const env = opts.env ?? process.env;
+  if (opts.identity.host === 'antigravity') {
+    if (payloadValue(opts.payload, 'fully_idle') === false) {
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    if (payloadValue(opts.payload, 'termination_reason') === 'ERROR') {
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    const parentConversationId = payloadString(opts.payload, 'parent_conversation_id');
+    const rootConversationId = payloadString(opts.payload, 'root_conversation_id');
+    if (
+      parentConversationId !== ''
+      || (rootConversationId !== '' && rootConversationId !== payloadString(opts.payload, 'session_id'))
+    ) {
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+  }
+  const repoRoot = opts.collector.getRepoRoot();
   const dependencies = opts.dependencies ?? {};
   const now = dependencies.now?.() ?? new Date();
   const stopHookActive = payloadValue(opts.payload, 'stop_hook_active');
