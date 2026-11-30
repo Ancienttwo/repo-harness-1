@@ -145,6 +145,8 @@ export interface BoardSeatTerminalReadV1 {
   readonly turn: number;
   /** The working directory that hc reports, when it reports one. */
   readonly cwd: string | null;
+  /** The foreground process working directory (`terminal.foreground?.cwd`), separate from the launch `cwd`; null or absent when hc reports none. */
+  readonly foreground_cwd?: string | null;
   /** The Herdr.app `where` label; null when no Herdr.app pane shows the terminal. */
   readonly where: string | null;
   /** The agent's pid: hc's foreground process, else the terminal program (a seat argv can wrap the agent in a login shell); null when hc reports neither. Only the liveness probe reads it. */
@@ -153,7 +155,7 @@ export interface BoardSeatTerminalReadV1 {
 }
 
 /** A read terminal with its branch in place of its directory and no pid: the board carries no machine-local path or process id (ADR-0002). */
-export type BoardSeatTerminalInputV1 = Omit<BoardSeatTerminalReadV1, 'cwd' | 'agent_pid'> & { readonly branch: string | null };
+export type BoardSeatTerminalInputV1 = Omit<BoardSeatTerminalReadV1, 'cwd' | 'foreground_cwd' | 'agent_pid'> & { readonly branch: string | null };
 
 /**
  * One liveness probe of a seat that has worked past the stalled bound or a task seat that reports no status.
@@ -178,8 +180,8 @@ const POSITIVE = /^[1-9][0-9]*$/u;
 
 /** The board's one check of the raw seat, issue and pr labels of a terminal (the board and the parent list). */
 export function seatTerminal(terminal: BoardSeatTerminalInputV1): BoardTerminalV1 {
-  const { labels, status_msg, ...rest } = terminal;
-  const base = { ...rest, status_msg: seatStatusMessage(status_msg) };
+  const { address, name, agent, state, status, status_kind, status_msg, status_ms, turn, where, branch, labels } = terminal;
+  const base = { address, name, agent, state, status, status_kind, status_msg: seatStatusMessage(status_msg), status_ms, turn, where, branch };
   const { seat, issue, pr } = labels;
   if (seat === undefined) return { ...base, seat_status: 'unavailable', reason: 'seat_label_missing' };
   if (seat === '' || [issue, pr].some(value => value !== undefined && !POSITIVE.test(value))) {
@@ -224,6 +226,19 @@ export interface BoardHostPortsV1 {
   readonly closeTerminal: (address: string) =>
     | { readonly status: 'closed' }
     | { readonly status: 'unavailable'; readonly reason: string };
+}
+
+export type BoardLiveChildParentsResultV1 =
+  | { readonly status: 'observed'; readonly parents: ReadonlySet<string> }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+/**
+ * Host port for `rh board reap` (#3738): extends `BoardHostPortsV1` with a read-only check for live child
+ * terminals that end with their parent (`die_with_parent: true`) on this machine or on connected remote machines.
+ */
+export interface BoardReapHostPortsV1 extends BoardHostPortsV1 {
+  /** Candidate local parent addresses that currently have a live child terminal with `die_with_parent: true`. */
+  readonly liveChildParents: (candidates: readonly string[]) => BoardLiveChildParentsResultV1;
 }
 
 export type BoardExecutionV1 =
