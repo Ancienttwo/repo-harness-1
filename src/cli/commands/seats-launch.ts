@@ -20,7 +20,7 @@ import { RepoHarnessRegistryStrictError } from '../../effects/repo-registry';
 import { HERDR_APP_NOT_SENT, HerdrCoreError, boardHostPorts, buildHerdrSeatPlacement, executeHerdrSeatPlacement, hcCallerSpace, hcLabelPairs, herdrAppSpaceTabs, recordPendingTabPlacement, seatLoginShell, withPendingTabPlacements, type HerdrAppTab } from '../../effects/terminal/herdr-core';
 import { matchingWorkerTerminals } from '../../effects/board/review';
 import { PiFleetRolesError, writePiFleetRoles } from '../../effects/board/pi-fleet-roles';
-import { listPiProviderModels, piModelProvider, resolvePiProbeTarget } from '../../effects/board/pi-models';
+import { listPiProviderModels, piModelProvider } from '../../effects/board/pi-models';
 import { PiShellError, assertPiShell } from '../../effects/board/pi-shell';
 import { MANAGED_AGENTS } from '../../effects/terminal/task-role-profiles';
 import { CouncilConsultError } from '../../core/board/planner-consult';
@@ -91,26 +91,9 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
       checkAgySeatConfig(effectiveId, config, effective);
     }
   }
-  let piHookExtension: string | undefined;
   if (checkPool && effective.runtime !== 'agy') {
     const reason = seatModelBlock(effectiveId, effective, seats, probes, () => magpieExtensionInstalled(env));
     if (reason !== null) unavailable(effectiveId, reason);
-    if (effective.runtime === 'pi') {
-      const provider = piModelProvider(effective.model);
-      if (provider !== null && provider !== 'magpie') {
-        if (isReviewSeat(id)) piHookExtension = installedPiExtension(env);
-        const extensionArgs = piHookExtension === undefined ? [] : ['--no-extensions', '-e', piHookExtension];
-        const pi = resolvePiProbeTarget(env, cwd);
-        if (pi !== null) {
-          const listed = await listPiProviderModels({ pi, provider, cwd, env, extensionArgs });
-          const definitelyMissing = listed.status === 'empty'
-            || (listed.status === 'table' && listed.models.length === 0 && !listed.hasInvalidProviderRow && !listed.hasOtherUnrecognizedLine);
-          if (definitelyMissing) {
-            unavailable(effectiveId, piProviderMissingBlock(effectiveId, provider));
-          }
-        }
-      }
-    }
   } else if (effective.runtime !== 'agy') {
     const reason = unavailablePiSeat(effective, seats.routing);
     if (reason !== null) throw new SeatsCommandError('seat_provider_unavailable', `The ${id} seat cannot launch: ${reason}. See the quota routes.`);
@@ -122,11 +105,34 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
     pr: isReviewSeat(id) ? labels.pr : undefined, release: labels.release, qualifier: labels.qualifier,
   });
   const tab = seatTabName(id, { issue: labels.issue, pr: labels.pr });
+  const piHookExtension = effective.runtime === 'pi' && isReviewSeat(id) ? installedPiExtension(env) : undefined;
+  // Probe only after every pre-launch refusal check and only for labeled new-terminal launches wrapped by seatLoginShell.
+  if (checkPool && effective.runtime === 'pi' && labelSet !== undefined && terminal === 'new' && process.platform !== 'win32') {
+    const provider = piModelProvider(effective.model);
+    if (provider !== null && provider !== 'magpie') {
+      const field = `seats.${effectiveId}.model`;
+      const shown = shownModel(field, effective.model);
+      const search = shown === field ? null : piModelProvider(shown);
+      const extensionArgs = piHookExtension === undefined ? [] : ['--no-extensions', '-e', piHookExtension];
+      const listed = await listPiProviderModels({
+        target: { kind: 'login-shell', wrap: seatLoginShell },
+        provider,
+        search,
+        cwd,
+        env,
+        extensionArgs,
+      });
+      const definitelyMissing = listed.status === 'empty'
+        || (listed.status === 'table' && listed.models.length === 0 && !listed.hasInvalidProviderRow && !listed.hasOtherUnrecognizedLine);
+      if (definitelyMissing) {
+        unavailable(effectiveId, piProviderMissingBlock(effectiveId, effective.model));
+      }
+    }
+  }
   const agentTypes = effective.runtime === 'claude' && effective.fleet.length > 0
     ? [...MANAGED_AGENTS, ...RETIRED_SEAT_FLEET_ROLES, ...CLAUDE_BUILTIN_AGENT_TYPES, ...claudeHostAgentTypes(env)]
     : [];
   const piRoleDirectory = prepareFleet && effective.runtime === 'pi' && effective.fleet.length > 0 ? writePiFleetRoles(effective.fleet, env, seats.pi_sub_agent_models) : undefined;
-  piHookExtension ??= effective.runtime === 'pi' && isReviewSeat(id) ? installedPiExtension(env) : undefined;
   const agy = effective.runtime === 'agy'
     ? { executable: prepareFleet ? agyProbe!.installation.command : 'agy', cwd }
     : undefined;

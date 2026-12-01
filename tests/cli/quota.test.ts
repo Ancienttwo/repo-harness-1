@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { seatResetLaunch } from '../../src/cli/commands/seats';
+import { processExists } from '../../src/effects/process-group-termination';
+import { repoHarnessRepoIdFor } from '../../src/effects/repo-registry';
 import {
   AGY_QUOTA_UNAVAILABLE_REASON,
   buildQuotaReport,
@@ -1004,19 +1007,48 @@ describe('rh seats launch availability', () => {
   });
 
   function piProviderLaunchFixture(options: {
-    readonly seat?: 'worker-light' | 'gatekeeper';
+    readonly seat?: 'worker-light' | 'gatekeeper' | 'advisor';
     readonly model: string;
     readonly piBody: string;
     readonly withHookExtension?: boolean;
+    readonly registered?: boolean;
+    readonly profileExtra?: string;
+    readonly logoutExtra?: string;
   }) {
     const f = poolFixture('pi');
     const seat = options.seat ?? 'worker-light';
+    const fakeBin = f.env.PATH;
     const seatCwd = realpathSync(mkdtempSync(join(f.home, 'seat-cwd-')));
+    const gitInit = spawnSync('git', ['init', '-q'], { cwd: seatCwd, encoding: 'utf8' });
+    expect(gitInit.status, gitInit.stderr).toBe(0);
+    if (options.registered !== false) {
+      const at = '2026-11-03T00:00:00.000Z';
+      writeFileSync(join(f.home, '.repo-harness', 'registered-repos.json'), JSON.stringify({
+        version: 1,
+        authorizationRevision: 0,
+        repos: [{
+          id: repoHarnessRepoIdFor(seatCwd),
+          path: seatCwd,
+          accessMode: 'read_only',
+          source: 'manual',
+          registeredAt: at,
+          lastSeenAt: at,
+          panePrefix: 'rh',
+        }],
+      }));
+    }
     const agentDirectory = join(f.home, 'pi-agent');
     mkdirSync(agentDirectory, { recursive: true });
     const shell = join(f.home, 'shell');
     writeFileSync(shell, "#!/bin/sh\nprintf '%s\\n' 'RESULT[a smile :)' 'then a span `echo INJECTED-BY-BACKTICK`]'\n", { mode: 0o755 });
     writeFileSync(join(agentDirectory, 'settings.json'), JSON.stringify({ shellPath: shell }));
+    const profileText = `export PATH=${JSON.stringify(`${fakeBin}:/usr/bin:/bin`)}\n${options.profileExtra ?? ''}\n`;
+    for (const name of ['.zprofile', '.zshrc', '.profile']) {
+      writeFileSync(join(f.home, name), profileText);
+    }
+    if (options.logoutExtra !== undefined) {
+      writeFileSync(join(f.home, '.zlogout'), `${options.logoutExtra}\n`);
+    }
     const seats = {
       ...DEFAULT_SEATS_CONFIG,
       [seat]: { ...DEFAULT_SEATS_CONFIG[seat]!, runtime: 'pi' as const, model: options.model },
@@ -1028,8 +1060,15 @@ describe('rh seats launch availability', () => {
       mkdirSync(join(f.env.BUN_INSTALL, 'install', 'global', 'node_modules', 'repo-harness', 'src', 'pi'), { recursive: true });
       writeFileSync(hookExtension, 'export default () => {};\n');
     }
-    const env = { ...f.env, PI_CODING_AGENT_DIR: agentDirectory };
-    writeFileSync(join(env.PATH, 'pi'), `#!${process.execPath}
+    const tab = join(f.home, 'tab.json');
+    fixtureHerdr({ ...f.env, PATH: fakeBin }, tab);
+    const env: Record<string, string> = {
+      ...f.env,
+      PATH: `${fakeBin}${delimiter}/usr/bin${delimiter}/bin`,
+      ZDOTDIR: f.home,
+      PI_CODING_AGENT_DIR: agentDirectory,
+    };
+    writeFileSync(join(fakeBin, 'pi'), `#!${process.execPath}
 const { appendFileSync } = require('node:fs');
 appendFileSync(process.env.SEAT_POOL_LOG, JSON.stringify({
   args: process.argv.slice(2),
@@ -1040,12 +1079,15 @@ appendFileSync(process.env.SEAT_POOL_LOG, JSON.stringify({
 }) + '\\n');
 ${options.piBody}
 `, { mode: 0o755 });
-    const tab = join(f.home, 'tab.json');
-    fixtureHerdr(env, tab);
+    const labelArgs = seat === 'gatekeeper'
+      ? ['--repository-id', '1186405141', '--pr', '3759']
+      : seat === 'worker-light'
+        ? ['--repository-id', '1186405141', '--issue', '3759']
+        : ['--repository-id', '1186405141'];
     const readCalls = () => existsSync(env.SEAT_POOL_LOG)
       ? readFileSync(env.SEAT_POOL_LOG, 'utf8').trim().split('\n').map(line => JSON.parse(line))
       : [];
-    return { env, seat, seatCwd, agentDirectory, hookExtension, tab, readCalls };
+    return { home: f.home, env, seat, seatCwd, agentDirectory, hookExtension, tab, labelArgs, readCalls };
   }
 
   test.each([
@@ -1065,9 +1107,9 @@ ${options.piBody}
         `console.log('openrouter            antigravity-acp/secret  200K     16K      yes       no');`,
       ].join('\n'),
     },
-  ])('refuses a Pi seat before opening a tab when Pi reports $scenario', ({ piBody }) => {
-    const f = piProviderLaunchFixture({ model: 'antigravity-acp/private-model-suffix', piBody });
-    const refused = launchSeat(f.seat, f.env, f.seatCwd);
+  ])('refuses a labeled Pi seat before opening a tab when Pi reports $scenario', ({ piBody }) => {
+    const f = piProviderLaunchFixture({ model: 'antigravity-acp/gemini-4-neon', piBody });
+    const refused = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
     expect([refused.status, refused.stdout]).toEqual([1, '']);
     expect(JSON.parse(refused.stderr)).toEqual({
       ok: false,
@@ -1075,7 +1117,6 @@ ${options.piBody}
       message: expect.stringMatching(/The worker-light seat cannot launch\. pi: Provider antigravity-acp is not installed or not signed in\. See seats\.worker-light\.model\. Available pool for worker-light:/u),
     });
     expect(refused.stderr).not.toContain('private-pi-stderr-secret');
-    expect(refused.stderr).not.toContain('private-model-suffix');
     expect(refused.stderr).not.toContain('No models matching');
     expect(existsSync(f.tab)).toBe(false);
     expect(f.readCalls()).toEqual([{
@@ -1087,7 +1128,97 @@ ${options.piBody}
     }]);
   });
 
-  test('continues a Pi seat launch when Pi lists a row for the exact provider and forwards review extension flags', () => {
+  test.each([
+    { seat: 'worker-light' as const, withHookExtension: false, cause: /The configured provider is not installed or not signed in\./u },
+    { seat: 'gatekeeper' as const, withHookExtension: true, cause: /The configured provider is not listed by Pi \(review seats start Pi with --no-extensions, .*not installed or not signed in\)\./u },
+  ])('redacts a custom non-shipped Pi model from $seat refusal output and probe argv (P1-provider-secret-egress)', ({ seat, withHookExtension, cause }) => {
+    const secretProvider = 'sk-placeholder-secret-provider';
+    const secretModel = 'private-model-suffix';
+    const f = piProviderLaunchFixture({
+      seat,
+      model: `${secretProvider}/${secretModel}`,
+      withHookExtension,
+      piBody: `console.log('provider  model  context  max-out  thinking  images'); console.log('zai  glm-5.3-flash  128K  16K  yes  no');`,
+    });
+    const refused = launchSeat(seat, f.env, f.seatCwd, f.labelArgs);
+    expect([refused.status, refused.stdout]).toEqual([1, '']);
+    const body = JSON.parse(refused.stderr);
+    expect(body).toEqual({
+      ok: false,
+      error: 'seat_provider_unavailable',
+      message: expect.stringMatching(cause),
+    });
+    expect(body.message).toContain(`The ${seat} seat cannot launch.`);
+    expect(body.message).toContain(`See seats.${seat}.model.`);
+    expect(body.message).toContain(`Available pool for ${seat}:`);
+    expect(refused.stderr).not.toContain(secretProvider);
+    expect(refused.stderr).not.toContain(secretModel);
+    expect(existsSync(f.tab)).toBe(false);
+    const calls = f.readCalls();
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls[0])).not.toContain(secretProvider);
+    expect(calls[0].args).toEqual(withHookExtension
+      ? ['--offline', '--no-extensions', '-e', f.hookExtension, '--list-models']
+      : ['--offline', '--list-models']);
+  });
+
+  test('refuses a labeled Pi launch from an unregistered checkout without running Pi (P1-probe-startup-mutations)', () => {
+    const f = piProviderLaunchFixture({
+      model: 'antigravity-acp/gemini-4-neon',
+      registered: false,
+      piBody: `console.log('No models matching "antigravity-acp"');`,
+    });
+    const refused = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
+    expect([refused.status, refused.stdout]).toEqual([1, '']);
+    expect(JSON.parse(refused.stderr)).toMatchObject({ ok: false, error: 'pane_name_invalid' });
+    expect(existsSync(f.tab)).toBe(false);
+    expect(f.readCalls()).toEqual([]);
+  });
+
+  test('continues a labeled Pi launch when the login profile supplies the provider variable and ignores noisy profile text (P1-probe-launch-environment)', () => {
+    const f = piProviderLaunchFixture({
+      model: 'zai/glm-5.3-flash',
+      profileExtra: `printf 'No models available.\\nWelcome from login profile'\nexport ZAI_API_KEY=from-login-profile`,
+      logoutExtra: `echo 'Goodbye from logout profile'`,
+      piBody: [
+        `if (process.env.ZAI_API_KEY === 'from-login-profile') {`,
+        `  console.log('provider  model          context  max-out  thinking  images');`,
+        `  console.log('zai       glm-5.3-flash  128K     16K      yes       no');`,
+        `} else {`,
+        `  console.log('No models matching "zai"');`,
+        `}`,
+      ].join('\n'),
+    });
+    const started = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
+    expect(started.status, started.stderr).toBe(0);
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
+    expect(existsSync(f.tab)).toBe(true);
+    expect(f.readCalls()).toHaveLength(1);
+  });
+
+  test('skips the Pi provider probe for an unlabeled launch and an existing-terminal reset (P1-probe-launch-environment)', async () => {
+    const unlabeled = piProviderLaunchFixture({
+      model: 'antigravity-acp/gemini-4-neon',
+      piBody: `console.log('No models matching "antigravity-acp"');`,
+    });
+    const started = launchSeat(unlabeled.seat, unlabeled.env, unlabeled.seatCwd);
+    expect(started.status, started.stderr).toBe(0);
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
+    expect(existsSync(unlabeled.tab)).toBe(true);
+    expect(unlabeled.readCalls()).toEqual([]);
+
+    const resetFixture = piProviderLaunchFixture({
+      seat: 'advisor',
+      model: 'antigravity-acp/gemini-4-neon',
+      piBody: `console.log('No models matching "antigravity-acp"');`,
+    });
+    const relaunch = await seatResetLaunch({ seat: 'advisor', repository: '1186405141' }, resetFixture.env, resetFixture.seatCwd, false);
+    expect(relaunch.runtime).toBe('pi');
+    expect(relaunch.model).toBe('antigravity-acp/gemini-4-neon');
+    expect(resetFixture.readCalls()).toEqual([]);
+  });
+
+  test('continues a labeled Pi seat launch when Pi lists a row for the exact provider and forwards review extension flags', () => {
     const f = piProviderLaunchFixture({
       seat: 'gatekeeper',
       model: 'antigravity-acp/gemini-4-neon',
@@ -1099,7 +1230,7 @@ ${options.piBody}
         `console.log('antigravity-acp       gemini-4-neon   1M       64K      yes       yes');`,
       ].join('\n'),
     });
-    const refused = launchSeat('gatekeeper', { ...f.env, PI_LIST_MISSING: '1' }, f.seatCwd, ['--pr', '3759']);
+    const refused = launchSeat('gatekeeper', { ...f.env, PI_LIST_MISSING: '1' }, f.seatCwd, f.labelArgs);
     expect([refused.status, refused.stdout]).toEqual([1, '']);
     expect(JSON.parse(refused.stderr)).toMatchObject({
       ok: false,
@@ -1108,7 +1239,7 @@ ${options.piBody}
     });
     expect(existsSync(f.tab)).toBe(false);
 
-    const started = launchSeat('gatekeeper', f.env, f.seatCwd, ['--pr', '3759']);
+    const started = launchSeat('gatekeeper', f.env, f.seatCwd, f.labelArgs);
     expect(started.status, started.stderr).toBe(0);
     expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
     expect(existsSync(f.tab)).toBe(true);
@@ -1143,9 +1274,13 @@ ${options.piBody}
       scenario: 'an odd row of another provider with no match',
       piBody: `console.log('provider  model  context  max-out  thinking  images'); console.log('other-provider  odd row');`,
     },
-  ])('continues a Pi seat launch on $scenario', ({ piBody }) => {
-    const f = piProviderLaunchFixture({ model: 'antigravity-acp/gemini-4-neon', piBody });
-    const started = launchSeat(f.seat, f.env, f.seatCwd);
+  ])('continues a labeled Pi seat launch on $scenario even when the login profile prints refusal text', ({ piBody }) => {
+    const f = piProviderLaunchFixture({
+      model: 'antigravity-acp/gemini-4-neon',
+      profileExtra: `echo 'No models available.'`,
+      piBody,
+    });
+    const started = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
     expect(started.status, started.stderr).toBe(0);
     expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
     expect(started.stdout + started.stderr).not.toContain('private-probe-error');
@@ -1154,16 +1289,28 @@ ${options.piBody}
     expect(f.readCalls()).toHaveLength(1);
   });
 
-  test('continues a Pi seat launch when the provider probe times out', () => {
+  test('continues a labeled Pi seat launch when the login-shell provider probe times out and leaves no shell or pi process running', () => {
     const f = piProviderLaunchFixture({
       model: 'antigravity-acp/gemini-4-neon',
-      piBody: `setTimeout(() => {}, 30_000);`,
+      piBody: [
+        `const { execFileSync } = require('node:child_process');`,
+        `const pgid = Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim());`,
+        `require('node:fs').writeFileSync(process.env.PI_PID_FILE, JSON.stringify({ pid: process.pid, ppid: process.ppid, pgid }));`,
+        `setTimeout(() => {}, 30_000);`,
+      ].join('\n'),
     });
-    const started = launchSeat(f.seat, f.env, f.seatCwd);
+    const pidFile = join(f.home, 'pi.pid');
+    const started = launchSeat(f.seat, { ...f.env, PI_PID_FILE: pidFile }, f.seatCwd, f.labelArgs);
     expect(started.status, started.stderr).toBe(0);
     expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
     expect(existsSync(f.tab)).toBe(true);
     expect(f.readCalls()).toHaveLength(1);
+    const { pid, ppid, pgid } = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number; ppid: number; pgid: number };
+    expect(pid > 0 && ppid > 0 && pgid > 0).toBe(true);
+    expect(processExists(pid)).toBe(false);
+    expect(processExists(ppid)).toBe(false);
+    expect(processExists(pgid)).toBe(false);
+    expect(processExists(-pgid)).toBe(false);
   }, 30_000);
 });
 

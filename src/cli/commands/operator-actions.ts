@@ -301,7 +301,7 @@ function acpAuthUnknown(detail: string): AntigravityAcpStatusV1['auth'] {
 async function probeAcpAuth(
   pi: NonNullable<ReturnType<typeof resolvePiPathTarget>>, home: string, env: NodeJS.ProcessEnv,
 ): Promise<AntigravityAcpStatusV1['auth']> {
-  const listed = await listPiProviderModels({ pi, provider: 'antigravity-acp', cwd: home, env });
+  const listed = await listPiProviderModels({ target: { kind: 'direct', pi }, provider: 'antigravity-acp', cwd: home, env });
   if (listed.status === 'error') return acpAuthUnknown('Pi could not list Antigravity ACP models.');
   if (listed.status === 'unrecognized_list') return acpAuthUnknown('Pi returned an unrecognized model list.');
   if (listed.status === 'empty' || listed.status === 'blank') {
