@@ -1012,6 +1012,7 @@ describe('rh seats launch availability', () => {
     readonly piBody: string;
     readonly withHookExtension?: boolean;
     readonly registered?: boolean;
+    readonly herdrLsFails?: boolean;
     readonly profileExtra?: string;
     readonly logoutExtra?: string;
   }) {
@@ -1061,7 +1062,18 @@ describe('rh seats launch availability', () => {
       writeFileSync(hookExtension, 'export default () => {};\n');
     }
     const tab = join(f.home, 'tab.json');
-    fixtureHerdr({ ...f.env, PATH: fakeBin }, tab);
+    if (options.herdrLsFails) {
+      writeFileSync(join(fakeBin, 'herdr-app'), `#!${process.execPath}
+if (process.argv[2] === 'ls') {
+  console.error('Herdr.app is not running');
+  process.exit(1);
+}
+require('node:fs').writeFileSync(${JSON.stringify(tab)}, process.argv[4]);
+console.log(JSON.stringify({ tab: 'tb1', terminal: 't9' }));
+`, { mode: 0o755 });
+    } else {
+      fixtureHerdr({ ...f.env, PATH: fakeBin }, tab);
+    }
     const env: Record<string, string> = {
       ...f.env,
       PATH: `${fakeBin}${delimiter}/usr/bin${delimiter}/bin`,
@@ -1171,6 +1183,19 @@ ${options.piBody}
     const refused = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
     expect([refused.status, refused.stdout]).toEqual([1, '']);
     expect(JSON.parse(refused.stderr)).toMatchObject({ ok: false, error: 'pane_name_invalid' });
+    expect(existsSync(f.tab)).toBe(false);
+    expect(f.readCalls()).toEqual([]);
+  });
+
+  test('refuses a labeled Pi launch with seat_tab_failed without running Pi when herdr-app ls fails (P1-probe-startup-mutations)', () => {
+    const f = piProviderLaunchFixture({
+      model: 'antigravity-acp/gemini-4-neon',
+      herdrLsFails: true,
+      piBody: `console.log('No models matching "antigravity-acp"');`,
+    });
+    const refused = launchSeat(f.seat, f.env, f.seatCwd, f.labelArgs);
+    expect([refused.status, refused.stdout]).toEqual([1, '']);
+    expect(JSON.parse(refused.stderr)).toMatchObject({ ok: false, error: 'seat_tab_failed' });
     expect(existsSync(f.tab)).toBe(false);
     expect(f.readCalls()).toEqual([]);
   });

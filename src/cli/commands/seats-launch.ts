@@ -17,7 +17,7 @@ import { SeatsConfigMigrationRequiredError } from '../../core/board/seats-settin
 import { shownModel, type SeatRouteV1 } from '../../core/board/seat-routing';
 import { ClaudeAgentTypesError, claudeHostAgentTypes } from '../../effects/board/claude-agent-types';
 import { RepoHarnessRegistryStrictError } from '../../effects/repo-registry';
-import { HERDR_APP_NOT_SENT, HerdrCoreError, boardHostPorts, buildHerdrSeatPlacement, executeHerdrSeatPlacement, hcCallerSpace, hcLabelPairs, herdrAppSpaceTabs, recordPendingTabPlacement, seatLoginShell, withPendingTabPlacements, type HerdrAppTab } from '../../effects/terminal/herdr-core';
+import { HERDR_APP_NOT_SENT, HerdrCoreError, boardHostPorts, buildHerdrSeatPlacement, executeHerdrSeatPlacement, hcCallerSpace, hcLabelPairs, herdrAppList, herdrAppSpaceTabs, recordPendingTabPlacement, seatLoginShell, withPendingTabPlacements, type HerdrAppTab } from '../../effects/terminal/herdr-core';
 import { matchingWorkerTerminals } from '../../effects/board/review';
 import { PiFleetRolesError, writePiFleetRoles } from '../../effects/board/pi-fleet-roles';
 import { listPiProviderModels, piModelProvider } from '../../effects/board/pi-models';
@@ -110,22 +110,32 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
   if (checkPool && effective.runtime === 'pi' && labelSet !== undefined && terminal === 'new' && process.platform !== 'win32') {
     const provider = piModelProvider(effective.model);
     if (provider !== null && provider !== 'magpie') {
-      const field = `seats.${effectiveId}.model`;
-      const shown = shownModel(field, effective.model);
-      const search = shown === field ? null : piModelProvider(shown);
-      const extensionArgs = piHookExtension === undefined ? [] : ['--no-extensions', '-e', piHookExtension];
-      const listed = await listPiProviderModels({
-        target: { kind: 'login-shell', wrap: seatLoginShell },
-        provider,
-        search,
-        cwd,
-        env,
-        extensionArgs,
-      });
-      const definitelyMissing = listed.status === 'empty'
-        || (listed.status === 'table' && listed.models.length === 0 && !listed.hasInvalidProviderRow && !listed.hasOtherUnrecognizedLine);
-      if (definitelyMissing) {
-        unavailable(effectiveId, piProviderMissingBlock(effectiveId, effective.model));
+      // Check Herdr.app reachability before starting Pi so a failing `herdr-app ls` refuses on each caller's main path with zero Pi calls.
+      let herdrReachable = true;
+      try {
+        herdrAppList({ env });
+      } catch (error) {
+        if (!(error instanceof HerdrCoreError)) throw error;
+        herdrReachable = false;
+      }
+      if (herdrReachable) {
+        const field = `seats.${effectiveId}.model`;
+        const shown = shownModel(field, effective.model);
+        const search = shown === field ? null : piModelProvider(shown);
+        const extensionArgs = piHookExtension === undefined ? [] : ['--no-extensions', '-e', piHookExtension];
+        const listed = await listPiProviderModels({
+          target: { kind: 'login-shell', wrap: seatLoginShell },
+          provider,
+          search,
+          cwd,
+          env,
+          extensionArgs,
+        });
+        const definitelyMissing = listed.status === 'empty'
+          || (listed.status === 'table' && listed.models.length === 0 && !listed.hasInvalidProviderRow && !listed.hasOtherUnrecognizedLine);
+        if (definitelyMissing) {
+          unavailable(effectiveId, piProviderMissingBlock(effectiveId, effective.model));
+        }
       }
     }
   }
