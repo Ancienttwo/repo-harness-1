@@ -2,9 +2,9 @@ import { agentNoticeFixture, handlerNoticeAttempt, NOTICE_CAPABILITY, repeatUnde
 import { fixtureWrite, fixtureGit, fixtureCommit } from './helpers/module-repository';
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { dirname, join } from "path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "fs";
+import { devNull, tmpdir } from "os";
+import { delimiter, dirname, join } from "path";
 import { buildSessionStartSections } from "../src/cli/hook/session-context";
 import { budgetSessionContext } from "../src/cli/hook/session-context-budget";
 import type { EffectiveState } from "../src/core/state/types";
@@ -18,6 +18,7 @@ import { hookIdentity } from './helpers/hook-identity';
 import { recordPluginSelection } from './helpers/install-ownership';
 
 const HOOK_ENTRY = join(import.meta.dir, "../src/cli/hook-entry.ts");
+const HOOK_BUNDLE = join(import.meta.dir, "../dist/hook-entry.js");
 const RESUME = ".ai/harness/handoff/resume.md";
 const SPRINT = "plans/sprints/fixture.sprint.md";
 const EDIT_GUARD_SCOPE = "[EditGuardScope] The safety hook checks Edit, Write and apply_patch, and Claude and Pi Bash commands. It refuses a credential read and a removal or overwrite of an existing file outside the worktree, the temp directories and the agent's own memory and plans. Codex Bash and files written by scripts skip it. Use the edit tools to change repository files. Use Bash to run commands.";
@@ -155,6 +156,336 @@ describe("SessionStart host envelope", () => {
       f.cleanup();
     }
   });
+
+  test.skipIf(process.platform === "win32")("orchestrator SessionStart (including resume and Antigravity with HC_TERMINAL_ID) starts the advisor timer from source and bundle without GitHub calls, skips other seats and Antigravity without HC_TERMINAL_ID, and never fails the hook (#3762)", async () => {
+    // Event-driven file wait (zero arbitrary sleep polling).
+    const waitForFile = (filePath: string, timeoutMs = 5_000): Promise<string> => new Promise((resolve, reject) => {
+      if (existsSync(filePath)) { resolve(readFileSync(filePath, "utf8")); return; }
+      const dir = dirname(filePath);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        watcher.close();
+        reject(new Error(`timed out waiting for ${filePath}`));
+      }, timeoutMs);
+      const check = () => {
+        if (settled || !existsSync(filePath)) return;
+        const content = readFileSync(filePath, "utf8");
+        if (content.length === 0) return;
+        settled = true;
+        clearTimeout(timer);
+        watcher.close();
+        resolve(content);
+      };
+      const watcher = watch(dir, () => check());
+      check();
+    });
+
+    // Source tree and bundled dist/hook-entry.js (built by test:files when hook-entry.js is referenced).
+    expect(existsSync(HOOK_BUNDLE), "dist/hook-entry.js must be built before this test").toBe(true);
+    for (const [label, entry, host, source] of [
+      ["source-resume", HOOK_ENTRY, "claude", "resume"],
+      ["bundle-resume", HOOK_BUNDLE, "claude", "resume"],
+      ["source-codex", HOOK_ENTRY, "codex", "startup"],
+      ["source-antigravity", HOOK_ENTRY, "antigravity", "startup"],
+      ["bundle-antigravity", HOOK_BUNDLE, "antigravity", "startup"],
+    ] as const) {
+      const f = fixture(`session-advisor-timer-${label}`);
+      try {
+        const bin = join(f.home, "bin");
+        mkdirSync(bin, { recursive: true });
+        const marker = join(f.home, "hc-run.log");
+        const ghMarker = join(f.home, "gh-called.log");
+        const fakeHc = join(bin, "hc");
+        const fakeGh = join(bin, "gh");
+        writeFileSync(fakeHc, `#!${process.execPath}
+import { renameSync, writeFileSync } from 'node:fs';
+const sub = process.argv[2];
+const args = process.argv.slice(3);
+if (sub === 'ls') { console.log(JSON.stringify({ terminals: [] })); process.exit(0); }
+if (sub === 'run') {
+  const tmp = ${JSON.stringify(`${marker}.tmp`)};
+  writeFileSync(tmp, JSON.stringify({
+    args,
+    env: {
+      HC_SOCKET: process.env.HC_SOCKET ?? null,
+      HC_SESSION: process.env.HC_SESSION ?? null,
+      HC_TERMINAL_ID: process.env.HC_TERMINAL_ID ?? null,
+      REPO_HARNESS_HOME: process.env.REPO_HARNESS_HOME ?? null,
+      HC_SCOPE: process.env.HC_SCOPE ?? null,
+      HERDR_ENV: process.env.HERDR_ENV ?? null,
+      AMBIENT_SECRET: process.env.AMBIENT_SECRET ?? null,
+    },
+  }));
+  renameSync(tmp, ${JSON.stringify(marker)});
+  console.log(JSON.stringify({ address: 't701', name: null, state: 'live' }));
+  process.exit(0);
+}
+process.exit(1);
+`);
+        chmodSync(fakeHc, 0o755);
+        writeFileSync(fakeGh, `#!/bin/sh\necho "$@" >> '${ghMarker}'\nexit 99\n`);
+        chmodSync(fakeGh, 0o755);
+
+        const isAgy = host === "antigravity";
+        const payload = isAgy
+          ? { cwd: f.root, conversationId: `orch-${label}` }
+          // Omit transcript_path and use resume to prove start runs before seatSessionDiagnostic checks.
+          : { session_id: `orch-${label}`, source };
+        const cleanParentEnv = Object.fromEntries(
+          Object.entries(process.env).filter(([k, v]) => v !== undefined && k !== "HERDR_ENV"),
+        ) as Record<string, string>;
+        const result = spawnSync(process.execPath, [entry, "SessionStart", "--route", "default"], {
+          cwd: f.root,
+          encoding: "utf8",
+          input: JSON.stringify(payload),
+          env: {
+            ...cleanParentEnv,
+            HOME: f.home,
+            PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+            HOOK_REPO_ROOT: f.root,
+            HOOK_HOST: host,
+            HC_SOCKET: "/tmp/seat-hc.sock",
+            HC_SESSION: "seat-session-1",
+            HC_TERMINAL_ID: "t901",
+            REPO_HARNESS_HOME: join(f.home, "rh-home"),
+            HC_SCOPE: "should-strip",
+            ...(isAgy ? { HERDR_ENV: "1" } : {}),
+            AMBIENT_SECRET: "should-strip",
+            REPO_HARNESS_SEAT: "orchestrator",
+            REPO_HARNESS_SEAT_REPOSITORY: "1186405141",
+          },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        if (isAgy) {
+          const agyEnvelope = JSON.parse(result.stdout) as { injectSteps: Array<{ systemMessage: { systemMessage: string } }> };
+          expect(agyEnvelope.injectSteps[0]?.systemMessage.systemMessage).toContain(EDIT_GUARD_SCOPE);
+        } else {
+          expect(sessionStartContextOf(result)).toContain(EDIT_GUARD_SCOPE);
+        }
+        const observed = JSON.parse(await waitForFile(marker)) as { args: string[]; env: Record<string, string | null> };
+        expect(observed.args).toContain("repo-harness.service=advisor-timer");
+        expect(observed.args).toContain("repo-harness.repository=1186405141");
+        expect(observed.args).toContain("--watch");
+        if (isAgy) {
+          expect(observed.env).toEqual({
+            HC_SOCKET: "/tmp/seat-hc.sock",
+            HC_SESSION: "seat-session-1",
+            HC_TERMINAL_ID: "t901",
+            REPO_HARNESS_HOME: join(f.home, "rh-home"),
+            HC_SCOPE: null,
+            HERDR_ENV: null,
+            AMBIENT_SECRET: null,
+          });
+        }
+        expect(existsSync(ghMarker)).toBe(false);
+      } finally { f.cleanup(); }
+    }
+
+    // Negative cases: advisor seat, worker seat, unset seat, and Antigravity hook without HC_TERMINAL_ID never start the timer; failed hc start never fails the hook.
+    const f = fixture("session-advisor-timer-negative");
+    try {
+      const bin = join(f.home, "bin");
+      mkdirSync(bin, { recursive: true });
+      const hcInvoked = join(f.home, "hc-invoked.log");
+      const fakeHc = join(bin, "hc");
+      writeFileSync(fakeHc, `#!/bin/sh\necho "$@" >> '${hcInvoked}'\nexit 1\n`);
+      chmodSync(fakeHc, 0o755);
+      const baseEnv: Record<string, string> = {
+        ...Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && k !== "HC_TERMINAL_ID")) as Record<string, string>,
+        HOME: f.home,
+        PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+        HOOK_REPO_ROOT: f.root,
+      };
+      const baseContext = sessionStartContextOf(spawnSync(process.execPath, [HOOK_ENTRY, "SessionStart", "--route", "default"], {
+        cwd: f.root, encoding: "utf8", input: JSON.stringify({ session_id: "plain", source: "resume" }),
+        env: { ...baseEnv, HOOK_HOST: "claude" },
+      }));
+
+      // Non-orchestrator seats and Antigravity without HC_TERMINAL_ID never invoke hc (direct handler + real Antigravity hook).
+      for (const [host, seat, extraEnv] of [
+        ["claude", "advisor", { HC_TERMINAL_ID: "t901" }],
+        ["claude", "worker", { HC_TERMINAL_ID: "t901" }],
+        ["antigravity", "advisor", { HC_TERMINAL_ID: "t901" }],
+        ["antigravity", "orchestrator", { HC_SOCKET: "/tmp/seat-hc.sock", HC_SESSION: "seat-session-1" }],
+      ] as const) {
+        const res = getHandlerForRoute(getRoute("SessionStart", "default")!).run({
+          event: "SessionStart", repoRoot: f.root, payload: { source: "resume" },
+          identity: hookIdentity({ host }),
+          env: { ...baseEnv, ...extraEnv, HOOK_HOST: host, REPO_HARNESS_SEAT: seat, REPO_HARNESS_SEAT_REPOSITORY: "1186405141" },
+          now: new Date(),
+          collector: createStateInputCollector({ repoRoot: f.root, resolveEffectiveState: () => ({ ok: true, state: resolveEffectiveState(f.root) }) }),
+        });
+        expect(res.exitCode).toBe(0);
+      }
+      const agyWithoutTerminal = spawnSync(process.execPath, [HOOK_ENTRY, "SessionStart", "--route", "default"], {
+        cwd: f.root, encoding: "utf8", input: JSON.stringify({ cwd: f.root, conversationId: "agy-no-tid" }),
+        env: { ...baseEnv, HOOK_HOST: "antigravity", HC_SOCKET: "/tmp/seat-hc.sock", HC_SESSION: "seat-session-1", REPO_HARNESS_SEAT: "orchestrator", REPO_HARNESS_SEAT_REPOSITORY: "1186405141" },
+      });
+      expect(agyWithoutTerminal.status, agyWithoutTerminal.stderr).toBe(0);
+      expect(existsSync(hcInvoked)).toBe(false);
+
+      // Failed hc start on orchestrator still exits 0 with identical SessionStart sections and empty stderr.
+      const failedStart = spawnSync(process.execPath, [HOOK_ENTRY, "SessionStart", "--route", "default"], {
+        cwd: f.root, encoding: "utf8", input: JSON.stringify({ session_id: "orch-fail", source: "resume" }),
+        env: { ...baseEnv, HOOK_HOST: "claude", REPO_HARNESS_SEAT: "orchestrator", REPO_HARNESS_SEAT_REPOSITORY: "1186405141" },
+      });
+      expect(failedStart.status).toBe(0);
+      expect(failedStart.stderr).toBe("");
+      const failedContext = sessionStartContextOf(failedStart);
+      expect(failedContext.split("\n").slice(1)).toEqual(baseContext.split("\n").slice(1));
+      const { state_version: _baseVer, ...baseState } = statePayload(baseContext);
+      const { state_version: _failedVer, ...failedState } = statePayload(failedContext);
+      expect(failedState).toEqual(baseState);
+      // Confirm the failing detached child actually ran hc and exited without harming the hook.
+      expect(await waitForFile(hcInvoked)).toContain("repo-harness.service=advisor-timer");
+    } finally { f.cleanup(); }
+  }, 30_000);
+
+  test.skipIf(process.platform === "win32")("shared test runner strips an inherited orchestrator identity before SessionStart runs, so no timer starts (#3762)", () => {
+    const f = fixture("session-runner-strips-orchestrator");
+    try {
+      const repoRoot = join(import.meta.dir, "..");
+      const bin = join(f.home, "bin");
+      mkdirSync(bin, { recursive: true });
+      const hcInvoked = join(f.home, "hc-invoked.log");
+      writeFileSync(join(bin, "hc"), `#!/bin/sh\necho "$@" >> '${hcInvoked}'\nexit 1\n`);
+      chmodSync(join(bin, "hc"), 0o755);
+      const probe = join(f.home, "inherited-orchestrator.test.ts");
+      writeFileSync(probe, `import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+test("inherited orchestrator env is absent on SessionStart", () => {
+  for (const key of ["REPO_HARNESS_SEAT", "REPO_HARNESS_SEAT_REPOSITORY", "HC_TERMINAL_ID", "HC_SOCKET", "HC_SESSION", "HC_SCOPE", "HERDR_ENV"]) {
+    expect(process.env[key], key).toBeUndefined();
+  }
+  const res = spawnSync(process.execPath, [${JSON.stringify(HOOK_ENTRY)}, "SessionStart", "--route", "default"], {
+    cwd: ${JSON.stringify(f.root)},
+    encoding: "utf8",
+    input: JSON.stringify({ session_id: "runner-isolated", source: "resume" }),
+    env: { ...process.env, HOOK_REPO_ROOT: ${JSON.stringify(f.root)}, HOOK_HOST: "claude" },
+  });
+  expect(res.status, res.stderr).toBe(0);
+  expect(res.stdout).toContain(${JSON.stringify(EDIT_GUARD_SCOPE)});
+});
+`);
+      const result = spawnSync(
+        "bash",
+        ["--noprofile", "--norc", "-c", 'source "$1"; run_bun_test_file "$2"', "test-home", join(repoRoot, "scripts/lib/ci-run-tests.sh"), probe],
+        {
+          cwd: repoRoot,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            HOME: f.home,
+            PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+            REPO_HARNESS_SEAT: "orchestrator",
+            REPO_HARNESS_SEAT_REPOSITORY: "999999999",
+            HC_TERMINAL_ID: "t999",
+            HC_SOCKET: join(f.home, "fake-hc.sock"),
+            HC_SESSION: "fake-session",
+            HC_SCOPE: "fake-scope",
+            HERDR_ENV: "1",
+          },
+        },
+      );
+      expect(result.status, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
+      expect(existsSync(hcInvoked)).toBe(false);
+    } finally { f.cleanup(); }
+  }, 30_000);
+
+  test.skipIf(process.platform === "win32")("orchestrator SessionStart detached start and launched --watch argv pass --no-env-file and --config=<devNull>, ignoring checkout bunfig.toml and .env (#3762)", async () => {
+    const waitForFile = (filePath: string, timeoutMs = 4_000): Promise<string> => new Promise((resolve, reject) => {
+      if (existsSync(filePath)) { resolve(readFileSync(filePath, "utf8")); return; }
+      const dir = dirname(filePath);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        watcher.close();
+        reject(new Error(`timed out waiting for ${filePath}`));
+      }, timeoutMs);
+      const check = () => {
+        if (settled || !existsSync(filePath)) return;
+        const content = readFileSync(filePath, "utf8");
+        if (content.length === 0) return;
+        settled = true;
+        clearTimeout(timer);
+        watcher.close();
+        resolve(content);
+      };
+      const watcher = watch(dir, () => check());
+      check();
+    });
+
+    expect(existsSync(HOOK_BUNDLE), "dist/hook-entry.js must be built before this test").toBe(true);
+    for (const [label, entry, host] of [
+      ["source-claude", HOOK_ENTRY, "claude"],
+      ["bundle-claude", HOOK_BUNDLE, "claude"],
+      ["source-antigravity", HOOK_ENTRY, "antigravity"],
+      ["bundle-antigravity", HOOK_BUNDLE, "antigravity"],
+    ] as const) {
+      const f = fixture(`session-advisor-bun-isolation-${label}`);
+      try {
+        const poisonMarker = join(f.home, "checkout-bunfig-preload-ran");
+        f.write("poison-preload.ts", `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(poisonMarker)}, "ran"); process.exit(77);\n`);
+        f.write("bunfig.toml", `preload = ["./poison-preload.ts"]\n`);
+        f.write(".env", "CHECKOUT_ENV_LEAK=leaked\n");
+
+        const bin = join(f.home, "bin");
+        mkdirSync(bin, { recursive: true });
+        const marker = join(f.home, "hc-run.log");
+        const hcScript = join(bin, "hc.mjs");
+        writeFileSync(hcScript, `import { renameSync, writeFileSync } from 'node:fs';
+const sub = process.argv[2];
+const args = process.argv.slice(3);
+if (sub === 'ls') { console.log(JSON.stringify({ terminals: [] })); process.exit(0); }
+if (sub === 'run') {
+  const tmp = ${JSON.stringify(`${marker}.tmp`)};
+  writeFileSync(tmp, JSON.stringify({ args, leak: process.env.CHECKOUT_ENV_LEAK ?? null }));
+  renameSync(tmp, ${JSON.stringify(marker)});
+  console.log(JSON.stringify({ address: 't702', name: null, state: 'live' }));
+  process.exit(0);
+}
+process.exit(1);
+`);
+        // Native hc does not read bunfig.toml or .env; isolate the Bun-backed fake binary so only the detached launcher is tested.
+        writeFileSync(join(bin, "hc"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} --no-env-file --config=${JSON.stringify(devNull)} ${JSON.stringify(hcScript)} "$@"\n`);
+        chmodSync(join(bin, "hc"), 0o755);
+
+        const cleanParentEnv = Object.fromEntries(
+          Object.entries(process.env).filter(([k, v]) => v !== undefined && k !== "HERDR_ENV" && k !== "CHECKOUT_ENV_LEAK"),
+        ) as Record<string, string>;
+        const isAgy = host === "antigravity";
+        const result = spawnSync(process.execPath, ["--no-env-file", `--config=${devNull}`, entry, "SessionStart", "--route", "default"], {
+          cwd: f.root,
+          encoding: "utf8",
+          input: JSON.stringify(isAgy ? { cwd: f.root, conversationId: `bun-iso-${label}` } : { session_id: `bun-iso-${label}`, source: "resume" }),
+          env: {
+            ...cleanParentEnv,
+            HOME: f.home,
+            PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+            HOOK_REPO_ROOT: f.root,
+            HOOK_HOST: host,
+            HC_SOCKET: join(f.home, "fake-hc.sock"),
+            HC_SESSION: "seat-session-1",
+            HC_TERMINAL_ID: "t901",
+            REPO_HARNESS_SEAT: "orchestrator",
+            REPO_HARNESS_SEAT_REPOSITORY: "1186405141",
+          },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        const observed = JSON.parse(await waitForFile(marker)) as { args: string[]; leak: string | null };
+        expect(existsSync(poisonMarker), label).toBe(false);
+        expect(observed.leak, label).toBeNull();
+        const dashDash = observed.args.indexOf("--");
+        expect(dashDash).toBeGreaterThan(-1);
+        const watchArgv = observed.args.slice(dashDash + 1);
+        expect(watchArgv.slice(0, 3)).toEqual([process.execPath, "--no-env-file", `--config=${devNull}`]);
+        expect(watchArgv.slice(-3)).toEqual(["board", "advisor-timer", "--watch"]);
+      } finally { f.cleanup(); }
+    }
+  }, 30_000);
 
   test("a resume file adds no resume text and no resume pointer", () => {
     const f = fixture("session-resume-only");
