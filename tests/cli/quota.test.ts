@@ -1104,7 +1104,7 @@ ${options.piBody}
     expect(JSON.parse(refused.stderr)).toMatchObject({
       ok: false,
       error: 'seat_provider_unavailable',
-      message: expect.stringMatching(/The gatekeeper seat cannot launch\. pi: Provider antigravity-acp is not installed or not signed in\. See seats\.gatekeeper\.model\. Available pool for gatekeeper:/u),
+      message: expect.stringMatching(/The gatekeeper seat cannot launch\. pi: Provider antigravity-acp is not listed by Pi \(review seats start Pi with --no-extensions, .*not installed or not signed in\)\. See seats\.gatekeeper\.model\. Available pool for gatekeeper:/u),
     });
     expect(existsSync(f.tab)).toBe(false);
 
@@ -1134,9 +1134,14 @@ ${options.piBody}
     { scenario: 'a probe error', piBody: `console.error('private-probe-error'); process.exit(3);` },
     { scenario: 'unknown text output', piBody: `console.log('0.1.0 private-unknown-text');` },
     { scenario: 'empty output', piBody: '' },
+    { scenario: 'text with an empty line', piBody: `console.log('notice one\\n\\nnotice two');` },
     {
       scenario: 'a malformed table row',
       piBody: `console.log('provider  model  context  max-out  thinking  images'); console.log('antigravity-acp bad-row-format');`,
+    },
+    {
+      scenario: 'an odd row of another provider with no match',
+      piBody: `console.log('provider  model  context  max-out  thinking  images'); console.log('other-provider  odd row');`,
     },
   ])('continues a Pi seat launch on $scenario', ({ piBody }) => {
     const f = piProviderLaunchFixture({ model: 'antigravity-acp/gemini-4-neon', piBody });

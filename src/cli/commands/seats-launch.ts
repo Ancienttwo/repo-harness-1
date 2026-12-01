@@ -103,7 +103,9 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
         const pi = resolvePiProbeTarget(env, cwd);
         if (pi !== null) {
           const listed = await listPiProviderModels({ pi, provider, cwd, env, extensionArgs });
-          if (listed.status === 'ok' && listed.models.length === 0) {
+          const definitelyMissing = listed.status === 'empty'
+            || (listed.status === 'table' && listed.models.length === 0 && !listed.hasInvalidProviderRow && !listed.hasOtherUnrecognizedLine);
+          if (definitelyMissing) {
             unavailable(effectiveId, piProviderMissingBlock(effectiveId, provider));
           }
         }

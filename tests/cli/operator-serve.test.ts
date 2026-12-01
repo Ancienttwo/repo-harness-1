@@ -407,6 +407,10 @@ esac
   test.skipIf(process.platform === 'win32').each([
     { scenario: 'listed models', status: 'unknown', models: ['gemini-3.1-pro'], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'antigravity-acp  gemini-3.1-pro  1M       64K      yes       yes'` },
     { scenario: 'no models', status: 'unauthenticated', models: [], command: `printf '%s\\n' 'No models matching "antigravity-acp"'` },
+    { scenario: 'empty output', status: 'unauthenticated', models: [], command: `:` },
+    { scenario: 'text with an empty line', status: 'unauthenticated', models: [], command: `printf '%s\\n' 'notice line one' '' 'notice line two'` },
+    { scenario: 'an odd row of another provider', status: 'unknown', models: ['gemini-3.1-pro'], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'other-provider   odd row' 'antigravity-acp  gemini-3.1-pro  1M       64K      yes       yes'` },
+    { scenario: 'a note after the rows', status: 'unknown', models: ['gemini-3.1-pro'], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'antigravity-acp  gemini-3.1-pro  1M       64K      yes       yes' 'Showing 1 model.'` },
     { scenario: 'another provider only', status: 'unauthenticated', models: [], command: `printf '%s\\n' 'provider              model          context  max-out  thinking  images' 'antigravity-acp-beta  gemini-3.1-pro  1M       64K      yes       yes'` },
     { scenario: 'an unrecognized row', status: 'unknown', models: [], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'antigravity-acp  ../private     1M       64K      yes       yes'` },
     { scenario: 'a probe failure', status: 'unknown', models: [], command: `printf '%s\\n' 'private process output' >&2; exit 3` },

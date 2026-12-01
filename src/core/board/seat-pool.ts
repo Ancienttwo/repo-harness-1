@@ -2,7 +2,7 @@ import { isRecord } from '../evidence/is-record';
 import { modelFamily } from '../review/model-family';
 import { SEAT_RECOMMENDED_MODELS } from './recommended-models';
 import { seatAccount } from './seat-routing';
-import { RETIRED_SEAT_MODELS, SEAT_IDS, SEAT_RUNTIMES, unavailablePiSeat, type SeatId, type SeatConfigV1, type SeatModelEntryV1, type SeatRuntime, type SeatsConfigV1 } from './seats-settings';
+import { RETIRED_SEAT_MODELS, SEAT_IDS, SEAT_RUNTIMES, isReviewSeat, unavailablePiSeat, type SeatId, type SeatConfigV1, type SeatModelEntryV1, type SeatRuntime, type SeatsConfigV1 } from './seats-settings';
 
 export const AGY_MINIMUM_VERSION = '1.5.8';
 export const SEAT_POOL_STALE_MS = 15 * 60_000;
@@ -149,6 +149,9 @@ export function seatModelBlock(id: SeatId, seat: SeatConfigV1, seats: SeatsConfi
 
 /** Block text when Pi's offline model list has no row for a seat's configured provider. */
 export function piProviderMissingBlock(id: SeatId, provider: string): string {
+  if (isReviewSeat(id)) {
+    return `pi: Provider ${provider} is not listed by Pi (review seats start Pi with --no-extensions, so a provider from another extension is unavailable there, or the provider is not installed or not signed in). See seats.${id}.model.`;
+  }
   return `pi: Provider ${provider} is not installed or not signed in. See seats.${id}.model.`;
 }
 

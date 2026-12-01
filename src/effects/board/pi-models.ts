@@ -12,8 +12,15 @@ const PI_MODEL_ROW = /^(\S+)\s+(\S+)\s+\d+(?:\.\d+)?[KM]?\s+\d+(?:\.\d+)?[KM]?\s
 export type PiLaunchTarget = NonNullable<ReturnType<typeof resolvePiPathTarget>>;
 
 export type PiModelListResult =
-  | { readonly status: 'ok'; readonly models: readonly string[] }
-  | { readonly status: 'unrecognized'; readonly stage: 'list' | 'row' }
+  | { readonly status: 'empty' }
+  | { readonly status: 'blank' }
+  | { readonly status: 'unrecognized_list' }
+  | {
+      readonly status: 'table';
+      readonly models: readonly string[];
+      readonly hasInvalidProviderRow: boolean;
+      readonly hasOtherUnrecognizedLine: boolean;
+    }
   | { readonly status: 'error' };
 
 export interface PiModelListOptions {
@@ -41,33 +48,37 @@ export function resolvePiProbeTarget(env: NodeJS.ProcessEnv, cwd: string): PiLau
 
 /**
  * Parse `pi --offline --list-models [search]` output for one exact provider column.
- * Returns `ok` only for recognized Pi output: the model table with valid rows,
- * `No models matching "<search>"`, or `No models available.`.
+ * Returns structured facts so callers map strictness (`seats launch`) or legacy auth rules (`probeAcpAuth`) from one parser.
  */
 export function parsePiModelList(
   stdout: string,
   provider: string,
   searchPattern?: string,
 ): Exclude<PiModelListResult, { readonly status: 'error' }> {
-  const trimmed = stripVTControlCharacters(stdout).trim();
-  if (trimmed === '') return { status: 'unrecognized', stage: 'list' };
-  const lines = trimmed.split(/\r?\n/u).map(line => line.trim());
+  const lines = stripVTControlCharacters(stdout).trim().split(/\r?\n/u).map(line => line.trim());
   const header = lines.findIndex(line => PI_MODEL_COLUMNS.test(line));
   if (header < 0) {
     const knownEmpty = lines.some(line =>
       line.startsWith('No models available.')
       || (searchPattern !== undefined && line === `No models matching "${searchPattern}"`),
     );
-    return knownEmpty ? { status: 'ok', models: [] } : { status: 'unrecognized', stage: 'list' };
+    if (knownEmpty) return { status: 'empty' };
+    return lines.includes('') ? { status: 'blank' } : { status: 'unrecognized_list' };
   }
   const models = new Set<string>();
+  let hasInvalidProviderRow = false;
+  let hasOtherUnrecognizedLine = false;
   for (const line of lines.slice(header + 1)) {
     if (line === '') continue;
     const match = PI_MODEL_ROW.exec(line);
-    if (match === null) return { status: 'unrecognized', stage: 'row' };
+    if (match === null) {
+      if (line.split(/\s+/u, 1)[0] === provider) hasInvalidProviderRow = true;
+      else hasOtherUnrecognizedLine = true;
+      continue;
+    }
     if (match[1] === provider) models.add(match[2]!);
   }
-  return { status: 'ok', models: [...models] };
+  return { status: 'table', models: [...models], hasInvalidProviderRow, hasOtherUnrecognizedLine };
 }
 
 /** Run `pi --offline --list-models` and return unique model IDs whose provider column matches `provider` exactly. */

@@ -303,12 +303,11 @@ async function probeAcpAuth(
 ): Promise<AntigravityAcpStatusV1['auth']> {
   const listed = await listPiProviderModels({ pi, provider: 'antigravity-acp', cwd: home, env });
   if (listed.status === 'error') return acpAuthUnknown('Pi could not list Antigravity ACP models.');
-  if (listed.status === 'unrecognized') {
-    return acpAuthUnknown(listed.stage === 'row'
-      ? 'Pi returned an unrecognized Antigravity ACP model row.'
-      : 'Pi returned an unrecognized model list.');
+  if (listed.status === 'unrecognized_list') return acpAuthUnknown('Pi returned an unrecognized model list.');
+  if (listed.status === 'empty' || listed.status === 'blank') {
+    return { status: 'unauthenticated', model_count: 0, models: [], detail: null };
   }
-  if (listed.models.some(id => !ACP_MODEL_ID.test(id))) {
+  if (listed.hasInvalidProviderRow || listed.models.some(id => !ACP_MODEL_ID.test(id))) {
     return acpAuthUnknown('Pi returned an unrecognized Antigravity ACP model row.');
   }
   if (listed.models.length === 0) return { status: 'unauthenticated', model_count: 0, models: [], detail: null };
