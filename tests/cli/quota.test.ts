@@ -871,8 +871,8 @@ ${agyCatalogScript(catalogs[branch], branch === 'unsupported' ? '1.4.9' : undefi
   });
 });
 
-function launchSeat(seat: string, env: Record<string, string>) {
-  return spawnSync(process.execPath, [CLI, 'seats', 'launch', seat, '--space', 'sp1', '--cwd', ROOT, '--task', 'Test launch', '--json'],
+function launchSeat(seat: string, env: Record<string, string>, cwd = ROOT, extraArgs: readonly string[] = []) {
+  return spawnSync(process.execPath, [CLI, 'seats', 'launch', seat, ...extraArgs, '--space', 'sp1', '--cwd', cwd, '--task', 'Test launch', '--json'],
     { cwd: ROOT, env, encoding: 'utf8', timeout: 40_000 });
 }
 
@@ -1002,6 +1002,164 @@ describe('rh seats launch availability', () => {
     expect(JSON.parse(readFileSync(tab, 'utf8')).argv).toContain('magpie');
     expect(existsSync(f.env.SEAT_POOL_LOG)).toBe(false);
   });
+
+  function piProviderLaunchFixture(options: {
+    readonly seat?: 'worker-light' | 'gatekeeper';
+    readonly model: string;
+    readonly piBody: string;
+    readonly withHookExtension?: boolean;
+  }) {
+    const f = poolFixture('pi');
+    const seat = options.seat ?? 'worker-light';
+    const seatCwd = realpathSync(mkdtempSync(join(f.home, 'seat-cwd-')));
+    const agentDirectory = join(f.home, 'pi-agent');
+    mkdirSync(agentDirectory, { recursive: true });
+    const shell = join(f.home, 'shell');
+    writeFileSync(shell, "#!/bin/sh\nprintf '%s\\n' 'RESULT[a smile :)' 'then a span `echo INJECTED-BY-BACKTICK`]'\n", { mode: 0o755 });
+    writeFileSync(join(agentDirectory, 'settings.json'), JSON.stringify({ shellPath: shell }));
+    const seats = {
+      ...DEFAULT_SEATS_CONFIG,
+      [seat]: { ...DEFAULT_SEATS_CONFIG[seat]!, runtime: 'pi' as const, model: options.model },
+    };
+    writeFileSync(join(f.home, '.repo-harness', 'config.json'), JSON.stringify({ seats }));
+    let hookExtension: string | null = null;
+    if (options.withHookExtension) {
+      hookExtension = join(f.env.BUN_INSTALL, 'install', 'global', 'node_modules', 'repo-harness', 'src', 'pi', 'extension.ts');
+      mkdirSync(join(f.env.BUN_INSTALL, 'install', 'global', 'node_modules', 'repo-harness', 'src', 'pi'), { recursive: true });
+      writeFileSync(hookExtension, 'export default () => {};\n');
+    }
+    const env = { ...f.env, PI_CODING_AGENT_DIR: agentDirectory };
+    writeFileSync(join(env.PATH, 'pi'), `#!${process.execPath}
+const { appendFileSync } = require('node:fs');
+appendFileSync(process.env.SEAT_POOL_LOG, JSON.stringify({
+  args: process.argv.slice(2),
+  cwd: process.cwd(),
+  agentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+  noColor: process.env.NO_COLOR ?? null,
+  forceColor: process.env.FORCE_COLOR ?? null,
+}) + '\\n');
+${options.piBody}
+`, { mode: 0o755 });
+    const tab = join(f.home, 'tab.json');
+    fixtureHerdr(env, tab);
+    const readCalls = () => existsSync(env.SEAT_POOL_LOG)
+      ? readFileSync(env.SEAT_POOL_LOG, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      : [];
+    return { env, seat, seatCwd, agentDirectory, hookExtension, tab, readCalls };
+  }
+
+  test.each([
+    {
+      scenario: 'no matching models',
+      piBody: `console.error('private-pi-stderr-secret');\nconsole.log('No models matching "antigravity-acp"');`,
+    },
+    {
+      scenario: 'no models available',
+      piBody: `console.log('No models available. Use /login to log into a provider.');`,
+    },
+    {
+      scenario: 'rows only for another provider matched by fuzzy search',
+      piBody: [
+        `console.log('provider              model                   context  max-out  thinking  images');`,
+        `console.log('antigravity-acp-beta  gemini-4-neon           1M       64K      yes       yes');`,
+        `console.log('openrouter            antigravity-acp/secret  200K     16K      yes       no');`,
+      ].join('\n'),
+    },
+  ])('refuses a Pi seat before opening a tab when Pi reports $scenario', ({ piBody }) => {
+    const f = piProviderLaunchFixture({ model: 'antigravity-acp/private-model-suffix', piBody });
+    const refused = launchSeat(f.seat, f.env, f.seatCwd);
+    expect([refused.status, refused.stdout]).toEqual([1, '']);
+    expect(JSON.parse(refused.stderr)).toEqual({
+      ok: false,
+      error: 'seat_provider_unavailable',
+      message: expect.stringMatching(/The worker-light seat cannot launch\. pi: Provider antigravity-acp is not installed or not signed in\. See seats\.worker-light\.model\. Available pool for worker-light:/u),
+    });
+    expect(refused.stderr).not.toContain('private-pi-stderr-secret');
+    expect(refused.stderr).not.toContain('private-model-suffix');
+    expect(refused.stderr).not.toContain('No models matching');
+    expect(existsSync(f.tab)).toBe(false);
+    expect(f.readCalls()).toEqual([{
+      args: ['--offline', '--list-models', 'antigravity-acp'],
+      cwd: f.seatCwd,
+      agentDir: f.agentDirectory,
+      noColor: '1',
+      forceColor: '0',
+    }]);
+  });
+
+  test('continues a Pi seat launch when Pi lists a row for the exact provider and forwards review extension flags', () => {
+    const f = piProviderLaunchFixture({
+      seat: 'gatekeeper',
+      model: 'antigravity-acp/gemini-4-neon',
+      withHookExtension: true,
+      piBody: [
+        `if (process.env.PI_LIST_MISSING === '1') { console.log('No models matching "antigravity-acp"'); process.exit(0); }`,
+        `console.log('provider              model           context  max-out  thinking  images');`,
+        `console.log('antigravity-acp-beta  other-model     1M       64K      yes       yes');`,
+        `console.log('antigravity-acp       gemini-4-neon   1M       64K      yes       yes');`,
+      ].join('\n'),
+    });
+    const refused = launchSeat('gatekeeper', { ...f.env, PI_LIST_MISSING: '1' }, f.seatCwd, ['--pr', '3759']);
+    expect([refused.status, refused.stdout]).toEqual([1, '']);
+    expect(JSON.parse(refused.stderr)).toMatchObject({
+      ok: false,
+      error: 'seat_provider_unavailable',
+      message: expect.stringMatching(/The gatekeeper seat cannot launch\. pi: Provider antigravity-acp is not installed or not signed in\. See seats\.gatekeeper\.model\. Available pool for gatekeeper:/u),
+    });
+    expect(existsSync(f.tab)).toBe(false);
+
+    const started = launchSeat('gatekeeper', f.env, f.seatCwd, ['--pr', '3759']);
+    expect(started.status, started.stderr).toBe(0);
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
+    expect(existsSync(f.tab)).toBe(true);
+    expect(f.readCalls()).toEqual([
+      {
+        args: ['--offline', '--no-extensions', '-e', f.hookExtension, '--list-models', 'antigravity-acp'],
+        cwd: f.seatCwd,
+        agentDir: f.agentDirectory,
+        noColor: '1',
+        forceColor: '0',
+      },
+      {
+        args: ['--offline', '--no-extensions', '-e', f.hookExtension, '--list-models', 'antigravity-acp'],
+        cwd: f.seatCwd,
+        agentDir: f.agentDirectory,
+        noColor: '1',
+        forceColor: '0',
+      },
+    ]);
+  });
+
+  test.each([
+    { scenario: 'a probe error', piBody: `console.error('private-probe-error'); process.exit(3);` },
+    { scenario: 'unknown text output', piBody: `console.log('0.1.0 private-unknown-text');` },
+    { scenario: 'empty output', piBody: '' },
+    {
+      scenario: 'a malformed table row',
+      piBody: `console.log('provider  model  context  max-out  thinking  images'); console.log('antigravity-acp bad-row-format');`,
+    },
+  ])('continues a Pi seat launch on $scenario', ({ piBody }) => {
+    const f = piProviderLaunchFixture({ model: 'antigravity-acp/gemini-4-neon', piBody });
+    const started = launchSeat(f.seat, f.env, f.seatCwd);
+    expect(started.status, started.stderr).toBe(0);
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
+    expect(started.stdout + started.stderr).not.toContain('private-probe-error');
+    expect(started.stdout + started.stderr).not.toContain('private-unknown-text');
+    expect(existsSync(f.tab)).toBe(true);
+    expect(f.readCalls()).toHaveLength(1);
+  });
+
+  test('continues a Pi seat launch when the provider probe times out', () => {
+    const f = piProviderLaunchFixture({
+      model: 'antigravity-acp/gemini-4-neon',
+      piBody: `setTimeout(() => {}, 30_000);`,
+    });
+    const started = launchSeat(f.seat, f.env, f.seatCwd);
+    expect(started.status, started.stderr).toBe(0);
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, placement: { tab: 'tb1', terminal: 't9' } });
+    expect(existsSync(f.tab)).toBe(true);
+    expect(f.readCalls()).toHaveLength(1);
+  }, 30_000);
 });
 
 describe('rh quota', () => {

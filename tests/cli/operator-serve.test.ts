@@ -407,6 +407,8 @@ esac
   test.skipIf(process.platform === 'win32').each([
     { scenario: 'listed models', status: 'unknown', models: ['gemini-3.1-pro'], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'antigravity-acp  gemini-3.1-pro  1M       64K      yes       yes'` },
     { scenario: 'no models', status: 'unauthenticated', models: [], command: `printf '%s\\n' 'No models matching "antigravity-acp"'` },
+    { scenario: 'another provider only', status: 'unauthenticated', models: [], command: `printf '%s\\n' 'provider              model          context  max-out  thinking  images' 'antigravity-acp-beta  gemini-3.1-pro  1M       64K      yes       yes'` },
+    { scenario: 'an unrecognized row', status: 'unknown', models: [], command: `printf '%s\\n' 'provider         model          context  max-out  thinking  images' 'antigravity-acp  ../private     1M       64K      yes       yes'` },
     { scenario: 'a probe failure', status: 'unknown', models: [], command: `printf '%s\\n' 'private process output' >&2; exit 3` },
   ])('Antigravity auth projects $scenario from the offline Pi probe with unreadable credentials', async expected => {
     const f = await acpServer();

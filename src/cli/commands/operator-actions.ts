@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import { promisify, stripVTControlCharacters } from 'node:util';
 import { readbackDiagram, readbackExitCode, type RenderPassOptions, type RenderPassResult } from '../../effects/operator/diagram-readback';
 import { fileURLToPath } from 'node:url';
 import { version as PACKAGE_VERSION } from '../../../package.json';
@@ -26,6 +24,7 @@ import { retryWindowsSharingRace, syncDirectoryDurably } from '../../effects/ato
 import { hcGet, hcKeys, hcLabel, hcVersion, herdrAppDo, herdrAppList, isHcAddress, RH_LABEL, RH_ROLE } from '../../effects/terminal/herdr-core';
 import { piAgentDir } from '../../effects/pi-agent-dir';
 import { piExecutable, resolvePiPathTarget } from '../../effects/pi-executable';
+import { listPiProviderModels } from '../../effects/board/pi-models';
 import {
   installPiAntigravityPackage, piAntigravityPackages, PI_ANTIGRAVITY_SOURCE, PI_ANTIGRAVITY_VERSION,
   recordedPiPackages, runPi,
@@ -292,9 +291,7 @@ function acpToolActivityStatus(path: () => string): AntigravityAcpStatusV1['tool
   }
 }
 
-const runAcpProbe = promisify(execFile);
-const ACP_MODEL_COLUMNS = /^provider\s+model\s+context\s+max-out\s+thinking\s+images$/u;
-const ACP_MODEL_ROW = /^antigravity-acp\s+([A-Za-z0-9][A-Za-z0-9._+-]{0,127})\s+\d+(?:\.\d+)?[KM]?\s+\d+(?:\.\d+)?[KM]?\s+(?:yes|no)\s+(?:yes|no)$/u;
+const ACP_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/u;
 const VERSION_TEXT = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/u;
 
 function acpAuthUnknown(detail: string): AntigravityAcpStatusV1['auth'] {
@@ -304,31 +301,21 @@ function acpAuthUnknown(detail: string): AntigravityAcpStatusV1['auth'] {
 async function probeAcpAuth(
   pi: NonNullable<ReturnType<typeof resolvePiPathTarget>>, home: string, env: NodeJS.ProcessEnv,
 ): Promise<AntigravityAcpStatusV1['auth']> {
-  try {
-    const { stdout } = await runAcpProbe(pi.command, [...pi.args, '--offline', '--list-models', 'antigravity-acp'], {
-      cwd: home, env: { ...env, NO_COLOR: '1', FORCE_COLOR: '0' },
-      timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true,
-    });
-    const lines = stripVTControlCharacters(stdout).trim().split(/\r?\n/u).map(line => line.trim());
-    const header = lines.findIndex(line => ACP_MODEL_COLUMNS.test(line));
-    if (header < 0 && !lines.some(line => line === '' || line === 'No models matching "antigravity-acp"' || line.startsWith('No models available.'))) {
-      return acpAuthUnknown('Pi returned an unrecognized model list.');
-    }
-    const rows = header < 0 ? [] : lines.slice(header + 1).filter(line => /^antigravity-acp(?:\s|$)/u.test(line));
-    const models = new Set<string>();
-    for (const row of rows) {
-      const id = ACP_MODEL_ROW.exec(row)?.[1];
-      if (id === undefined) return acpAuthUnknown('Pi returned an unrecognized Antigravity ACP model row.');
-      models.add(id);
-    }
-    if (models.size === 0) return { status: 'unauthenticated', model_count: 0, models: [], detail: null };
-    return {
-      status: 'unknown', model_count: models.size, models: [...models],
-      detail: 'Pi listed models in offline mode. Run /antigravity-acp status in Pi to verify live sign-in.',
-    };
-  } catch {
-    return acpAuthUnknown('Pi could not list Antigravity ACP models.');
+  const listed = await listPiProviderModels({ pi, provider: 'antigravity-acp', cwd: home, env });
+  if (listed.status === 'error') return acpAuthUnknown('Pi could not list Antigravity ACP models.');
+  if (listed.status === 'unrecognized') {
+    return acpAuthUnknown(listed.stage === 'row'
+      ? 'Pi returned an unrecognized Antigravity ACP model row.'
+      : 'Pi returned an unrecognized model list.');
   }
+  if (listed.models.some(id => !ACP_MODEL_ID.test(id))) {
+    return acpAuthUnknown('Pi returned an unrecognized Antigravity ACP model row.');
+  }
+  if (listed.models.length === 0) return { status: 'unauthenticated', model_count: 0, models: [], detail: null };
+  return {
+    status: 'unknown', model_count: listed.models.length, models: [...listed.models],
+    detail: 'Pi listed models in offline mode. Run /antigravity-acp status in Pi to verify live sign-in.',
+  };
 }
 
 function publicAcpPackageSource(source: string): string {

@@ -147,6 +147,11 @@ export function seatModelBlock(id: SeatId, seat: SeatConfigV1, seats: SeatsConfi
   return availabilityBlock(id, seat.runtime, status);
 }
 
+/** Block text when Pi's offline model list has no row for a seat's configured provider. */
+export function piProviderMissingBlock(id: SeatId, provider: string): string {
+  return `pi: Provider ${provider} is not installed or not signed in. See seats.${id}.model.`;
+}
+
 function recommendedEntries(id: SeatId, routing: SeatsConfigV1['routing'], probes: readonly SeatPoolProbe[]): PoolEntry[] {
   return SEAT_RECOMMENDED_MODELS[id].map(entry => poolEntry(entry, modelStatus(entry, runtimeProbe(probes, entry.runtime), routing, true)));
 }
