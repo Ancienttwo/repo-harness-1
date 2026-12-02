@@ -12,6 +12,7 @@ import {
 import type { BoardHostPortsV1 } from '../../core/board/board';
 import {
   OwnerInboxError,
+  assertOwnerDigestNowAllowed,
   formatOwnerInboxText,
   parseDigestTimes,
   parseOwnerDigestNow,
@@ -202,8 +203,10 @@ export function buildOwnerCommand(ports: OwnerCommandPorts = {}): Command {
       try {
         const repoRoot = cwd();
         const times = options.times === undefined ? undefined : parseDigestTimes(options.times);
-        const at = options.now === undefined ? now() : parseOwnerDigestNow(options.now);
+        const currentNow = now();
+        const at = options.now === undefined ? currentNow : parseOwnerDigestNow(options.now);
         const dry_run = options.dryRun === true;
+        assertOwnerDigestNowAllowed(at, currentNow, dry_run);
         const result = ports.runDigest
           ? await ports.runDigest({ repo_root: repoRoot, times, now: at, dry_run })
           : await runOwnerInboxDigest({
@@ -212,6 +215,7 @@ export function buildOwnerCommand(ports: OwnerCommandPorts = {}): Command {
               env: env(),
               times,
               at,
+              real_now: () => currentNow,
               dry_run,
               notify: ports.notify,
               collect_inbox: ports.collectInbox ? () => ports.collectInbox!(repoRoot, at) : undefined,

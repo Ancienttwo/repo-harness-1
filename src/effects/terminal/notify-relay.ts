@@ -4,7 +4,16 @@
 
 import { hostname } from 'node:os';
 import { isAutopilotParkCategory } from '../../core/board/autopilot';
-import { shouldNotifyHumanChannel } from '../../core/board/owner-inbox';
+import {
+  ATTENTION_FINDING_EVENT_KIND,
+  DISCORD_MAX_CONTENT_CHARS,
+  MERGE_OUTCOME_UNKNOWN_EVENT_KIND,
+  OWNER_DIGEST_EVENT_KIND,
+  TELEGRAM_MAX_TEXT_CHARS,
+  shouldNotifyHumanChannel,
+  splitHumanChannelText,
+  type BlockedBoardContextV1,
+} from '../../core/board/owner-inbox';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
@@ -30,6 +39,7 @@ export function renderNotifyConfig(config: NotifyConfig): string {
 
 interface TerminalFacts {
   readonly name: string | null;
+  readonly cwd: string | null;
   readonly labels: HcLabels;
   readonly app: string | null;
   readonly kind: string | null;
@@ -38,8 +48,31 @@ interface TerminalFacts {
 interface Target {
   readonly channel: NotifyChannel;
   readonly url: string;
-  readonly body: unknown;
+  readonly bodies: readonly unknown[];
   readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface NotifyEventInputV1 {
+  readonly repository: string | null;
+  readonly kind: string;
+  readonly data: Record<string, unknown>;
+  readonly text: string;
+  readonly skip_channels?: readonly NotifyChannel[];
+}
+
+export interface NotifyEventDeliveryResultV1 {
+  readonly status: 'sent' | 'failed' | 'not_configured';
+  readonly succeeded_channels: readonly NotifyChannel[];
+  readonly failed_channels: readonly NotifyChannel[];
+}
+
+export interface BlockedTurnClassifyInputV1 {
+  readonly terminal: string;
+  readonly cwd: string | null;
+  readonly repository: string | null;
+  readonly task: string | undefined;
+  readonly labels: HcLabels;
+  readonly blocked_kind: string | null;
 }
 
 const label = (labels: HcLabels, key: string, pattern: RegExp): string | undefined => {
@@ -55,18 +88,45 @@ function targets(
   includeHumanChannels = true,
 ): Target[] {
   const all: (Target | null)[] = [
-    { channel: 'webhook', url: config.WEBHOOK_URL!, body: envelope,
+    { channel: 'webhook', url: config.WEBHOOK_URL!, bodies: [envelope],
       headers: { authorization: `Bearer ${config.WEBHOOK_KEY}`, 'x-webhook-key': config.WEBHOOK_KEY } },
     includeHumanChannels && config.SLACK_WEBHOOK_URL ? { channel: 'slack', url: config.SLACK_WEBHOOK_URL,
-      body: { text: text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') } } : null,
+      bodies: [{ text: text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') }] } : null,
     includeHumanChannels && config.DISCORD_WEBHOOK_URL ? { channel: 'discord', url: config.DISCORD_WEBHOOK_URL,
-      body: { content: text.slice(0, 2000), allowed_mentions: { parse: [] } } } : null,
+      bodies: splitHumanChannelText(text, DISCORD_MAX_CONTENT_CHARS).map(content => ({ content, allowed_mentions: { parse: [] } })) } : null,
     includeHumanChannels && config.TELEGRAM_BOT_TOKEN && config.TELEGRAM_CHAT_ID
       ? { channel: 'telegram', url: `https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`,
-        body: { chat_id: config.TELEGRAM_CHAT_ID, text: text.slice(0, 4096) } } : null,
+        bodies: splitHumanChannelText(text, TELEGRAM_MAX_TEXT_CHARS).map(chunk => ({ chat_id: config.TELEGRAM_CHAT_ID, text: chunk })) } : null,
   ];
   return all.filter((target): target is Target => target !== null
     && (state === 'blocked' || config[`${CHANNEL_NAMES[target.channel]}_NOTIFY_DONE` as typeof NOTIFY_DONE_KEYS[number]] === '1'));
+}
+
+async function sendTargetBodies(
+  send: typeof fetch,
+  target: Target,
+): Promise<{ readonly ok: boolean; readonly status: number | null; readonly appFailed: boolean }> {
+  let status: number | null = null;
+  for (const body of target.bodies) {
+    const response = await send(target.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...target.headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      redirect: 'error',
+    });
+    status = response.status;
+    if (!response.ok) return { ok: false, status, appFailed: false };
+    // Telegram can refuse a message inside an HTTP 200.
+    if (target.channel === 'telegram') {
+      let payload: unknown;
+      try { payload = await response.json(); } catch { return { ok: false, status, appFailed: true }; }
+      if (typeof payload !== 'object' || payload === null || (payload as { ok?: unknown }).ok !== true) {
+        return { ok: false, status, appFailed: true };
+      }
+    }
+  }
+  return { ok: true, status, appFailed: false };
 }
 
 function postEventAllowsHumanChannels(event: { readonly kind: string; readonly data: Record<string, unknown> }): boolean {
@@ -78,27 +138,70 @@ function postEventAllowsHumanChannels(event: { readonly kind: string; readonly d
       touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
     });
   }
-  if (event.kind === 'owner.digest') {
+  if (event.kind === OWNER_DIGEST_EVENT_KIND) {
     return shouldNotifyHumanChannel({
-      kind: 'owner.digest',
+      kind: OWNER_DIGEST_EVENT_KIND,
       item_count: typeof event.data.item_count === 'number' ? event.data.item_count : 0,
     });
   }
-  if (event.kind === 'merge_outcome_unknown') {
-    return shouldNotifyHumanChannel({ kind: 'merge_outcome_unknown' });
+  if (event.kind === MERGE_OUTCOME_UNKNOWN_EVENT_KIND) {
+    return shouldNotifyHumanChannel({ kind: MERGE_OUTCOME_UNKNOWN_EVENT_KIND });
   }
-  if (event.kind === 'attention.finding') {
+  if (event.kind === ATTENTION_FINDING_EVENT_KIND) {
     const priority = event.data.priority;
-    if (priority === 'P0' || priority === 'P1' || priority === 'P2' || priority === 'P3') {
-      return shouldNotifyHumanChannel({
-        kind: 'attention_finding',
-        priority,
-        is_new: event.data.is_new === true,
-        touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
-      });
-    }
+    if (priority !== 'P0' && priority !== 'P1' && priority !== 'P2' && priority !== 'P3') return false;
+    return shouldNotifyHumanChannel({
+      kind: ATTENTION_FINDING_EVENT_KIND,
+      priority,
+      is_new: event.data.is_new === true,
+      touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
+    });
   }
   return true;
+}
+
+/**
+ * Send one bot event outside the relay (#1972, #3819) with per-channel delivery outcomes and optional
+ * `skip_channels` for partial-failure retries. Validates Telegram HTTP 200 `{ ok: true }` responses and
+ * splits long Discord/Telegram payloads cleanly at item/line boundaries.
+ */
+export async function postNotifyEventDetailed(
+  env: NodeJS.ProcessEnv,
+  event: NotifyEventInputV1,
+  send: typeof fetch = fetch,
+): Promise<NotifyEventDeliveryResultV1> {
+  let config: NotifyConfig | null;
+  try { config = readNotifyConfig(env); } catch {
+    return Object.freeze({ status: 'failed', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
+  }
+  if (config === null) {
+    return Object.freeze({ status: 'not_configured', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
+  }
+  let envelope: unknown;
+  try {
+    envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: event.data });
+  } catch {
+    return Object.freeze({ status: 'failed', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
+  }
+  const includeHumanChannels = postEventAllowsHumanChannels(event);
+  const skip = new Set<NotifyChannel>(event.skip_channels ?? []);
+  const selected = targets(config, 'blocked', envelope, event.text, includeHumanChannels)
+    .filter(target => !skip.has(target.channel));
+  const outcomes = await Promise.all(selected.map(async (target) => {
+    try {
+      const outcome = await sendTargetBodies(send, target);
+      return { channel: target.channel, ok: outcome.ok };
+    } catch {
+      return { channel: target.channel, ok: false };
+    }
+  }));
+  const succeeded = outcomes.filter(entry => entry.ok).map(entry => entry.channel);
+  const failed = outcomes.filter(entry => !entry.ok).map(entry => entry.channel);
+  return Object.freeze({
+    status: failed.length === 0 ? 'sent' : 'failed',
+    succeeded_channels: Object.freeze(succeeded),
+    failed_channels: Object.freeze(failed),
+  });
 }
 
 /**
@@ -106,22 +209,12 @@ function postEventAllowsHumanChannels(event: { readonly kind: string; readonly d
  * human channels (`Slack`, `Discord`, `Telegram`) follow `shouldNotifyHumanChannel` for gated kinds.
  * Each post has the 5 s timeout, and a failure is a result, never a throw.
  */
-export async function postNotifyEvent(env: NodeJS.ProcessEnv, event: { readonly repository: string | null; readonly kind: string; readonly data: Record<string, unknown>; readonly text: string }, send: typeof fetch = fetch): Promise<'sent' | 'failed' | 'not_configured'> {
-  let config;
-  try { config = readNotifyConfig(env); } catch { return 'failed'; }
-  if (config === null) return 'not_configured';
-  const envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: event.data });
-  const includeHumanChannels = postEventAllowsHumanChannels(event);
-  const results = await Promise.all(targets(config, 'blocked', envelope, event.text, includeHumanChannels).map(async (target) => {
-    try {
-      const response = await send(target.url, {
-        method: 'POST', headers: { 'content-type': 'application/json', ...target.headers },
-        body: JSON.stringify(target.body), signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error',
-      });
-      return response.ok;
-    } catch { return false; }
-  }));
-  return results.every(Boolean) ? 'sent' : 'failed';
+export async function postNotifyEvent(
+  env: NodeJS.ProcessEnv,
+  event: NotifyEventInputV1,
+  send: typeof fetch = fetch,
+): Promise<'sent' | 'failed' | 'not_configured'> {
+  return (await postNotifyEventDetailed(env, event, send)).status;
 }
 
 export interface NotifyRelayDeps {
@@ -129,6 +222,8 @@ export interface NotifyRelayDeps {
   readonly send?: typeof fetch;
   readonly now?: () => number;
   readonly host?: string;
+  /** Optional board-derived park/I1-I2 classifier for `agent.blocked` turns; injected by CLI host (`herdr-actions.ts`). */
+  readonly classifyBlocked?: (input: BlockedTurnClassifyInputV1) => Promise<BlockedBoardContextV1 | null> | BlockedBoardContextV1 | null;
   /** One line per attempt, for the relay terminal's screen. Never carries a config value. */
   readonly log?: (line: string) => void;
 }
@@ -148,10 +243,11 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
   const sent = new Map<string, Set<string>>();
   let queue = Promise.resolve();
 
-  const remember = (address: string, raw: { readonly name?: unknown; readonly labels?: unknown; readonly status?: unknown }) => {
+  const remember = (address: string, raw: { readonly name?: unknown; readonly cwd?: unknown; readonly labels?: unknown; readonly status?: unknown }) => {
     const status = raw.status as { readonly app?: unknown; readonly kind?: unknown } | null | undefined;
     terminals.set(address, {
       name: typeof raw.name === 'string' ? raw.name : null,
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : null,
       labels: typeof raw.labels === 'object' && raw.labels !== null ? raw.labels as HcLabels : {},
       app: typeof status?.app === 'string' ? status.app : null,
       kind: typeof status?.kind === 'string' ? status.kind : null,
@@ -166,14 +262,31 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
       return;
     }
     if (config === null) { log(`No notify config. Run: ${NOTIFY_INSTALL_COMMAND}`); return; }
-    const facts = terminals.get(address) ?? { name: null, labels: {}, app: null, kind: null };
+    const facts = terminals.get(address) ?? { name: null, cwd: null, labels: {}, app: null, kind: null };
     const at = now();
     const task = label(facts.labels, RH_LABEL.task, ID_PATTERN);
     const request = label(facts.labels, RH_LABEL.request, ID_PATTERN);
     const repository = label(facts.labels, RH_LABEL.repository, NAME_PATTERN) ?? null;
+    let boardContext: BlockedBoardContextV1 | null = null;
+    if (state === 'blocked' && deps.classifyBlocked !== undefined) {
+      try {
+        boardContext = await deps.classifyBlocked({
+          terminal: address,
+          cwd: facts.cwd,
+          repository,
+          task,
+          labels: facts.labels,
+          blocked_kind: facts.kind,
+        });
+      } catch {
+        boardContext = null;
+      }
+    }
     const data = {
       host, terminal: address, name: facts.name, agent: facts.app, blocked_kind: state === 'blocked' ? facts.kind : null,
       ...(task ? { task } : {}), ...(request ? { request_id: request } : {}),
+      ...(boardContext?.owner_park_category != null ? { owner_park_category: boardContext.owner_park_category } : {}),
+      ...(boardContext?.touches_i1_or_i2 === true ? { touches_i1_or_i2: true } : {}),
     };
     const envelope = botEvent({ source: 'herdr', repository, kind: `agent.${state}`, ts: new Date(at).toISOString(), data });
     const trace = [repository && `repo ${repository}`, task && `task ${task}`, request && `request ${request}`].filter(Boolean).join(' · ');
@@ -183,21 +296,21 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
     const results: Partial<Record<NotifyChannel, RelayAttemptV1>> = {};
     const includeHumanChannels = state === 'done'
       ? true
-      : shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: facts.kind, labels: facts.labels });
+      : shouldNotifyHumanChannel({
+          kind: 'agent.blocked',
+          blocked_kind: facts.kind,
+          owner_park_category: boardContext?.owner_park_category ?? null,
+          touches_i1_or_i2: boardContext?.touches_i1_or_i2 === true,
+        });
     // Channels are independent: one failure or exception never skips or hides another channel.
     await Promise.all(targets(config, state, envelope, text, includeHumanChannels).map(async target => {
       const key = `${turn}:${state}:${target.channel}`;
       if (done.has(key)) return;
       let ok = false;
       try {
-        const response = await send(target.url, {
-          method: 'POST', headers: { 'content-type': 'application/json', ...target.headers },
-          body: JSON.stringify(target.body), signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error',
-        });
-        ok = response.ok;
-        // Telegram can refuse a message inside an HTTP 200.
-        if (ok && target.channel === 'telegram') ok = (await response.json() as { ok?: unknown }).ok === true;
-        log(`${CHANNEL_NAMES[target.channel]}: HTTP ${response.status}${response.ok && !ok ? ' app-failed' : ''}`);
+        const outcome = await sendTargetBodies(send, target);
+        ok = outcome.ok;
+        log(`${CHANNEL_NAMES[target.channel]}: HTTP ${outcome.status ?? 'unknown'}${outcome.appFailed ? ' app-failed' : ''}`);
       } catch { log(`${CHANNEL_NAMES[target.channel]}: delivery failed.`); }
       if (ok) done.add(key);
       results[target.channel] = { at: new Date(at).toISOString(), result: ok ? 'succeeded' : 'failed' };

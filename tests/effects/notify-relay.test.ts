@@ -9,7 +9,7 @@ import { askMasked } from '../../src/cli/commands/herdr-actions';
 import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/terminal/herdr-core';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
-import { createNotifyRelay, postNotifyEvent, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
+import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
 import { tmpWorkspace } from '../helpers/repo-fixture';
 
 const ROOT = join(import.meta.dir, '../..');
@@ -209,6 +209,114 @@ describe('notify relay', () => {
       expect(await postNotifyEvent(f.env, event, send)).toBe('not_configured');
       expect(f.calls).toHaveLength(8);
     } finally { f.cleanup(); }
+  });
+
+  test('postNotifyEventDetailed splits long Discord/Telegram digests, validates Telegram { ok: true }, skips delivered channels on retry, and accepts dotted merge.outcome_unknown', async () => {
+    const f = relayFixture();
+    let telegramOk = false;
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = String(url);
+      f.calls.push({ url: targetUrl, init: init!, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      if (targetUrl.includes('telegram.org')) return new Response(JSON.stringify({ ok: telegramOk }), { status: 200 });
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    const longDigest = [
+      'Owner inbox (o/r) — 20 open items:',
+      ...Array.from({ length: 20 }, (_, i) => [
+        `${i + 1}. [owner_question] issue #${100 + i} (parent #1)`,
+        `   Question: Approve decision #${i + 1} ${'q'.repeat(160)}`,
+        `   URL: https://github.com/o/r/issues/${100 + i}#issuecomment-${2000 + i}`,
+      ].join('\n')),
+      'Reply in one message in the orchestrator or advisor pane. A GitHub comment or notify reply never starts an action.',
+    ].join('\n');
+    try {
+      const first = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
+        text: longDigest,
+      }, send);
+      expect(first).toEqual({
+        status: 'failed',
+        succeeded_channels: ['webhook', 'slack', 'discord'],
+        failed_channels: ['telegram'],
+      });
+      const discordPosts = f.calls.filter(call => call.url === DISCORD);
+      expect(discordPosts.length).toBeGreaterThan(2);
+      expect(discordPosts.every(call => typeof call.body.content === 'string' && call.body.content.length <= 2000)).toBe(true);
+      const discordText = discordPosts.map(call => String(call.body.content)).join('\n');
+      expect(discordText).toContain('https://github.com/o/r/issues/119#issuecomment-2019');
+      expect(discordText).toContain('A GitHub comment or notify reply never starts an action.');
+
+      const callsBeforeRetry = f.calls.length;
+      telegramOk = true;
+      const retry = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
+        text: longDigest,
+        skip_channels: first.succeeded_channels,
+      }, send);
+      expect(retry).toEqual({ status: 'sent', succeeded_channels: ['telegram'], failed_channels: [] });
+      const retryCalls = f.calls.slice(callsBeforeRetry);
+      expect(retryCalls.every(call => call.url.includes('telegram.org'))).toBe(true);
+      expect(retryCalls.length).toBeGreaterThan(1);
+      expect(retryCalls.every(call => typeof call.body.text === 'string' && call.body.text.length <= 4096)).toBe(true);
+      expect(retryCalls.map(call => String(call.body.text)).join('\n')).toContain('A GitHub comment or notify reply never starts an action.');
+
+      const callsBeforeMerge = f.calls.length;
+      const mergeOutcome = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'merge.outcome_unknown',
+        data: { pr: 401, error: 'merge_outcome_unknown' },
+        text: 'P0 merge_outcome_unknown on PR #401',
+      }, send);
+      expect(mergeOutcome.status).toBe('sent');
+      expect(f.calls.slice(callsBeforeMerge)).toHaveLength(4);
+      expect(assertBotEvent(f.calls[callsBeforeMerge]!.body)).toMatchObject({ kind: 'merge.outcome_unknown', data: { pr: 401 } });
+    } finally { f.cleanup(); }
+  });
+
+  test('relay escalates a permission-blocked turn to human channels when board-derived classifyBlocked reports a park or I1/I2 context', async () => {
+    const home = tmpWorkspace('rh-notify-board-context');
+    const env: NodeJS.ProcessEnv = { REPO_HARNESS_HOME: home };
+    mkdirSync(join(home, 'herdr'), { recursive: true, mode: 0o700 });
+    writeFileSync(notifyConfigPath(env), FULL_CONFIG, { mode: 0o600 });
+    const calls: Call[] = [];
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init!, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    const relay = createNotifyRelay({
+      env,
+      send,
+      now: () => AT,
+      host: 'mac',
+      log: () => {},
+      classifyBlocked: (input) => (
+        input.labels['repo-harness.issue'] === '3819'
+          ? { owner_park_category: 'owner_question', touches_i1_or_i2: false }
+          : null
+      ),
+    });
+    try {
+      relay.handle(snapshot(
+        terminal('t7', { ...labels, 'repo-harness.issue': '3819' }, { state: 'blocked', app: 'codex', kind: 'permission' }),
+        terminal('t8', { ...labels, 'repo-harness.issue': '3820' }, { state: 'blocked', app: 'codex', kind: 'permission' }),
+      ));
+      relay.handle(turn('t7', 'blocked'));
+      relay.handle(turn('t8', 'blocked'));
+      await relay.settled();
+      // t7 matches board park -> Bot + 3 human channels (4 calls); t8 has no park -> Bot only (1 call).
+      expect(calls).toHaveLength(5);
+      expect(calls.slice(0, 4).map(call => call.url)).toEqual([
+        'https://bot.example/routine', SLACK, DISCORD, `https://api.telegram.org/bot${TOKEN}/sendMessage`,
+      ]);
+      expect((calls[0]!.body.data as Record<string, unknown>).owner_park_category).toBe('owner_question');
+      expect(calls[4]!.url).toBe('https://bot.example/routine');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('the relay returns on a hangup and rejects when the stream ends on its own', async () => {

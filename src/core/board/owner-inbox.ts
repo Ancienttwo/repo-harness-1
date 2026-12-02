@@ -1,7 +1,10 @@
+import { NOTIFY_CHANNELS, type NotifyChannel } from '../decision/notify-relay-record';
 import { isRecord } from '../evidence/is-record';
+import type { BoardFindingV1 } from './attention';
 import { isAutopilotParkCategory, type AutopilotParkCategory } from './autopilot';
 import type { BoardItemV1, BoardV1 } from './board';
-import { readMergeHold, type BoardMergeHoldRecordV1, type BoardMergeHoldV1 } from './merge';
+import { pathHighHits } from './hazards';
+import { autopilotParkRequirements, readMergeHold, type BoardMergeHoldRecordV1, type BoardMergeHoldV1 } from './merge';
 import {
   DECISION_HEADER,
   commentId,
@@ -22,6 +25,13 @@ export const OWNER_DIGEST_STATE_PROTOCOL = 1 as const;
 export const OWNER_DIGEST_STATE_RELATIVE_PATH = 'repo-harness/owner-digest-state.json' as const;
 export const OWNER_DIGEST_LOCK_RELATIVE_PATH = `${OWNER_DIGEST_STATE_RELATIVE_PATH}.lock` as const;
 export const DEFAULT_OWNER_DIGEST_TIMES = Object.freeze(['09:00', '18:00'] as const);
+
+export const OWNER_DIGEST_EVENT_KIND = 'owner.digest' as const;
+export const MERGE_OUTCOME_UNKNOWN_EVENT_KIND = 'merge.outcome_unknown' as const;
+export const ATTENTION_FINDING_EVENT_KIND = 'attention.finding' as const;
+
+export const DISCORD_MAX_CONTENT_CHARS = 2000;
+export const TELEGRAM_MAX_TEXT_CHARS = 4096;
 
 export const RELEASE_SET_GO_HEADER = 'repo-harness release set go' as const;
 export { DECISION_HEADER };
@@ -87,33 +97,50 @@ export interface OwnerInboxCommentFieldsV1 {
   readonly deadline: string | null;
 }
 
+export interface ReleaseSetGoCommentFieldsV1 {
+  readonly reason: string;
+  readonly recommendation?: string | null;
+  readonly deadline?: string | null;
+  readonly after?: string | null;
+}
+
+export interface OwnerDigestPendingSlotV1 {
+  readonly slot: string;
+  readonly sent_channels: readonly NotifyChannel[];
+}
+
 export interface OwnerDigestStateV1 {
   readonly protocol: typeof OWNER_DIGEST_STATE_PROTOCOL;
   readonly last_sent_slot: string | null;
   readonly last_sent_at: string | null;
+  readonly pending_slot?: OwnerDigestPendingSlotV1 | null;
 }
 
 export type HumanChannelNotifyInputV1 =
   | {
-      readonly kind: 'attention_finding';
+      readonly kind: typeof ATTENTION_FINDING_EVENT_KIND;
       readonly priority: 'P0' | 'P1' | 'P2' | 'P3';
       readonly is_new: boolean;
       readonly touches_i1_or_i2?: boolean;
     }
   | {
-      readonly kind: 'merge_outcome_unknown';
+      readonly kind: typeof MERGE_OUTCOME_UNKNOWN_EVENT_KIND;
     }
   | {
       readonly kind: 'agent.blocked';
       readonly blocked_kind: string | null;
-      readonly labels?: Readonly<Record<string, string | undefined>>;
       readonly owner_park_category?: AutopilotParkCategory | null;
       readonly touches_i1_or_i2?: boolean;
     }
   | {
-      readonly kind: 'owner.digest';
+      readonly kind: typeof OWNER_DIGEST_EVENT_KIND;
       readonly item_count: number;
     };
+
+export interface BlockedBoardContextV1 {
+  readonly owner_park_category: AutopilotParkCategory | null;
+  readonly touches_i1_or_i2: boolean;
+}
 
 const DIGEST_TIME_PATTERN = /^([01][0-9]|2[0-3]):([0-5][0-9])$/u;
 const DIGEST_SLOT_PATTERN = /^\d{4}-\d{2}-\d{2}@(?:[01][0-9]|2[0-3]):[0-5][0-9]$/u;
@@ -152,7 +179,16 @@ function optionalField(body: string, name: string): string | null {
   return value === null || value === '' ? null : value;
 }
 
-/** Parse a positive relative duration (`30m`, `24h`, `7d`, `2w`, `60s`) into milliseconds; null when invalid. */
+const MAX_ECMA_DATE_MS = 8_640_000_000_000_000;
+const NOTIFY_CHANNEL_SET: ReadonlySet<string> = new Set(NOTIFY_CHANNELS);
+
+function formatFiniteIsoDate(ms: number): string | null {
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_ECMA_DATE_MS) return null;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+/** Parse a positive relative duration (`30m`, `24h`, `7d`, `2w`, `60s`) into milliseconds; null when invalid or out of range. */
 export function parseRelativeDurationMs(raw: string): number | null {
   const match = RELATIVE_DURATION.exec(raw.trim());
   if (match === null) return null;
@@ -160,16 +196,19 @@ export function parseRelativeDurationMs(raw: string): number | null {
   const unitMs = DURATION_UNIT_MS[match[2]!.toLowerCase()];
   if (!Number.isSafeInteger(amount) || unitMs === undefined) return null;
   const total = amount * unitMs;
-  return Number.isSafeInteger(total) && total > 0 ? total : null;
+  return Number.isSafeInteger(total) && total > 0 && total <= MAX_ECMA_DATE_MS ? total : null;
 }
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1 || day > 31) return false;
   const check = new Date(Date.UTC(year, month - 1, day));
-  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
+  return Number.isFinite(check.getTime())
+    && check.getUTCFullYear() === year
+    && check.getUTCMonth() === month - 1
+    && check.getUTCDate() === day;
 }
 
-/** Parse an explicit ISO-8601 date or timestamp into canonical UTC ISO-8601; null when invalid. */
+/** Parse an explicit ISO-8601 date or timestamp into canonical UTC ISO-8601; null when invalid or out of Date range. */
 export function parseIsoDeadline(raw: string): string | null {
   const trimmed = raw.trim();
   const dateOnly = ISO_DATE_ONLY.exec(trimmed);
@@ -177,7 +216,7 @@ export function parseIsoDeadline(raw: string): string | null {
     const year = Number(dateOnly[1]);
     const month = Number(dateOnly[2]);
     const day = Number(dateOnly[3]);
-    return isValidCalendarDate(year, month, day) ? new Date(Date.UTC(year, month - 1, day)).toISOString() : null;
+    return isValidCalendarDate(year, month, day) ? formatFiniteIsoDate(Date.UTC(year, month - 1, day)) : null;
   }
   const dateTime = ISO_DATETIME.exec(trimmed);
   if (dateTime === null) return null;
@@ -194,15 +233,14 @@ export function parseIsoDeadline(raw: string): string | null {
     const offMin = Number(offset.slice(4, 6));
     if (offHour > 23 || offMin > 59) return null;
   }
-  const ms = Date.parse(trimmed);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  return formatFiniteIsoDate(Date.parse(trimmed));
 }
 
 /**
  * Parse owner inbox fields from one protocol comment body.
  * `Reason:` -> `question`, optional `Recommendation:` -> `recommendation`,
  * optional `Default:` -> `default_action`, optional `Deadline:` or relative `After:`
- * (resolved from `createdAt`) -> `deadline`. Missing fields stay `null`; nothing is synthesized.
+ * (resolved from `createdAt`) -> `deadline`. Missing or out-of-range fields stay `null`; nothing is synthesized.
  */
 export function parseOwnerInboxCommentFields(body: string, createdAt: string): OwnerInboxCommentFieldsV1 {
   const question = optionalField(body, 'Reason');
@@ -218,11 +256,30 @@ export function parseOwnerInboxCommentFields(body: string, createdAt: string): O
       const baseMs = Date.parse(createdAt);
       const durationMs = parseRelativeDurationMs(afterRaw);
       if (Number.isFinite(baseMs) && durationMs !== null) {
-        deadline = new Date(baseMs + durationMs).toISOString();
+        deadline = formatFiniteIsoDate(baseMs + durationMs);
       }
     }
   }
   return Object.freeze({ question, recommendation, default_action, deadline });
+}
+
+/** Render one `repo-harness release set go` protocol comment. `rh board post release-set-go` uses this serializer. */
+export function renderReleaseSetGoComment(fields: ReleaseSetGoCommentFieldsV1): string {
+  return [
+    RELEASE_SET_GO_HEADER,
+    `Reason: ${fields.reason}`,
+    ...(fields.recommendation != null ? [`Recommendation: ${fields.recommendation}`] : []),
+    ...(fields.deadline != null ? [`Deadline: ${fields.deadline}`] : []),
+    ...(fields.after != null ? [`After: ${fields.after}`] : []),
+  ].join('\n');
+}
+
+/** Parse one `repo-harness release set go` protocol comment; null when header or required `Reason:` is missing. */
+export function parseReleaseSetGoComment(comment: BoardCommentV1): OwnerInboxCommentFieldsV1 | null {
+  const header = comment.body.replace(/\r\n/gu, '\n').split('\n', 1)[0]?.trim();
+  if (header !== RELEASE_SET_GO_HEADER) return null;
+  const parsed = parseOwnerInboxCommentFields(comment.body, comment.created_at);
+  return parsed.question === null ? null : parsed;
 }
 
 function findCommentByUrl(page: BoardCommentPageV1 | undefined, url: string): BoardCommentV1 | undefined {
@@ -322,8 +379,8 @@ function projectOpenReleaseSetGoEntries(
       return re.split(/\s+/u).some(token => commentId(token) === id);
     });
     if (resolved) continue;
-    const parsed = parseOwnerInboxCommentFields(entry.body, entry.created_at);
-    if (parsed.question === null) continue;
+    const parsed = parseReleaseSetGoComment(entry);
+    if (parsed === null || parsed.question === null) continue;
     items.push(Object.freeze({
       parent: parentNumber,
       target_kind: targetKind,
@@ -486,8 +543,31 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
-function localDateStamp(date: Date): string {
+/** Format a Date into its local calendar date `YYYY-MM-DD`. */
+export function localDateStamp(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * Forbid live `rh owner digest --now` sends on a future local date so `last_sent_slot` can never be stamped
+ * into the future and suppress real scheduled digests. Future local dates are allowed only with `--dry-run`.
+ */
+export function assertOwnerDigestNowAllowed(effectiveNow: Date, realNow: Date, dryRun: boolean): void {
+  if (!(effectiveNow instanceof Date) || !Number.isFinite(effectiveNow.getTime())) {
+    throw new OwnerInboxError('owner_inbox_invalid_option', 'now must be a valid Date');
+  }
+  if (!(realNow instanceof Date) || !Number.isFinite(realNow.getTime())) {
+    throw new OwnerInboxError('owner_inbox_invalid_option', 'real_now must be a valid Date');
+  }
+  if (dryRun) return;
+  const targetDate = localDateStamp(effectiveNow);
+  const currentDate = localDateStamp(realNow);
+  if (targetDate > currentDate) {
+    throw new OwnerInboxError(
+      'owner_inbox_invalid_option',
+      `--now local date ${targetDate} is in the future (today is ${currentDate}); pass --dry-run to preview future digest slots`,
+    );
+  }
 }
 
 /**
@@ -526,6 +606,38 @@ export function defaultOwnerDigestState(): OwnerDigestStateV1 {
   });
 }
 
+function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDigestPendingSlotV1 | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest state pending_slot must be an object or null');
+  }
+  const actual = Object.keys(value).sort().join(',');
+  if (actual !== 'sent_channels,slot') {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot]`);
+  }
+  const slot = value.slot;
+  if (typeof slot !== 'string' || !DIGEST_SLOT_PATTERN.test(slot)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.slot must be YYYY-MM-DD@HH:MM');
+  }
+  if (lastSentSlot !== null && slot <= lastSentSlot) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.slot must be newer than last_sent_slot');
+  }
+  const rawChannels = value.sent_channels;
+  if (!Array.isArray(rawChannels) || rawChannels.length === 0) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_channels must be a non-empty array of notify channels');
+  }
+  const seen = new Set<NotifyChannel>();
+  const channels: NotifyChannel[] = [];
+  for (const entry of rawChannels) {
+    if (typeof entry !== 'string' || !NOTIFY_CHANNEL_SET.has(entry) || seen.has(entry as NotifyChannel)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', `invalid or duplicate pending_slot channel: ${JSON.stringify(entry)}`);
+    }
+    seen.add(entry as NotifyChannel);
+    channels.push(entry as NotifyChannel);
+  }
+  return Object.freeze({ slot, sent_channels: Object.freeze(channels) });
+}
+
 /** Strict boundary decoder for `<git-common-dir>/repo-harness/owner-digest-state.json`. */
 export function decodeOwnerDigestState(value: unknown): OwnerDigestStateV1 {
   if (!isRecord(value)) {
@@ -535,9 +647,10 @@ export function decodeOwnerDigestState(value: unknown): OwnerDigestStateV1 {
     throw new OwnerInboxError('owner_inbox_invalid_state', `unsupported owner digest state protocol: ${String(value.protocol)}`);
   }
   const actual = Object.keys(value).sort().join(',');
-  const expected = 'last_sent_at,last_sent_slot,protocol';
-  if (actual !== expected) {
-    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest state fields are [${actual}], expected [${expected}]`);
+  const baseKeys = 'last_sent_at,last_sent_slot,protocol';
+  const withPendingKeys = 'last_sent_at,last_sent_slot,pending_slot,protocol';
+  if (actual !== baseKeys && actual !== withPendingKeys) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest state fields are [${actual}], expected [${baseKeys}] or [${withPendingKeys}]`);
   }
   const slot = value.last_sent_slot;
   const sentAt = value.last_sent_at;
@@ -550,10 +663,36 @@ export function decodeOwnerDigestState(value: unknown): OwnerDigestStateV1 {
   if ((slot === null) !== (sentAt === null)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest state last_sent_slot and last_sent_at must both be null or both be set');
   }
+  const pending = decodePendingSlot(value.pending_slot, slot);
   return Object.freeze({
     protocol: OWNER_DIGEST_STATE_PROTOCOL,
     last_sent_slot: slot,
     last_sent_at: sentAt,
+    ...(pending === null ? {} : { pending_slot: pending }),
+  });
+}
+
+/** Record partially delivered channels for `slot` without advancing `last_sent_slot`, so retries skip already-sent channels. */
+export function recordOwnerDigestPartialState(
+  previous: OwnerDigestStateV1,
+  slot: string,
+  sentChannels: readonly NotifyChannel[],
+): OwnerDigestStateV1 {
+  if (!DIGEST_SLOT_PATTERN.test(slot)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `invalid digest slot: ${JSON.stringify(slot)}`);
+  }
+  if (previous.last_sent_slot !== null && slot <= previous.last_sent_slot) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `partial digest slot ${slot} is not newer than last_sent_slot ${previous.last_sent_slot}`);
+  }
+  const unique = [...new Set(sentChannels)].filter(channel => NOTIFY_CHANNEL_SET.has(channel));
+  if (unique.length === 0) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest state requires at least one succeeded channel');
+  }
+  return Object.freeze({
+    protocol: OWNER_DIGEST_STATE_PROTOCOL,
+    last_sent_slot: previous.last_sent_slot,
+    last_sent_at: previous.last_sent_at,
+    pending_slot: Object.freeze({ slot, sent_channels: Object.freeze(unique) }),
   });
 }
 
@@ -569,6 +708,110 @@ export function recordOwnerDigestSentState(slot: string, now: Date): OwnerDigest
     last_sent_slot: slot,
     last_sent_at: now.toISOString(),
   });
+}
+
+/** Build the Bot webhook `data` envelope for an owner digest with actionable text and structured inbox items. */
+export function buildOwnerDigestWebhookData(slot: string, inbox: OwnerInboxV1, text: string): Record<string, unknown> {
+  return {
+    slot,
+    repository: inbox.repository,
+    parents: [...inbox.parents],
+    item_count: inbox.items.length,
+    text,
+    items: inbox.items.map(item => ({
+      parent: item.parent,
+      target_kind: item.target_kind,
+      target_number: item.target_number,
+      category: item.category,
+      question: item.question,
+      recommendation: item.recommendation,
+      default_action: item.default_action,
+      deadline: item.deadline,
+      url: item.url,
+      created_at: item.created_at,
+    })),
+  };
+}
+
+function splitLongLine(line: string, maxChars: number): string[] {
+  const parts: string[] = [];
+  let rest = line;
+  while (rest.length > maxChars) {
+    let splitAt = rest.lastIndexOf(' ', maxChars);
+    if (splitAt <= 0 || rest.slice(0, splitAt).trim().length === 0) splitAt = maxChars;
+    const head = rest.slice(0, splitAt).trimEnd();
+    parts.push(head.length > 0 ? head : rest.slice(0, maxChars));
+    rest = rest.slice(splitAt).trimStart();
+  }
+  if (rest.length > 0) parts.push(rest);
+  return parts;
+}
+
+function splitBlockByLines(block: string, maxChars: number): string[] {
+  const chunks: string[] = [];
+  let current = '';
+  for (const line of block.split('\n')) {
+    const pieces = line.length <= maxChars ? [line] : splitLongLine(line, maxChars);
+    for (const piece of pieces) {
+      if (current.length === 0) {
+        current = piece;
+      } else if (current.length + 1 + piece.length <= maxChars) {
+        current = `${current}\n${piece}`;
+      } else {
+        chunks.push(current);
+        current = piece;
+      }
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * Split human-channel text (Discord <= 2000 chars, Telegram <= 4096 chars) cleanly along logical item/line
+ * boundaries without dropping trailing URLs or reply instructions.
+ */
+export function splitHumanChannelText(text: string, maxChars: number): readonly string[] {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+    throw new OwnerInboxError('owner_inbox_invalid_option', `maxChars must be a positive integer: ${String(maxChars)}`);
+  }
+  if (text.length <= maxChars) return Object.freeze([text]);
+  const lines = text.split('\n');
+  const blocks: string[] = [];
+  let blockLines: string[] = [];
+  for (const line of lines) {
+    const isContinuation = blockLines.length > 0 && /^\s+/u.test(line);
+    if (isContinuation) {
+      blockLines.push(line);
+    } else {
+      if (blockLines.length > 0) blocks.push(blockLines.join('\n'));
+      blockLines = [line];
+    }
+  }
+  if (blockLines.length > 0) blocks.push(blockLines.join('\n'));
+
+  const chunks: string[] = [];
+  let current = '';
+  for (const block of blocks) {
+    if (block.length > maxChars) {
+      if (current.length > 0) {
+        chunks.push(current);
+        current = '';
+      }
+      chunks.push(...splitBlockByLines(block, maxChars));
+      continue;
+    }
+    if (current.length === 0) {
+      current = block;
+    } else if (current.length + 1 + block.length <= maxChars) {
+      current = `${current}\n${block}`;
+    } else {
+      chunks.push(current);
+      current = block;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return Object.freeze(chunks);
 }
 
 function targetLabel(item: OwnerInboxItemV1): string {
@@ -603,17 +846,17 @@ export function formatOwnerInboxText(inbox: OwnerInboxV1): string {
 /**
  * Pure human-channel immediate-push gate (`Slack`, `Discord`, `Telegram`).
  * Allows immediate push ONLY for:
- * - new P0 attention findings
- * - new P1 attention findings on I1/I2
- * - `merge_outcome_unknown`
+ * - new P0 attention findings (`attention.finding`)
+ * - new P1 attention findings on I1/I2 (`attention.finding`)
+ * - `merge.outcome_unknown`
  * - `agent.blocked` tied to owner parks or I1/I2 blocks (never routine worker permission prompts)
  * - non-empty `owner.digest` deliveries
  */
 export function shouldNotifyHumanChannel(input: HumanChannelNotifyInputV1): boolean {
   switch (input.kind) {
-    case 'merge_outcome_unknown':
+    case MERGE_OUTCOME_UNKNOWN_EVENT_KIND:
       return true;
-    case 'attention_finding':
+    case ATTENTION_FINDING_EVENT_KIND:
       if (!input.is_new) return false;
       if (input.priority === 'P0') return true;
       return input.priority === 'P1' && input.touches_i1_or_i2 === true;
@@ -623,15 +866,150 @@ export function shouldNotifyHumanChannel(input: HumanChannelNotifyInputV1): bool
       if (typeof input.blocked_kind === 'string' && OWNER_IMMEDIATE_BLOCKED_KINDS.has(input.blocked_kind.trim().toLowerCase())) {
         return true;
       }
-      const parkLabel = input.labels?.['repo-harness.park'];
-      if (isAutopilotParkCategory(parkLabel)) return true;
-      const securityLabel = input.labels?.['repo-harness.security']?.trim().toLowerCase();
-      if (securityLabel === 'i1' || securityLabel === 'i2') return true;
       return false;
     }
-    case 'owner.digest':
+    case OWNER_DIGEST_EVENT_KIND:
       return Number.isSafeInteger(input.item_count) && input.item_count > 0;
   }
+}
+
+const I1_I2_HIGH_SIGNALS: ReadonlySet<string> = new Set(['secrets', 'deletion']);
+const PARK_CATEGORY_PRECEDENCE: readonly AutopilotParkCategory[] = Object.freeze([
+  'high_security_uncertain',
+  'deployment_request',
+  'owner_question',
+]);
+
+function hasCredentialLabel(labels: readonly string[] | undefined): boolean {
+  return labels?.some(label => label.trim().toLowerCase() === 'touches:credentials') ?? false;
+}
+
+function filesTouchI1OrI2(files: readonly string[] | null | undefined): boolean {
+  if (files == null) return false;
+  return pathHighHits(files).some(hit => I1_I2_HIGH_SIGNALS.has(hit.signal));
+}
+
+function holdParkCategories(hold: BoardMergeHoldV1 | null | undefined, issueNumber?: number | null): AutopilotParkCategory[] {
+  if (hold == null || hold.status !== 'held') return [];
+  const categories: AutopilotParkCategory[] = [];
+  for (const record of hold.holds) {
+    if (record.park === undefined) continue;
+    if (record.issues !== null && issueNumber != null && !record.issues.includes(issueNumber)) continue;
+    categories.push(record.park.category);
+  }
+  return categories;
+}
+
+/** True when an attention finding's linked issues or pull requests touch I1 (credentials/secrets) or I2 (irreversible deletion). */
+export function findingTouchesI1OrI2(board: BoardV1, finding: Pick<BoardFindingV1, 'issues' | 'pull_requests'>): boolean {
+  const issueSet = new Set(finding.issues);
+  const prSet = new Set(finding.pull_requests);
+  for (const item of board.items) {
+    if (!issueSet.has(item.number)) continue;
+    if (hasCredentialLabel(item.labels)) return true;
+    if (holdParkCategories(item.merge_hold).includes('high_security_uncertain')) return true;
+  }
+  for (const pr of board.pull_requests) {
+    const linked = prSet.has(pr.number)
+      || (pr.state === 'open' && [...pr.closes, ...pr.refs].some(number => issueSet.has(number)));
+    if (!linked) continue;
+    if (pr.autopilot_merge?.required_park?.category === 'high_security_uncertain') return true;
+    if (holdParkCategories(pr.merge_hold).includes('high_security_uncertain')) return true;
+    if (filesTouchI1OrI2(pr.files)) return true;
+  }
+  return false;
+}
+
+/** Build the dotted `attention.finding` notify event payload for an urgent new attention finding. */
+export function buildAttentionFindingNotifyEvent(
+  board: BoardV1,
+  finding: BoardFindingV1,
+  touchesI1OrI2: boolean,
+): {
+  readonly repository: string | null;
+  readonly kind: typeof ATTENTION_FINDING_EVENT_KIND;
+  readonly data: Record<string, unknown>;
+  readonly text: string;
+} {
+  return {
+    repository: notifyEventRepositoryName(board.repository),
+    kind: ATTENTION_FINDING_EVENT_KIND,
+    data: {
+      parent: board.parent.number,
+      rule: finding.rule,
+      priority: finding.priority,
+      route: finding.route,
+      is_new: true,
+      touches_i1_or_i2: touchesI1OrI2,
+      issues: [...finding.issues],
+      pull_requests: [...finding.pull_requests],
+      terminals: [...finding.terminals],
+      message: finding.message,
+    },
+    text: `[rh-attention] ${finding.priority} ${finding.rule} (${board.repository} #${board.parent.number}): ${finding.message}`,
+  };
+}
+
+/** Build the dotted `merge.outcome_unknown` notify event payload when publication merge exits 5. */
+export function buildMergeOutcomeUnknownNotifyEvent(input: {
+  readonly repository: string;
+  readonly pr: number;
+  readonly parent?: number | null;
+  readonly message: string;
+}): {
+  readonly repository: string | null;
+  readonly kind: typeof MERGE_OUTCOME_UNKNOWN_EVENT_KIND;
+  readonly data: Record<string, unknown>;
+  readonly text: string;
+} {
+  return {
+    repository: notifyEventRepositoryName(input.repository),
+    kind: MERGE_OUTCOME_UNKNOWN_EVENT_KIND,
+    data: {
+      repository: input.repository,
+      pr: input.pr,
+      ...(input.parent != null ? { parent: input.parent } : {}),
+      error: 'merge_outcome_unknown',
+      message: input.message,
+    },
+    text: `P0 merge_outcome_unknown (${input.repository} PR #${input.pr}${input.parent != null ? `, parent #${input.parent}` : ''}): ${input.message}. Stop and inspect on GitHub before any retry.`,
+  };
+}
+
+/**
+ * Pure board-derived classification for an `agent.blocked` turn.
+ * Combines active PR/issue/parent park holds, `touches:credentials` labels, `AUTOPILOT_OWNER_PARK_PATHS`,
+ * and `REVIEW_HIGH_LIST` I1/I2 (`secrets`/`deletion`) signals so human-channel escalation uses real board state.
+ */
+export function classifyBoardBlockedContext(input: {
+  readonly pr_hold?: BoardMergeHoldV1 | null;
+  readonly pr_files?: readonly string[] | null;
+  readonly pr_labels?: readonly string[];
+  readonly issue_hold?: BoardMergeHoldV1 | null;
+  readonly issue_labels?: readonly string[];
+  readonly parent_hold?: BoardMergeHoldV1 | null;
+  readonly issue_number?: number | null;
+}): BlockedBoardContextV1 | null {
+  const categories = new Set<AutopilotParkCategory>([
+    ...holdParkCategories(input.pr_hold),
+    ...holdParkCategories(input.issue_hold),
+    ...holdParkCategories(input.parent_hold, input.issue_number),
+  ]);
+  const touchesCredentials = hasCredentialLabel(input.pr_labels) || hasCredentialLabel(input.issue_labels);
+  if (input.pr_files !== undefined || touchesCredentials) {
+    for (const park of autopilotParkRequirements(input.pr_files ?? [], touchesCredentials)) {
+      categories.add(park.category);
+    }
+  }
+  const touchesI1OrI2 = touchesCredentials
+    || categories.has('high_security_uncertain')
+    || filesTouchI1OrI2(input.pr_files);
+  const ownerParkCategory = PARK_CATEGORY_PRECEDENCE.find(category => categories.has(category)) ?? null;
+  if (ownerParkCategory === null && !touchesI1OrI2) return null;
+  return Object.freeze({
+    owner_park_category: ownerParkCategory,
+    touches_i1_or_i2: touchesI1OrI2,
+  });
 }
 
 /** Sanitize `owner/name` into a valid `botEvent` repository name (no slashes; null when invalid). */

@@ -8,6 +8,12 @@ import {
 import type { AutopilotQuotaAuthorityV1 } from '../../core/board/autopilot';
 import type { BoardHostPortsV1, BoardV1 } from '../../core/board/board';
 import { liveSeats } from '../../core/board/desk';
+import {
+  ATTENTION_FINDING_EVENT_KIND,
+  buildAttentionFindingNotifyEvent,
+  findingTouchesI1OrI2,
+  shouldNotifyHumanChannel,
+} from '../../core/board/owner-inbox';
 import { SEAT_IDS, isReviewSeat, type SeatId } from '../../core/board/seats-settings';
 import { BoardSourceError } from '../../core/board/source';
 import { isBlockingSeverity, type ReviewSeverity } from '../../core/review/finding-severity';
@@ -25,6 +31,7 @@ import {
   type ReviewWindowNoticeV1,
 } from './attention-window';
 import { BoardCollectError, GhOutputLimitError } from './collect';
+import type { OwnerDigestNotify } from './owner-inbox';
 import type { ReviewObserver } from './review';
 
 /**
@@ -236,6 +243,7 @@ interface DeferredWindowCarry {
   readonly suppressed_refusals_by_terminal: ReadonlyMap<string, ReadonlyMap<string, number>>;
 }
 const deferredWindowCarries = new Map<string, DeferredWindowCarry>();
+const notifiedUrgentFindings = new Map<string, Set<string>>();
 
 function repositoryIdFromLogPath(path: string): number | null {
   const match = ATTENTION_LOG_NAME.exec(basename(path));
@@ -300,6 +308,9 @@ export interface AttentionWindowInput {
   /** The board that the window before read; A22 compares with it. */
   readonly previous?: BoardV1 | null;
   readonly host: AttentionHostPortsV1;
+  /** Optional notify port for immediate human-channel pushes on new P0 and new I1/I2 P1 findings (#3819). */
+  readonly notify?: OwnerDigestNotify;
+  readonly env?: NodeJS.ProcessEnv;
   /** Optional effect seam to look up live stage seats when `collect` fails 3 times before any prior board was read. */
   readonly seat_terminals?: () => ReturnType<BoardHostPortsV1['seatTerminals']>;
   readonly now?: () => Date;
@@ -438,6 +449,34 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
     if (held.length > 0) next.set(slot, new Map(held));
   }
   for (const finding of attention.findings) log({ kind: 'finding', rule: finding.rule, route: finding.route, message: finding.message });
+  if (input.deliver && input.notify !== undefined) {
+    const priorNotified = notifiedUrgentFindings.get(input.log_path) ?? new Set<string>();
+    const retainedNotified = new Set([...priorNotified].filter(key => open.has(key)));
+    const alreadyInPrior = new Set<string>();
+    for (const entries of prior.values()) {
+      for (const key of entries.keys()) alreadyInPrior.add(attentionBaseFindingKey(key));
+    }
+    for (const finding of attention.findings) {
+      const key = attentionFindingKey(finding);
+      const isNew = !retainedNotified.has(key) && !alreadyInPrior.has(key);
+      if (!isNew) continue;
+      const touchesI1OrI2 = findingTouchesI1OrI2(board, finding);
+      if (!shouldNotifyHumanChannel({
+        kind: ATTENTION_FINDING_EVENT_KIND,
+        priority: finding.priority,
+        is_new: true,
+        touches_i1_or_i2: touchesI1OrI2,
+      })) continue;
+      try {
+        const delivery = await input.notify(input.env ?? process.env, buildAttentionFindingNotifyEvent(board, finding, touchesI1OrI2));
+        if (delivery.status === 'sent') retainedNotified.add(key);
+      } catch {
+        // Urgent notify delivery is best-effort and never aborts the attention watcher loop.
+      }
+    }
+    if (retainedNotified.size > 0) notifiedUrgentFindings.set(input.log_path, retainedNotified);
+    else notifiedUrgentFindings.delete(input.log_path);
+  }
   const nowMs = started.getTime();
   const rawCarry = deferredWindowCarries.get(input.log_path);
   const carry = rawCarry !== undefined && nowMs >= rawCarry.started_ms ? rawCarry : undefined;
