@@ -341,9 +341,10 @@ describe("Bootstrap Script Contracts", () => {
       expect(plan.stdout).toContain(`Done state: a package of ${planVersion} is on npm. Step 1 passed on ${third} before the first publish, so a continued run skips it and runs only: cd ${worktree}`);
       expect(plan.stdout).toContain(`3. bash scripts/release-owner-steps.sh wait repo-harness-operator-web ${planVersion} && bash scripts/release-owner-steps.sh wait repo-harness ${planVersion} && bash scripts/release-owner-steps.sh check published ${planVersion}`);
       expect(plan.stdout).toContain(`4. git tag -a v${planVersion} ${third}`);
-      // #3062/#3715: the released-managed-values rebuild follows check tagged (step 6), before the post-release steps.
-      expect(plan.stdout).toContain("7. bun scripts/check-released-managed-values.ts --write\n   It reads the release tags and writes one file, assets/released-managed-values.v1.json; it pushes nothing. Put that file in one Low PR (like PR #3014) and merge it: until it lands, every other PR fails \"released managed values\".");
-      expect(plan.stdout).toContain(`8. bun add -g repo-harness@${planVersion} --no-cache && rh update --version ${planVersion}`);
+      // #3830: release prep records managed values from HEAD, so plan omits any post-tag record PR step.
+      expect(plan.stdout).not.toContain("check-released-managed-values.ts --write");
+      expect(plan.stdout).toContain("Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes:");
+      expect(plan.stdout).toContain(`7. bun add -g repo-harness@${planVersion} --no-cache && rh update --version ${planVersion}`);
       expect(plan.stdout).toContain(`Run step ${planVersion}.`);
       expect(plan.stdout).toContain("--repository-id 42");
       // Each npm call saw an empty scratch npmrc outside HOME, never the owner's.
@@ -399,10 +400,13 @@ describe("Bootstrap Script Contracts", () => {
       expect(run("plan", "1.3.0").stderr).toContain("has no [1.3.0] section");
       writeFileSync(join(repo, "packages/operator-web/package.json"), `{\n  "name": "repo-harness-operator-web",\n  "version": "1.6.0"\n}\n`);
       git("commit", "-qam", "web version only");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(run("plan", "1.6.0").stderr).toContain("no first-parent commit on origin/main sets package.json and packages/operator-web/package.json to version 1.6.0");
       const coreBump = release("1.6.0");
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
-      expect(run("plan", "1.6.0").stderr).toContain(`packages/operator-web/package.json already has version 1.6.0 at the parent of ${coreBump}`);
+      expect(run("plan", "1.6.0").stdout).toContain(`Release GO: repo-harness 1.6.0 at ${coreBump}`);
       release("1.5.0");
       git("rm", "-q", "--cached", "scripts/release-owner-steps.sh");
       git("commit", "-q", "--amend", "-m", "release 1.5.0 without the owner steps");
@@ -417,6 +421,32 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("notes", "1.7.0").stdout).toBe("\n- Seven.\n");
+      // #3830: amending CHANGELOG notes after non-release commits resolves plan to the amended commit without reset/re-cut,
+      // and subsequent non-release commits (including non-version package.json edits) keep check tagged bound to the release commit.
+      release("1.8.0");
+      mkdirSync(join(repo, "src"), { recursive: true });
+      writeFileSync(join(repo, "src/feature.ts"), "export const feature = 1;\n");
+      git("add", "src/feature.ts");
+      git("commit", "-qm", "feature after initial prep");
+      writeFileSync(join(repo, "docs/CHANGELOG.md"), "# Changelog\n\n## [1.8.0] - 2026-11-13\n\nAmended 1.8.0.\n\n### Upgrade\n\nRun step 1.8.0 amended.\n\n### Changed\n\n- Amended.\n\n## [1.7.0]\n\nOld.\n");
+      git("commit", "-qam", "amend 1.8.0 notes without stamp reset");
+      const amendedSha = git("rev-parse", "HEAD");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      const amendedPlan = run("plan", "1.8.0");
+      expect(amendedPlan.status).toBe(0);
+      expect(amendedPlan.stdout).toContain(`Release GO: repo-harness 1.8.0 at ${amendedSha}`);
+      expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
+      git("tag", "-a", "v1.8.0", amendedSha, "-m", "v1.8.0");
+      git("push", "-q", "origin", "v1.8.0");
+      writeFileSync(join(repo, "src/after.ts"), "export const after = 1;\n");
+      git("add", "src/after.ts");
+      git("commit", "-qm", "feature after tag");
+      writeFileSync(join(repo, "package.json"), `{\n  "name": "repo-harness",\n  "version": "1.8.0",\n  "description": "dep bump"\n}\n`);
+      git("commit", "-qam", "non-version package.json edit after tag");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
       // The wait polls npm until it shows the version; one that never shows fails with the package name.
       const waitEnv = { RELEASE_WAIT_INTERVAL: "0", RELEASE_WAIT_POLLS: "5" };
       const shown = runIn(repo, ["wait", "repo-harness-operator-web", "9.9.9"], { ...waitEnv, NPM_VIEW: "third" });

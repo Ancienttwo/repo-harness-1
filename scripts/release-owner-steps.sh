@@ -37,30 +37,56 @@ json_field() {
   bun -e 'const value = JSON.parse(await Bun.stdin.text()); console.log(process.argv[1].split(".").reduce((v, k) => v?.[k], value) ?? "")' "$1"
 }
 
-# The release commit is the first-parent commit on the remote main that set package.json to the version. The
+has_release_notes() {
+  local version="$1" sha="$2"
+  git cat-file -e "$sha:docs/CHANGELOG.md" 2>/dev/null || return 1
+  # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
+  git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" '
+    index($0, heading) == 1 { found = 1 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+manifest_version_at() {
+  local sha="$1" file="$2"
+  git cat-file -e "$sha:$file" 2>/dev/null || return 0
+  git show "$sha:$file" | json_field version
+}
+
+commit_changes_release_surface() {
+  local version="$1" sha="$2" parent_pkg parent_console
+  git rev-parse -q --verify "$sha^1" >/dev/null || return 0
+  parent_pkg="$(manifest_version_at "$sha^1" package.json)"
+  parent_console="$(manifest_version_at "$sha^1" "$CONSOLE_DIR/package.json")"
+  [[ "$parent_pkg" != "$version" || "$parent_console" != "$version" ]] && return 0
+  ! git diff --quiet "$sha^1" "$sha" -- docs/CHANGELOG.md deploy/release-checklists/
+}
+
+# The release commit is the newest first-parent commit on the remote main that touches a release surface
+# (manifests, CHANGELOG, or release checklists) and holds the version in both package manifests. The
 # local remote ref must equal the live remote: a stale ref would bind the steps to an old main.
 release_commit() {
-  local version="$1" live local_ref sha candidate file got
+  local version="$1" live local_ref sha fallback_sha candidate pkg_ver console_ver
   live="$(git ls-remote "$REMOTE" refs/heads/main | cut -f1)" || fail "git ls-remote $REMOTE refs/heads/main failed."
   local_ref="$(git rev-parse -q --verify "refs/remotes/$REMOTE/main" || true)"
   [[ -n "$live" ]] || fail "git ls-remote $REMOTE refs/heads/main returned no commit."
   [[ "$live" == "$local_ref" ]] || fail "$REMOTE/main is $local_ref, the remote is $live. Run git fetch $REMOTE first."
   sha=""
-  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -S"\"version\": \"${version}\"" -- package.json); do
-    if [[ "$(git show "$candidate:package.json" | json_field version)" == "$version" ]]; then
+  fallback_sha=""
+  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md deploy/release-checklists/); do
+    pkg_ver="$(manifest_version_at "$candidate" package.json)"
+    [[ "$pkg_ver" == "$version" ]] || continue
+    console_ver="$(manifest_version_at "$candidate" "$CONSOLE_DIR/package.json")"
+    [[ "$console_ver" == "$version" ]] || continue
+    commit_changes_release_surface "$version" "$candidate" || continue
+    if has_release_notes "$version" "$candidate"; then
       sha="$candidate"
       break
     fi
+    [[ -n "$fallback_sha" ]] || fallback_sha="$candidate"
   done
-  [[ -n "$sha" ]] || fail "no first-parent commit on $REMOTE/main sets package.json version ${version}."
-  # Both versions change in the release commit: a version already in its parent was bumped by another commit.
-  for file in package.json "$CONSOLE_DIR/package.json"; do
-    got="$(git show "$sha:$file" | json_field version)"
-    [[ "$got" == "$version" ]] || fail "$file at $sha has version $got, not ${version}."
-    git rev-parse -q --verify "$sha^1" >/dev/null || continue
-    got="$(git show "$sha^1:$file" | json_field version)"
-    [[ "$got" != "$version" ]] || fail "$file already has version ${version} at the parent of $sha; $sha is not the release commit."
-  done
+  sha="${sha:-$fallback_sha}"
+  [[ -n "$sha" ]] || fail "no first-parent commit on $REMOTE/main sets package.json and $CONSOLE_DIR/package.json to version ${version}."
   echo "$sha"
 }
 
@@ -199,14 +225,12 @@ A step whose result shows it is done (npm shows the version, the tag is at ${sha
 4. git tag -a v${version} ${sha} -m "${core_name} ${version}" && git push ${REMOTE} v${version}
 5. bash scripts/release-owner-steps.sh notes ${version} > ${worktree}.notes.md && gh release create v${version} --repo ${slug} --verify-tag --title "${core_name} ${version}" --notes-file ${worktree}.notes.md
 6. bash scripts/release-owner-steps.sh check tagged ${version}
-7. bun scripts/check-released-managed-values.ts --write
-   It reads the release tags and writes one file, assets/released-managed-values.v1.json; it pushes nothing. Put that file in one Low PR (like PR #3014) and merge it: until it lands, every other PR fails "released managed values".
 
-Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes. Step 7 is a release follow-up and needs no decision:
-8. bun add -g ${core_name}@${version} --no-cache && rh update --version ${version}
-9. The upgrade steps of the release notes:
+Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes:
+7. bun add -g ${core_name}@${version} --no-cache && rh update --version ${version}
+8. The upgrade steps of the release notes:
 ${upgrade:-   (the [${version}] section has no Upgrade part)}
-10. Each of the orchestrator and advisor seats writes its handoff. Close its old pane, then start it again:
+9. Each of the orchestrator and advisor seats writes its handoff. Close its old pane, then start it again:
    herdr-app do tab.new --name "\$(rh seats argv orchestrator --repository-id ${repository_id} --json | jq -r .tab)" --space <space> --folder <checkout> --argv "\$(rh seats argv orchestrator --repository-id ${repository_id})"
    herdr-app do pane.split --direction right --pane <orchestrator pane> --argv "\$(rh seats argv advisor --repository-id ${repository_id})"
 EOF

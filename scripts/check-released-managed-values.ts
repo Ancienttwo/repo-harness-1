@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 /**
- * Rebuilds the released managed values from the release tags and fails when
- * `assets/released-managed-values.v1.json` differs. (#2708)
+ * Rebuilds the released managed values from the release tags reachable from HEAD
+ * (plus an untagged release-prep HEAD) and fails when
+ * `assets/released-managed-values.v1.json` differs. (#2708, #3830)
  *
  * update and upgrade may change a managed value only when it equals a value
- * that a release rendered. This list is that proof. The tags are the only
- * authority: the script reads each renderer at its tag and the file is a
- * projection of it. `--write` regenerates the file.
+ * that a release rendered. This list is that proof. The tags (and the prepared
+ * release at HEAD before tagging) are the only authority: the script reads each
+ * renderer at its ref and the file is a projection of it. `--write` regenerates
+ * the file.
  *
  * Bash renderers run from a scratch copy of the tag (`scripts/lib` and the
  * assets they read), so their output is the released output. TypeScript
@@ -102,18 +104,48 @@ function compareTags(a: string, b: string): number {
   return 0;
 }
 
-/** Stable release tags `vX.Y.Z` from the first release that renders a managed value. */
+/** Stable release tags `vX.Y.Z` reachable from HEAD, from the first release that renders a managed value. */
 export function releaseTags(repoRoot: string): string[] {
-  const tags = git(repoRoot, ['tag', '--list', 'v*']).toString().split('\n').filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
+  const tags = git(repoRoot, ['tag', '--merged', 'HEAD', '--list', 'v*']).toString().split('\n').filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
   if (!tags.includes(FIRST_RELEASE)) throw new Error(`release tag ${FIRST_RELEASE} is missing; fetch the tags (git fetch --tags)`);
   return tags.filter((tag) => compareTags(tag, FIRST_RELEASE) >= 0).sort(compareTags);
+}
+
+interface ReleaseEntry {
+  readonly ref: string;
+  readonly tag: string;
+}
+
+function headPreparedVersion(repoRoot: string): string | null {
+  const exists = spawnSync('git', ['cat-file', '-e', 'HEAD:package.json'], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
+  if (exists.error) throw new Error(`git cat-file failed: ${exists.error.message}`);
+  if (exists.status !== 0) return null;
+  const raw = git(repoRoot, ['cat-file', 'blob', 'HEAD:package.json']).toString('utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`HEAD:package.json is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!isPlainObject(parsed) || typeof parsed.version !== 'string') return null;
+  return /^\d+\.\d+\.\d+$/.test(parsed.version) ? `v${parsed.version}` : null;
+}
+
+function defaultReleaseEntries(repoRoot: string): ReleaseEntry[] {
+  const tags = releaseTags(repoRoot);
+  const entries: ReleaseEntry[] = tags.map((tag) => ({ ref: tag, tag }));
+  const prepared = headPreparedVersion(repoRoot);
+  if (prepared !== null && compareTags(prepared, tags.at(-1)!) > 0) {
+    entries.push({ ref: 'HEAD', tag: prepared });
+  }
+  return entries;
 }
 
 class TagTree {
   private readonly files: ReadonlySet<string>;
 
-  constructor(readonly repoRoot: string, readonly tag: string) {
-    this.files = new Set(git(repoRoot, ['ls-tree', '-r', '--name-only', tag]).toString().split('\n').filter(Boolean));
+  constructor(readonly repoRoot: string, readonly ref: string, readonly tag: string = ref) {
+    this.files = new Set(git(repoRoot, ['ls-tree', '-r', '--name-only', ref]).toString().split('\n').filter(Boolean));
   }
 
   has(path: string): boolean {
@@ -123,7 +155,7 @@ class TagTree {
   private readonly blobs = new Map<string, Buffer>();
 
   readBytes(path: string): Buffer {
-    if (!this.blobs.has(path)) this.blobs.set(path, git(this.repoRoot, ['cat-file', 'blob', `${this.tag}:${path}`]));
+    if (!this.blobs.has(path)) this.blobs.set(path, git(this.repoRoot, ['cat-file', 'blob', `${this.ref}:${path}`]));
     return this.blobs.get(path)!;
   }
 
@@ -144,7 +176,7 @@ class TagTree {
   materialize(dir: string, paths: readonly string[]): void {
     const present = paths.filter((path) => this.has(path) || [...this.files].some((file) => file.startsWith(`${path}/`)));
     if (present.length === 0) return;
-    const archive = git(this.repoRoot, ['archive', '--format=tar', this.tag, '--', ...present]);
+    const archive = git(this.repoRoot, ['archive', '--format=tar', this.ref, '--', ...present]);
     const tar = spawnSync('tar', ['-x', '-C', dir], { input: archive, maxBuffer: MAX_BUFFER });
     if (tar.status !== 0) throw new Error(`tar failed for ${this.tag}: ${tar.stderr.toString().trim()}`);
   }
@@ -226,7 +258,7 @@ const BASH_WRITER_DEFINITION = `(^|[^A-Za-z0-9_])(function[[:space:]]+(${BASH_WR
 function hasBashWriters(tree: TagTree): boolean {
   if (tree.tag !== 'HEAD' && !/^v\d+\.\d+\.\d+$/.test(tree.tag)) throw new Error(`${tree.tag}: not a release tag or HEAD`);
   if (tree.tag !== 'HEAD' && compareTags(tree.tag, LAST_RELEASE_WITH_BASH_WRITERS) <= 0) return true;
-  const grep = spawnSync('git', ['grep', '-l', '-E', BASH_WRITER_DEFINITION, tree.tag, '--', 'scripts'], { cwd: tree.repoRoot, maxBuffer: MAX_BUFFER });
+  const grep = spawnSync('git', ['grep', '-l', '-E', BASH_WRITER_DEFINITION, tree.ref, '--', 'scripts'], { cwd: tree.repoRoot, maxBuffer: MAX_BUFFER });
   if (grep.status === 1) return false;
   if (grep.status === 0) throw new Error(`${tree.tag}: defines a bash writer after ${LAST_RELEASE_WITH_BASH_WRITERS} (${grep.stdout.toString().trim().split('\n').join(', ')}); a later release must not write managed values from bash`);
   throw new Error(`git grep failed for ${tree.tag}: ${grep.stderr.toString().trim() || `exit ${grep.status}`}`);
@@ -650,9 +682,13 @@ async function inPool<T, R>(items: readonly T[], limit: number, run: (item: T) =
   return results;
 }
 
-/** `refs` defaults to the release tags; HEAD reads the current tree as an unreleased release. */
-export async function buildReleasedManagedValues(repoRoot: string, refs: readonly string[] = releaseTags(repoRoot)): Promise<ReleasedManagedValues> {
-  const releases = [...refs];
+/**
+ * `refs` defaults to the release tags reachable from HEAD, plus `HEAD` labeled with its
+ * `package.json` version when preparing an untagged release; explicit `refs` read those exact refs.
+ */
+export async function buildReleasedManagedValues(repoRoot: string, refs?: readonly string[]): Promise<ReleasedManagedValues> {
+  const entries: ReleaseEntry[] = refs !== undefined ? refs.map((ref) => ({ ref, tag: ref })) : defaultReleaseEntries(repoRoot);
+  const releases = entries.map((entry) => entry.tag);
   const scratch = mkdtempSync(join(tmpdir(), 'released-managed-values-'));
   const packageScripts = new Map<string, Set<string>>();
   const referenceConfigs = new Map<string, Set<string>>();
@@ -664,7 +700,7 @@ export async function buildReleasedManagedValues(repoRoot: string, refs: readonl
   const legacy = new Map<string, Set<string>>();
   const hookRenderings = new Map<string, HookRendering>();
   try {
-    const trees = releases.map((tag) => new TagTree(repoRoot, tag));
+    const trees = entries.map((entry) => new TagTree(repoRoot, entry.ref, entry.tag));
     const bashWriters = trees.map(hasBashWriters);
     const bashRenders = await inPool(trees.map((tree, index) => [tree, bashWriters[index]!] as const), availableParallelism(), ([tree, writers]) => runBashRenderers(tree, writers, scratch));
     const installerHooks = await inPool(trees, availableParallelism(), (tree) => installerHookRenderings(tree, scratch));

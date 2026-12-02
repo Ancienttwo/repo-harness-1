@@ -131,4 +131,68 @@ describe("released managed values", () => {
       ].join("\n"),
     })).rejects.toThrow("v0.1.2: unknown global rules renderer");
   });
+
+  test("ignores release tags not merged into HEAD and records an untagged prepared HEAD as v<version> (#3830)", async () => {
+    const repoRoot = tmpWorkspace("released-managed-values-tags");
+    const writeFile = (path: string, text: string) => {
+      mkdirSync(join(repoRoot, path, ".."), { recursive: true });
+      writeFileSync(join(repoRoot, path), text);
+    };
+    const baseBashLib = [
+      "pi_factor_factory_gitignore_entries() { printf '%s\\n' .claude/.factor-cache/; }",
+      "pi_default_runtime_block() { printf '%s\\n%s\\n%s\\n' '# BEGIN: x' \"$1\" '# END: x'; }",
+      "pi_ensure_task_sync() {",
+      '  pkg.scripts["check:brain"] = "repo-harness brain check";',
+      "}",
+      "",
+    ].join("\n");
+    const freeBashLib = "pi_install_factor_factory() {\n  return 0\n}\n";
+    const stopHook = { hooks: { Stop: [{ hooks: [{ type: "command", command: "repo-harness-hook Stop --route default" }] }] } };
+    const bashHook = {
+      hooks: {
+        ...stopHook.hooks,
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "repo-harness-hook PreToolUse --route bash" }] }],
+      },
+    };
+    try {
+      initGitRepo(repoRoot);
+      writeFile("scripts/lib/project-init-lib.sh", baseBashLib);
+      commitAll(repoRoot, "v0.1.2");
+      expect(run("git", ["tag", "v0.1.2"], repoRoot).status).toBe(0);
+
+      // A newer release tag on another branch must not fail PRs based before that release.
+      expect(run("git", ["checkout", "-b", "release-train"], repoRoot).status).toBe(0);
+      writeFile("scripts/lib/project-init-lib.sh", freeBashLib);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.33.0" }));
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(stopHook));
+      commitAll(repoRoot, "v0.33.0");
+      expect(run("git", ["tag", "v0.33.0"], repoRoot).status).toBe(0);
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      writeFile("README.md", "# open PR before v0.33.0\n");
+      commitAll(repoRoot, "open PR");
+      const openPr = await buildReleasedManagedValues(repoRoot);
+      expect(openPr.releases).toEqual(["v0.1.2"]);
+      expect(openPr.hookRenderings.entries).toEqual([]);
+
+      // Preparing an untagged release at HEAD records v<version> with values identical to post-tag output.
+      expect(run("git", ["checkout", "release-train"], repoRoot).status).toBe(0);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.33.1" }));
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(bashHook));
+      commitAll(repoRoot, "prepare 0.33.1");
+      const prepared = await buildReleasedManagedValues(repoRoot);
+      expect(prepared.releases).toEqual(["v0.1.2", "v0.33.0", "v0.33.1"]);
+      expect(prepared.hookRenderings.entries).toContainEqual({
+        event: "PreToolUse",
+        block: { matcher: "Bash" },
+        hook: { command: "repo-harness-hook PreToolUse --route bash", type: "command" },
+      });
+
+      expect(run("git", ["tag", "v0.33.1"], repoRoot).status).toBe(0);
+      const tagged = await buildReleasedManagedValues(repoRoot);
+      expect(renderReleasedManagedValues(tagged)).toBe(renderReleasedManagedValues(prepared));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });
