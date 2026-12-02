@@ -20,10 +20,19 @@ import {
   formatAdvisorTimerTickMessage,
   isAutopilotEnabled,
 } from '../src/core/board/autopilot';
+import {
+  classifyAdvisorPlanPriority,
+  classifyBotIssueEvent,
+  diffOpenIssuesSinceTick,
+  formatCapacityReadyNotice,
+  isStandaloneIssueReadyAfterIntake,
+  validateAdvisorPlan,
+} from '../src/core/board/autopilot-tick-delivery';
+import { seatAccountQuotas } from '../src/core/board/seat-routing';
 import { evaluateBoardAttention } from '../src/core/board/attention';
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../src/core/board/attention-delivery';
 import { BOARD_PROTOCOL, type BoardPullRequestV1, type BoardSeatTerminalReadV1, type BoardTerminalV1, type BoardV1 } from '../src/core/board/board';
-import { BoardSourceError } from '../src/core/board/source';
+import { BoardSourceError, decodeStandaloneOpenIssuesPage } from '../src/core/board/source';
 import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL } from '../src/core/board/parents';
 import { SEAT_RESET_TRANSCRIPT_BYTES, seatResetClaimPath, seatResetDirectory } from '../src/core/board/seat-reset';
 import { DEFAULT_SEATS_CONFIG } from '../src/core/board/seats-settings';
@@ -41,6 +50,7 @@ import {
   ADVISOR_TIMER_START_TIMEOUT_MS,
   AUTOPILOT_STATE_REFRESH_MS,
   AdvisorTimerError,
+  ISSUE_CHANGE_POLL_MS,
   advisorTimerLogPath,
   advisorTimerTerminalRepository,
   advisorTimerTicker,
@@ -2299,4 +2309,391 @@ test('advisor-timer wakes <1s from hcEvents with reconnect/fallback, emits capac
   } finally {
     abort.abort();
   }
+});
+
+test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriority, and validateAdvisorPlan enforce #3833 rules', () => {
+  const sinceIso = '2026-12-02T10:00:00.000Z';
+  const sinceMs = Date.parse(sinceIso);
+  expect(diffOpenIssuesSinceTick([], sinceMs)).toEqual({ new_issues: [], changed_issues: [] });
+  expect(diffOpenIssuesSinceTick([
+    { number: 40, created_at: '2026-12-02T09:50:00.000Z', updated_at: sinceIso },
+  ], null)).toEqual({ new_issues: [], changed_issues: [] });
+  expect(diffOpenIssuesSinceTick([
+    { number: 42, created_at: '2026-12-02T10:02:00.000Z', updated_at: '2026-12-02T10:05:00.000Z' },
+    { number: 35, created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T10:01:00.000Z' },
+    { number: 40, created_at: '2026-12-02T09:00:00.000Z', updated_at: sinceIso },
+    { number: 38, created_at: '2026-12-02T10:01:00.000Z', updated_at: '2026-12-02T10:01:00.000Z' },
+  ], sinceMs)).toEqual({
+    new_issues: [38, 42],
+    changed_issues: [35],
+  });
+
+  expect(classifyBotIssueEvent({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    kind: 'issue.edited',
+    repository: 'aimpact-inc/repo-harness',
+    data: { number: 3833 },
+  }, 'aimpact-inc/repo-harness')).toBe('issue_changed');
+  expect(classifyBotIssueEvent({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    kind: 'issue.labeled',
+    repository: 'repo-harness',
+    data: { number: 3833 },
+  }, 'aimpact-inc/repo-harness')).toBe('issue_changed');
+  expect(classifyBotIssueEvent({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    kind: 'issue.edited',
+    repository: 'other/repo',
+    data: { number: 3833 },
+  }, 'aimpact-inc/repo-harness')).toBeNull();
+  expect(classifyBotIssueEvent({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    kind: 'issue.comment',
+    repository: 'aimpact-inc/repo-harness',
+    data: { number: 3833 },
+  }, 'aimpact-inc/repo-harness')).toBeNull();
+
+  expect(classifyAdvisorPlanPriority({ ready_to_dispatch: ['#3833 — route:codex'], busy: 3, target: 5 })).toBe('P1');
+  expect(classifyAdvisorPlanPriority({ ready_to_dispatch: ['#3833 — route:codex'], busy: 5, target: 5 })).toBe('P3');
+  expect(classifyAdvisorPlanPriority({ ready_to_dispatch: ['none'], busy: 1, target: 5 })).toBe('P3');
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['none'],
+    blocked: ['#3833 blocked by #3798'],
+    dispatchable_issues: [3833],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'status_only_plan_forbidden' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: [],
+    blocked: ['#101 blocked by #100', '#102'],
+    open_issues: [101, 102, 103],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({
+    ok: false,
+    reason: 'missing_open_issue_reasons',
+    missing_issues: [102, 103],
+  });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: [],
+    blocked: ['#101 blocked by #100'],
+    needs_owner: ['#102 high_security_uncertain: rotates API credential'],
+    open_issues: [101, 102],
+    busy: 2,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P3' });
+});
+
+test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAdvisorTimerTickMessage cover standalone intake and #3833 directives', () => {
+  const clockIso = '2026-12-02T10:00:00.000Z';
+  expect(formatCapacityReadyNotice({
+    repository_id: 1186405141,
+    parent: 3799,
+    busy: 3,
+    target: 5,
+    ready_units: 2,
+  })).toBe('[rh-notice] capacity-ready #3799 repository=1186405141 workers=3/5 free=2 ready=2: run `rh board dispatch --parent 3799 --space <space>`.');
+
+  expect(formatCapacityReadyNotice({
+    repository_id: 1186405141,
+    parent: null,
+    busy: 4,
+    target: 5,
+    standalone_issues: [3840, 3838, 3840],
+  })).toContain('capacity-ready standalone repository=1186405141 workers=4/5 free=1 ready=2 standalone=#3838, #3840');
+
+  expect(formatCapacityReadyNotice({
+    repository_id: 1186405141,
+    parent: 3799,
+    busy: 4,
+    target: 5,
+    ready_units: 1,
+    standalone_issues: [3840],
+  })).toContain('ready=1 standalone=#3840');
+
+  const decodedStandalone = decodeStandaloneOpenIssuesPage({
+    repository: {
+      nameWithOwner: 'aimpact-inc/repo-harness',
+      issues: {
+        pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: [
+          {
+            number: 3840,
+            title: 'Standalone candidate',
+            url: 'https://github.com/aimpact-inc/repo-harness/issues/3840',
+            state: 'OPEN',
+            milestone: null,
+            createdAt: clockIso,
+            updatedAt: clockIso,
+            labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+            parent: null,
+            subIssuesSummary: { total: 0 },
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+            blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+          },
+          {
+            number: 3841,
+            title: 'Child issue ignored',
+            url: 'https://github.com/aimpact-inc/repo-harness/issues/3841',
+            state: 'OPEN',
+            milestone: null,
+            createdAt: clockIso,
+            updatedAt: clockIso,
+            labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }] },
+            parent: { number: 3799 },
+            subIssuesSummary: { total: 0 },
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+            blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+          },
+          {
+            number: 3842,
+            title: 'Standalone with open PR',
+            url: 'https://github.com/aimpact-inc/repo-harness/issues/3842',
+            state: 'OPEN',
+            milestone: null,
+            createdAt: clockIso,
+            updatedAt: clockIso,
+            labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }] },
+            parent: null,
+            subIssuesSummary: { total: 0 },
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+            blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [{ source: { __typename: 'PullRequest', state: 'OPEN', body: 'Closes #3842', repository: { nameWithOwner: 'aimpact-inc/repo-harness' } } }] },
+          },
+        ],
+      },
+    },
+  }, 'aimpact-inc/repo-harness');
+  expect(decodedStandalone.candidates.map(item => item.number)).toEqual([3840, 3842]);
+  expect(decodedStandalone.open_pr_bodies).toEqual(['Closes #3842']);
+
+  const healthyQuotas = seatAccountQuotas(healthyQuotaReport(Date.parse(clockIso)).accounts, DEFAULT_SEATS_CONFIG.routing);
+  const emptyComments = { comments: [], truncated: false, total_count: 0 };
+  expect(isStandaloneIssueReadyAfterIntake({
+    number: 3840,
+    labels: ['tier:low', 'route:simple_fast'],
+    blocked_by: [],
+    comments: emptyComments,
+    has_open_pr: false,
+    has_live_worker: false,
+    parked: false,
+    seats: DEFAULT_SEATS_CONFIG,
+    quota: healthyQuotas,
+  })).toBe(true);
+  expect(isStandaloneIssueReadyAfterIntake({
+    number: 3840,
+    labels: ['tier:low', 'route:simple_fast'],
+    blocked_by: [],
+    comments: emptyComments,
+    has_open_pr: true,
+    has_live_worker: false,
+    parked: false,
+    seats: DEFAULT_SEATS_CONFIG,
+    quota: healthyQuotas,
+  })).toBe(false);
+  expect(isStandaloneIssueReadyAfterIntake({
+    number: 3840,
+    labels: ['tier:low', 'route:simple_fast', 'status:deferred'],
+    blocked_by: [],
+    comments: emptyComments,
+    has_open_pr: false,
+    has_live_worker: false,
+    parked: false,
+    seats: DEFAULT_SEATS_CONFIG,
+    quota: healthyQuotas,
+  })).toBe(false);
+
+  const tickText = formatAdvisorTimerTickMessage({
+    repository_id: 1186405141,
+    repository: 'aimpact-inc/repo-harness',
+    parents: [3799],
+    new_issues: [3840, 3841],
+    changed_issues: [3833],
+    now: new Date(clockIso),
+    state: defaultAutopilotState(),
+  });
+  expect(tickText).toContain('new=#3840, #3841');
+  expect(tickText).toContain('changed=#3833');
+  expect(tickText).toContain('status-only plans are forbidden');
+  expect(tickText).toContain('for EVERY open issue why it cannot start');
+  expect(tickText).toContain('#3823');
+  expect(tickText).not.toContain('owner approval needed');
+});
+
+test('advisorTimerTicker wakes within <1s on issue events, falls back to 15m poll, respects advisor_busy, and emits standalone capacity-ready (#3833)', async () => {
+  const repo = createTempGitRepo('rh-autopilot-issue-wake-');
+  const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
+  let clock = Date.parse('2026-12-02T10:00:00.000Z');
+  startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, cadence_minutes: 60, now: new Date(clock) });
+
+  let openIssues = [
+    {
+      number: 3799,
+      title: 'Parent #3799',
+      url: 'https://github.com/aimpact-inc/repo-harness/issues/3799',
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-02T09:00:00.000Z',
+      sub_issues: { total: 4, completed: 1 },
+    },
+    {
+      number: 3833,
+      title: 'Existing standalone #3833',
+      url: 'https://github.com/aimpact-inc/repo-harness/issues/3833',
+      created_at: '2026-12-01T01:00:00.000Z',
+      updated_at: '2026-12-02T09:30:00.000Z',
+      sub_issues: { total: 0, completed: 0 },
+    },
+  ];
+  let advisorStatus: string | null = 'idle';
+  let workers = 5;
+  let readyStandalone: number[] = [];
+
+  const tick = advisorTimerTicker({
+    repository_id: 1186405141,
+    repo_root: repo,
+    host: fakeTimerHost(sent),
+    ports: {
+      readState: () => readAutopilotState(repo),
+      recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
+      readParents: () => ({ ...fakeParents([3799], clock), open_issues: openIssues }),
+      readSeats,
+      readQuota: () => healthyQuotaReport(clock),
+      seatTerminals: () => ({
+        status: 'observed',
+        terminals: [
+          fakeAdvisorTerminal('t10', advisorStatus, 'advisor'),
+          fakeAdvisorTerminal('t61s', 'idle', 'orchestrator'),
+          ...Array.from({ length: workers }, (_, i) => fakeAdvisorTerminal(`tw-${i}`, 'working', 'worker')),
+        ],
+      }),
+      isAdvisorInReset: () => false,
+      readReadyUnits: () => [],
+      readReadyStandaloneIssues: () => readyStandalone,
+    },
+  });
+
+  // 1. Initial tick sends cleanly and waits up to 60s; an issue.opened bot-event wakes it in <1s.
+  const abort = new AbortController();
+  let pushIssueEvent: ((event: unknown) => void) | null = null;
+  let closedIssueSub = false;
+  try {
+    const cycle1Promise = runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 60_000,
+      now: () => new Date(clock),
+      subscribeIssueEvents: (_repoId, onEvent) => {
+        pushIssueEvent = onEvent;
+        return { close: () => { closedIssueSub = true; } };
+      },
+      signal: abort.signal,
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).not.toContain('new=');
+    expect(sent[0]!.text).not.toContain('changed=');
+
+    // 2. While waiting in runAdvisorTimerCycle, an issue.opened bot-event wakes within <1s.
+    clock += 1_000;
+    openIssues = [
+      ...openIssues,
+      {
+        number: 3850,
+        title: 'Fresh issue #3850',
+        url: 'https://github.com/aimpact-inc/repo-harness/issues/3850',
+        created_at: new Date(clock).toISOString(),
+        updated_at: new Date(clock).toISOString(),
+        sub_issues: { total: 0, completed: 0 },
+      },
+    ];
+    const startedWait = Date.now();
+    pushIssueEvent!({
+      protocol: 'repo-harness.bot-event/v1',
+      source: 'github',
+      kind: 'issue.opened',
+      repository: 'aimpact-inc/repo-harness',
+      data: { number: 3850 },
+    });
+    expect(await cycle1Promise).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(Date.now() - startedWait).toBeLessThan(1_000);
+
+    clock += 500;
+    const wokeResult = await runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 10,
+      now: () => new Date(clock),
+      subscribeIssueEvents: (_repoId, onEvent) => {
+        pushIssueEvent = onEvent;
+        return { close: () => { closedIssueSub = true; } };
+      },
+      signal: abort.signal,
+    });
+    expect(wokeResult).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.text).toContain('new=#3850');
+
+    // 3. With no issue events, 10m returns not_due (capped to 15m poll); 15m poll catches updated #3833.
+    clock += 10 * 60_000;
+    expect(await tick(new Date(clock))).toMatchObject({
+      outcome: 'skipped',
+      reason: 'not_due',
+      next_due_ms: 5 * 60_000,
+    });
+    expect(ISSUE_CHANGE_POLL_MS).toBe(15 * 60_000);
+    clock += 5 * 60_000;
+    openIssues = openIssues.map(issue => issue.number === 3833
+      ? { ...issue, updated_at: new Date(clock - 1_000).toISOString() }
+      : issue);
+    expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.text).toContain('changed=#3833');
+
+    // 4. Issue change while advisor is working respects defer backoff and recovers immediately on advisor_ready.
+    advisorStatus = 'working';
+    clock += 2_000;
+    openIssues = [
+      ...openIssues,
+      {
+        number: 3851,
+        title: 'Deferred issue #3851',
+        url: 'https://github.com/aimpact-inc/repo-harness/issues/3851',
+        created_at: new Date(clock).toISOString(),
+        updated_at: new Date(clock).toISOString(),
+        sub_issues: { total: 0, completed: 0 },
+      },
+    ];
+    expect(await tick(new Date(clock), 'issue_changed')).toMatchObject({ outcome: 'skipped', reason: 'advisor_busy' });
+    clock += 30_000;
+    expect(await tick(new Date(clock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+    advisorStatus = 'idle';
+    clock += 1_000;
+    expect(await tick(new Date(clock), 'advisor_ready')).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent[3]!.text).toContain('new=#3851');
+
+    // 5. Worker drop when only standalone ready issues exist emits capacity-ready with standalone=#3851.
+    workers = 4;
+    readyStandalone = [3851];
+    clock += 10_000;
+    expect(await tick(new Date(clock), 'worker_changed')).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+    const capacityNotice = sent.find(entry => entry.terminal === 't61s' && entry.text.includes('standalone=#3851'));
+    expect(capacityNotice).toBeDefined();
+    expect(capacityNotice!.text).toContain('[rh-notice] capacity-ready #3799');
+  } finally {
+    abort.abort();
+  }
+  expect(closedIssueSub).toBe(true);
 });

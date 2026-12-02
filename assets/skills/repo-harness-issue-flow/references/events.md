@@ -69,6 +69,8 @@ header, the CI conclusion and the workflow name.
 | `issue.comment` | New issue comment whose first line is a protocol header from `templates.md` | `number`, `url`, `header` |
 | `issue.opened` | New issue | `number`, `url` |
 | `issue.ci_repair` | New issue whose title starts with `[CI repair]` | `number`, `url` |
+| `issue.edited` | Issue edited | `number`, `url` |
+| `issue.labeled` | Issue labeled | `number`, `url` |
 | `pr.review` | Submitted PR review. An empty `commented` review is dropped: GitHub makes one for each single comment or reply | `number`, `url`, `head_sha` |
 | `pr.review_thread` | First comment of a new review thread | `number`, `url`, `head_sha` |
 | `pr.review_reply` | Reply in a review thread whose first line is a protocol header, such as `repo-harness review reply`. Other replies are dropped | `number`, `url`, `head_sha`, `header` |

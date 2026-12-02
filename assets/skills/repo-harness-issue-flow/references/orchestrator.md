@@ -756,7 +756,8 @@ the board. It holds no state of its own, so it cannot drift from the board.
   the watcher again.
   An `[rh-notice] advisor-plan <repository id> <comment-url>` notice carries
   a pointer to a board-SSOT dispatch plan or triage proposal posted on
-  GitHub Board (`advisor.md` §1); `[rh-notice] capacity-ready #<parent>` is a
+  GitHub Board (`advisor.md` §1); `[rh-notice] capacity-ready #<parent>` (or
+  standalone `#<issue>` targets) is a
   zero-token wakeup pointer from `advisor-timer` when worker slots free up;
   `[rh-attention] P1 advisor-stall` escalates after `>= 2` consecutive
   `advisor_busy`, `advisor_status_unknown`, or `advisor_in_reset` skips
@@ -768,14 +769,15 @@ the board. It holds no state of its own, so it cannot drift from the board.
   read the manifest path named in `advisor-plan`, or write any inline manifest
   JSON to `/tmp/rh-triage/<repo>-<parent>.json` and verify it with
   `rh board triage-check --manifest <path>` before passing `--manifest` to
-  `rh board triage-apply`), dispatch approved, ready units without file
-  conflicts up to
-  the limit (§7), sign off non-I1/I2/deployment standalone workshop intake via
-  `rh board post decision` + `rh board triage-apply --manifest <path>`
-  (§4.2), act on ready reviews and merges, and if nothing can start log one
-  line with the reason for each blocked unit. When auto-pilot is off, the
-  plan starts no unattended dispatch or merge; work in an approved batch
-  follows the normal dispatch rule (§7).
+  `rh board triage-apply`), and in the SAME turn: sign off proposed
+  non-I1/I2/deployment standalone workshop intake and `#3823` bundles via
+  `rh board post decision` + `rh board triage-apply --manifest <path>` (§4.2),
+  then run `rh board dispatch` for approved, ready units in the plan's listed
+  dispatch order without file conflicts up to the limit (§7). Never hold
+  non-I1/I2/deployment standalone issues for the owner. Act on ready reviews and
+  merges, and if nothing can start log one line with the reason for every open
+  issue. When auto-pilot is off, the plan starts no unattended dispatch or
+  merge; work in an approved batch follows the normal dispatch rule (§7).
 - **Priority.**
 
   | Priority | Notice |
@@ -784,6 +786,7 @@ the board. It holds no state of its own, so it cannot drift from the board.
   | P1 | `boundary question`, `question`, an `issue claim status` with `Status: blocked`, a stalled worker |
   | P2 | CI red, review findings, an `integration status` with a conflict |
   | P3 | ready for review, `agent.done`, `done`, `info`, other status |
+  | P1 / P3 | `[rh-notice] advisor-plan`: **P1** when `Ready to dispatch` is non-empty and busy workers < target (sign off proposed standalone intake with `rh board post decision` + `rh board triage-apply`, then run `rh board dispatch` for the listed units in that same turn); **P3** otherwise |
 
 - **Owner first.** Answer the owner message before you take a queue item.
   End the answer with one line: `Queue: P0 <n> · P1 <n> · P2 <n> · P3 <n>`.

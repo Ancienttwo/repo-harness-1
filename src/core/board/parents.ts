@@ -44,7 +44,9 @@ export function projectBoardParents(input: { readonly observed_at: string; reado
   return Object.freeze({
     protocol: BOARD_PARENTS_PROTOCOL, kind: BOARD_PARENTS_KIND, observed_at: input.observed_at,
     repository: input.issues.repository.name_with_owner,
-    parents: Object.freeze(input.issues.issues.filter(issue => issue.sub_issues.total > 0)
+    parents: Object.freeze(input.issues.issues
+      .filter(issue => issue.sub_issues.total > 0)
+      .map(({ number, title, url, updated_at, sub_issues }) => Object.freeze({ number, title, url, updated_at, sub_issues }))
       .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at) || right.number - left.number)),
   });
 }

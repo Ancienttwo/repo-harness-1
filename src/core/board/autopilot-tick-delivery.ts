@@ -1,3 +1,4 @@
+import { isRecord } from '../evidence/is-record';
 import { AdvisorSeatError, resolveAdvisorSeat } from './advisor-seat';
 import { advisorTurnState } from './advisor-turn-state';
 import type {
@@ -9,8 +10,18 @@ import type {
   AutopilotTickSkipReason,
 } from './autopilot';
 import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from './board';
+import { CREDENTIALS_LABEL, ROUTE_LABEL_PREFIX } from './dispatch';
 import type { QuotaReport } from './quota';
-import { isWorkerSeat, type SeatId } from './seats-settings';
+import { tierOf } from './review-rules';
+import type { SeatOverridesV1 } from './seat-overrides';
+import { selectSeatRoute, type SeatAccountQuotas } from './seat-routing';
+import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from './seats-settings';
+import {
+  issueClaim,
+  type BoardCommentPageV1,
+  type BoardIssueDependencyV1,
+  type BoardOpenIssueSummaryV1,
+} from './source';
 
 export type AdvisorStallSkipReason = 'advisor_busy' | 'advisor_status_unknown' | 'advisor_in_reset';
 
@@ -23,7 +34,162 @@ export const ADVISOR_STALL_SKIP_REASONS: ReadonlySet<AutopilotTickSkipReason> = 
 /** Escalate `[rh-attention] P1 advisor-stall` once this many consecutive ticks skip on advisor stall/reset. */
 export const ADVISOR_STALL_THRESHOLD = 2;
 
-export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchestrator_ready' | 'missed';
+export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchestrator_ready' | 'issue_changed' | 'missed';
+
+const BOT_ISSUE_EVENT_KINDS = new Set(['issue.opened', 'issue.ci_repair', 'issue.edited', 'issue.labeled']);
+const BOT_EVENT_PROTOCOL = 'repo-harness.bot-event/v1';
+const EMPTY_ISSUE_DIFF = Object.freeze({ new_issues: Object.freeze([] as number[]), changed_issues: Object.freeze([] as number[]) });
+const EMPTY_ENTRY_PATTERN = /^(?:none|n\/a|-)$/iu;
+
+/** Partition open issues created or updated strictly after the last delivered tick timestamp. */
+export function diffOpenIssuesSinceTick(
+  issues: readonly Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'>[],
+  sinceMs: number | null,
+): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } {
+  if (sinceMs === null || !Number.isFinite(sinceMs) || issues.length === 0) return EMPTY_ISSUE_DIFF;
+  const created = new Set<number>();
+  const changed = new Set<number>();
+  for (const issue of issues) {
+    const createdMs = Date.parse(issue.created_at);
+    const updatedMs = Date.parse(issue.updated_at);
+    if (Number.isFinite(createdMs) && createdMs > sinceMs) {
+      created.add(issue.number);
+    } else if (Number.isFinite(updatedMs) && updatedMs > sinceMs && (!Number.isFinite(createdMs) || createdMs <= sinceMs)) {
+      changed.add(issue.number);
+    }
+  }
+  const sortAsc = (set: ReadonlySet<number>) => Object.freeze([...set].sort((left, right) => left - right));
+  return Object.freeze({ new_issues: sortAsc(created), changed_issues: sortAsc(changed) });
+}
+
+/** Classify one `repo-harness.bot-event/v1` GitHub issue event into an advisor-timer wakeup trigger, or null when irrelevant. */
+export function classifyBotIssueEvent(
+  event: unknown,
+  expectedRepository?: string,
+): 'issue_changed' | null {
+  if (!isRecord(event)) return null;
+  if (event.protocol !== BOT_EVENT_PROTOCOL || event.source !== 'github') return null;
+  if (typeof event.kind !== 'string' || !BOT_ISSUE_EVENT_KINDS.has(event.kind)) return null;
+  if (expectedRepository !== undefined) {
+    if (typeof event.repository !== 'string' || event.repository === '') return null;
+    const expected = expectedRepository.toLowerCase();
+    const expectedShort = expected.includes('/') ? expected.split('/').at(-1)! : expected;
+    const actual = event.repository.toLowerCase();
+    if (actual !== expected && actual !== expectedShort) return null;
+  }
+  if (!isRecord(event.data) || !Number.isSafeInteger(event.data.number) || (event.data.number as number) < 1) return null;
+  return 'issue_changed';
+}
+
+export interface StandaloneIssueReadinessInput {
+  readonly number: number;
+  readonly labels: readonly string[];
+  readonly blocked_by: readonly BoardIssueDependencyV1[];
+  readonly comments: BoardCommentPageV1;
+  readonly has_open_pr: boolean;
+  readonly has_live_worker: boolean;
+  readonly parked: boolean;
+  readonly seats: SeatsConfigV1;
+  readonly quota: SeatAccountQuotas;
+  readonly overrides?: SeatOverridesV1;
+}
+
+/** True when a non-parent standalone issue has no blocker, claim, open PR, park, deferred label, or exhausted route. */
+export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadinessInput): boolean {
+  if (input.labels.includes('status:deferred')) return false;
+  if (input.has_open_pr || input.has_live_worker || input.parked) return false;
+  if (input.blocked_by.some(blocker => blocker.state === 'open')) return false;
+  if (issueClaim(input.comments, input.number).status !== 'none') return false;
+  try {
+    tierOf(input.labels);
+  } catch {
+    return false;
+  }
+  const routeNames = input.labels
+    .filter(label => label.startsWith(ROUTE_LABEL_PREFIX))
+    .map(label => label.slice(ROUTE_LABEL_PREFIX.length));
+  if (routeNames.length > 1) return false;
+  const credentials = input.labels.includes(CREDENTIALS_LABEL);
+  const filter = credentials ? (seat: { readonly runtime: string }) => seat.runtime !== 'pi' : undefined;
+  if (routeNames.length === 1) {
+    const kind = ROUTING_CLASSES.find(candidate => candidate === routeNames[0]);
+    if (kind === undefined) return false;
+    return selectSeatRoute(kind, input.seats, input.quota, filter, undefined, input.overrides).id !== null;
+  }
+  return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, input.seats, input.quota, filter, undefined, input.overrides).id !== null);
+}
+
+/** Priority of an `[rh-notice] advisor-plan` notice in `orchestrator.md` §8.1 (`P1` with ready units and free slots, `P3` otherwise). */
+export function classifyAdvisorPlanPriority(input: {
+  readonly ready_to_dispatch: readonly string[] | number;
+  readonly busy: number;
+  readonly target: number;
+}): 'P1' | 'P3' {
+  const readyCount = typeof input.ready_to_dispatch === 'number'
+    ? input.ready_to_dispatch
+    : input.ready_to_dispatch.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry)).length;
+  return readyCount > 0 && input.busy < input.target ? 'P1' : 'P3';
+}
+
+export interface AdvisorPlanValidationInput {
+  readonly ready_to_dispatch: readonly string[];
+  readonly blocked: readonly string[];
+  readonly needs_owner?: readonly string[];
+  readonly dispatchable_issues?: readonly number[];
+  readonly dispatchable_count?: number;
+  readonly open_issues?: readonly number[];
+  readonly busy: number;
+  readonly target: number;
+}
+
+export type AdvisorPlanValidationResult =
+  | { readonly ok: true; readonly priority: 'P1' | 'P3' }
+  | {
+    readonly ok: false;
+    readonly reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons';
+    readonly detail: string;
+    readonly missing_issues?: readonly number[];
+  };
+
+/** Reject status-only advisor plans when dispatchable work exists and require a reason for every open issue when free slots stay unused. */
+export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorPlanValidationResult {
+  const clean = (entries: readonly string[]) => entries.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry));
+  const ready = clean(input.ready_to_dispatch);
+  const dispatchableCount = input.dispatchable_count ?? input.dispatchable_issues?.length ?? 0;
+  if (dispatchableCount > 0 && (ready.length === 0 || !ready.some(entry => /#[1-9][0-9]*/u.test(entry)))) {
+    return {
+      ok: false,
+      reason: 'status_only_plan_forbidden',
+      detail: 'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order',
+    };
+  }
+  const free = Math.max(0, input.target - input.busy);
+  if (free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {
+    const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])];
+    const open = [...new Set(input.open_issues)].sort((left, right) => left - right);
+    const missing = open.filter((issueNum) => {
+      const hasRef = new RegExp(`#${issueNum}(?!\\d)`, 'u');
+      const replaceRef = new RegExp(`#${issueNum}(?!\\d)`, 'gu');
+      return !explanations.some((line) => {
+        if (!hasRef.test(line)) return false;
+        const remainder = line.replace(replaceRef, '').replace(/[\s:;\-—()[\]]+/gu, '');
+        return remainder.length > 0;
+      });
+    });
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        reason: 'missing_open_issue_reasons',
+        detail: `free worker slots (${free}) exist with empty Ready to dispatch; missing why-blocked reason for open issue(s): ${missing.map(num => `#${num}`).join(', ')}`,
+        missing_issues: Object.freeze(missing),
+      };
+    }
+  }
+  return {
+    ok: true,
+    priority: classifyAdvisorPlanPriority({ ready_to_dispatch: ready, busy: input.busy, target: input.target }),
+  };
+}
 
 export function isAdvisorStallSkipReason(reason: string | null): reason is AdvisorStallSkipReason {
   return reason !== null && ADVISOR_STALL_SKIP_REASONS.has(reason as AutopilotTickSkipReason);
@@ -40,16 +206,32 @@ export function isOrchestratorSettled(terminal: BoardSeatTerminalReadV1): boolea
   return terminal.state === 'live' && terminal.labels.seat === 'orchestrator' && advisorTurnState(terminal.status) === 'over';
 }
 
-/** Zero-token wakeup pointer sent to a settled orchestrator when worker slots free up on an active parent with ready units. */
+/** Zero-token wakeup pointer sent to a settled orchestrator when worker slots free up on an active parent with ready units or intaken standalone issues. */
 export function formatCapacityReadyNotice(input: {
   readonly repository_id: number;
-  readonly parent: number;
+  readonly parent: number | null;
   readonly busy: number;
   readonly target: number;
-  readonly ready_units: number;
+  readonly ready_units?: number;
+  readonly standalone_issues?: readonly number[];
 }): string {
   const free = Math.max(0, input.target - input.busy);
-  return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${input.ready_units}: run \`rh board dispatch --parent ${input.parent} --space <space>\`.`;
+  const readyUnits = input.ready_units ?? 0;
+  const standalone = [...new Set(input.standalone_issues ?? [])].sort((left, right) => left - right);
+  if (standalone.length === 0) {
+    if (input.parent === null) {
+      throw new Error('formatCapacityReadyNotice requires parent or standalone_issues');
+    }
+    return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${readyUnits}: run \`rh board dispatch --parent ${input.parent} --space <space>\`.`;
+  }
+  const standaloneRefs = standalone.map(issue => `#${issue}`).join(', ');
+  if (input.parent === null) {
+    return `[rh-notice] capacity-ready standalone repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${standalone.length} standalone=${standaloneRefs}: intake into workshop batch (\`rh board post decision\` + \`rh board triage-apply\`) and run \`rh board dispatch --parent <parent> --space <space>\`.`;
+  }
+  if (readyUnits > 0) {
+    return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${readyUnits} standalone=${standaloneRefs}: run \`rh board dispatch --parent ${input.parent} --space <space>\` (intake standalone ${standaloneRefs} via \`rh board triage-apply\`).`;
+  }
+  return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${standalone.length} standalone=${standaloneRefs}: intake standalone ${standaloneRefs} into #${input.parent} (\`rh board triage-apply\`) and run \`rh board dispatch --parent ${input.parent} --space <space>\`.`;
 }
 
 /** P1 stall notice escalated to the live orchestrator after consecutive advisor-timer skips. */
@@ -69,7 +251,7 @@ export function classifyAdvisorTimerSeatEvent(
   seat: string | undefined,
   event: string,
   statusState: string | null,
-): Exclude<AdvisorTimerWakeKind, 'missed'> | null {
+): Exclude<AdvisorTimerWakeKind, 'missed' | 'issue_changed'> | null {
   if (seat === undefined || seat === '') return null;
   const settled = (event === 'turn' || event === 'status') && (statusState === 'done' || statusState === 'idle');
   if (seat === 'advisor') return settled ? 'advisor_ready' : null;
@@ -143,6 +325,8 @@ export function planAdvisorSeatDelivery(
     readonly repository_id: number;
     readonly repository: string;
     readonly parents: readonly number[];
+    readonly new_issues?: readonly number[];
+    readonly changed_issues?: readonly number[];
     readonly now: Date;
     readonly terminals: ReturnType<BoardHostPortsV1['seatTerminals']>;
     readonly advisor_in_reset: boolean;
@@ -153,6 +337,8 @@ export function planAdvisorSeatDelivery(
     readonly repository_id: number;
     readonly repository: string;
     readonly parents: readonly number[];
+    readonly new_issues?: readonly number[];
+    readonly changed_issues?: readonly number[];
     readonly now: Date;
     readonly state: AutopilotStateV1;
   }) => string,
@@ -186,6 +372,8 @@ export function planAdvisorSeatDelivery(
       repository_id: input.repository_id,
       repository: input.repository,
       parents: input.parents,
+      ...(input.new_issues !== undefined && input.new_issues.length > 0 ? { new_issues: input.new_issues } : {}),
+      ...(input.changed_issues !== undefined && input.changed_issues.length > 0 ? { changed_issues: input.changed_issues } : {}),
       now: input.now,
       state: input.state,
     }),

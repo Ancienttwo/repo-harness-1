@@ -282,18 +282,19 @@ export function decodePullRequestsRead(data: unknown, numbers: readonly number[]
   });
 }
 
-/** One open issue of the parent list read, with its sub-issue counts. */
-export interface BoardOpenIssueReadV1 {
+/** One open issue of the parent list read, with its creation/update times and sub-issue counts. */
+export interface BoardOpenIssueSummaryV1 {
   readonly number: number;
   readonly title: string;
   readonly url: string;
+  readonly created_at: string;
   readonly updated_at: string;
   readonly sub_issues: { readonly total: number; readonly completed: number };
 }
 
 export interface BoardOpenIssuesReadV1 {
   readonly repository: { readonly database_id: number; readonly name_with_owner: string };
-  readonly issues: readonly BoardOpenIssueReadV1[];
+  readonly issues: readonly BoardOpenIssueSummaryV1[];
 }
 
 /**
@@ -320,12 +321,76 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
         number: int(node.number, `${label}.number`),
         title: str(node.title, `${label}.title`),
         url: str(node.url, `${label}.url`),
+        created_at: time(node.createdAt, `${label}.createdAt`),
         updated_at: time(node.updatedAt, `${label}.updatedAt`),
         sub_issues: Object.freeze({ total: count(summary.total, `${label}.subIssuesSummary.total`), completed: count(summary.completed, `${label}.subIssuesSummary.completed`) }),
       });
     });
   });
   return Object.freeze({ repository: Object.freeze(repository!), issues: Object.freeze(issues) });
+}
+
+export interface BoardStandaloneIssueCandidateV1 extends BoardIssueReadV1 {
+  readonly blocked_by: readonly BoardIssueDependencyV1[];
+}
+
+export interface BoardStandaloneOpenIssuesPageV1 {
+  readonly repository: string;
+  readonly has_next_page: boolean;
+  readonly end_cursor: string | null;
+  readonly candidates: readonly BoardStandaloneIssueCandidateV1[];
+  readonly open_pr_bodies: readonly string[];
+}
+
+/** Decode one GraphQL page of open non-parent standalone issue candidates (`advisor-timer` live check). */
+export function decodeStandaloneOpenIssuesPage(data: unknown, expectedRepository: string): BoardStandaloneOpenIssuesPageV1 {
+  const repo = obj(obj(data, 'standalone open issues data').repository, 'repository');
+  const repository = str(repo.nameWithOwner, 'repository.nameWithOwner');
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    fail(`repository is ${repository}, expected ${expectedRepository}`);
+  }
+  const connection = obj(repo.issues, 'repository.issues');
+  const pageInfo = obj(connection.pageInfo, 'repository.issues.pageInfo');
+  if (typeof pageInfo.hasNextPage !== 'boolean') fail('repository.issues.pageInfo.hasNextPage is not a boolean');
+  let endCursor: string | null = null;
+  if (pageInfo.hasNextPage) {
+    if (typeof pageInfo.endCursor !== 'string' || pageInfo.endCursor === '') fail('repository.issues.pageInfo.endCursor is not a cursor');
+    endCursor = pageInfo.endCursor;
+  }
+  const candidates: BoardStandaloneIssueCandidateV1[] = [];
+  const openPrBodies: string[] = [];
+  nodes(connection, 'repository.issues', null).forEach((entry, index) => {
+    const label = `repository.issues[${index}]`;
+    const node = obj(entry, label);
+    if (node.parent !== null) {
+      int(obj(node.parent, `${label}.parent`).number, `${label}.parent.number`);
+      return;
+    }
+    const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
+    if (count(summary.total, `${label}.subIssuesSummary.total`) > 0) return;
+    for (const item of nodes(node.timelineItems, `${label}.timelineItems`, 'hasPreviousPage')) {
+      if (item === null) continue;
+      const source = (item as Json).source as Json | undefined;
+      if (source == null) continue;
+      const pr = obj(source, `${label}.timelineItems.source`);
+      if (str(pr.__typename, `${label}.timelineItems.source.__typename`) !== 'PullRequest') continue;
+      if (pr.state === 'CLOSED' || pr.state === 'MERGED') continue;
+      if (pr.state !== 'OPEN') fail(`${label}.timelineItems.source has an invalid pull request state`);
+      const prRepo = str(obj(pr.repository, `${label}.pullRequest.repository`).nameWithOwner, `${label}.pullRequest.repository.nameWithOwner`);
+      if (prRepo.toLowerCase() === repository.toLowerCase()) openPrBodies.push(str(pr.body, `${label}.pullRequest.body`));
+    }
+    candidates.push(Object.freeze({
+      ...issue(node, label),
+      blocked_by: blockedBy(node.blockedBy, `${label}.blockedBy`, repository),
+    }));
+  });
+  return Object.freeze({
+    repository,
+    has_next_page: pageInfo.hasNextPage,
+    end_cursor: endCursor,
+    candidates: Object.freeze(candidates),
+    open_pr_bodies: Object.freeze(openPrBodies),
+  });
 }
 
 const REFS = /(?<![A-Za-z0-9_])refs?\s*:?\s*#([1-9][0-9]*)/giu;

@@ -150,15 +150,18 @@ When `>= 2` accepted, `Required / CI`-passing, hold-free PRs target the **defaul
 repo-harness owns the scheduled review timer (`rh board advisor-timer --watch`,
 one resident process per repository). Do not create or maintain a self-made
 timer in your session (`schedule` and `tasks` are disabled). The timer subscribes
-to `hcEvents` (waking within `<1s` on worker/advisor completions) alongside a
-periodic interval: every 120 minutes when auto-pilot is off and on
-`cadence_minutes` (default 60 minutes) when auto-pilot is on. `SessionStart` on
+to `hcEvents` (waking within `<1s` on worker/advisor completions and on open-issue
+changes `issue.opened`, `issue.edited`, `issue.labeled`, `issue.ci_repair`) alongside a
+15-minute fallback open-issue change poll and a periodic interval: every
+120 minutes when auto-pilot is off and on `cadence_minutes` (default 60 minutes)
+when auto-pilot is on. Ticks carry `new=...` and `changed=...` when open issues
+changed since the last tick. `SessionStart` on
 both `orchestrator` and `advisor` starts it (`rh board advisor-timer start`),
 `rh autopilot start` ensures it runs, and `rh doctor` (`board-advisor-timer`)
 warns when recent `>= 2` cycles skipped (`advisor_in_reset`, `advisor_busy`, or
 `advisor_status_unknown`). Each tick requires a board-SSOT dispatch plan posted
-to GitHub Board and a pointer notice sent to the orchestrator; a status report
-alone is not a result.
+to GitHub Board and a pointer notice sent to the orchestrator; status-only plans
+are forbidden whenever dispatchable work exists.
 
 1. **State, from commands in this run.** Main and the open PRs with their
    required check, `rh board parents --json`, `rh board read --parent <n> --json`
@@ -231,13 +234,17 @@ alone is not a result.
           `rh arch module review-prompt <capability-id> --json` output to an L3
           `council` consultation (`rh seats council`, §1.1).
    11. Items for the owner: security and production only.
-3. **Prepare the dispatch plan** with four required parts (a status report
-   alone is not a result):
-   - **Ready to dispatch:** issue, seat from the route line, tier, file scope
-     and conflict check, and whether it is in an approved batch. Propose
-     non-I1/I2/deployment standalone open issues for workshop batch auto-intake
-     via `orch-adv` dual sign-off (never block them for owner approval).
-   - **Blocked:** each item and its reason.
+3. **Prepare the dispatch plan** with four required parts. Status-only plans are
+   forbidden whenever any dispatchable work exists; carry an explicit dispatch
+   order (including intaken standalone issues and `#3823` bundles) whenever any
+   unit can start:
+   - **Ready to dispatch:** ordered dispatch units with issue, seat from the
+     route line, tier, file scope and conflict check, and batch membership. Propose
+     all non-I1/I2/deployment standalone open issues for workshop batch auto-intake
+     and `#3823` bundling in the SAME tick via `orch-adv` dual sign-off (never
+     pause them for the owner).
+   - **Blocked:** each item and its reason. When free worker slots exist and
+     `Ready to dispatch` is empty, list for EVERY open issue why it cannot start.
    - **Ready to review or merge:** PR number, CI status, review or merge
      state, and any `batch/*` integration merge opportunity (`R9`) when `>= 2`
      accepted file-disjoint PRs target `main` and an authorized writer claim on
@@ -247,8 +254,8 @@ alone is not a result.
      (`high_security_uncertain`), I2 irreversible deletion
      (`high_security_uncertain`), production release or deployment
      (`deployment_request`), or explicit owner decisions.
-   If nothing can start, still post the plan with the reason for each
-   blocked item.
+   If nothing can start, still post the plan with the reason for every open
+   issue.
 4. **Deliver the plan under the §1 delivery rule.**
    - With `gh` granted: validate any `/tmp/rh-triage/<repo>-<parent>.json`
      manifest offline with `rh board triage-check --manifest <path>`, post or
@@ -268,8 +275,10 @@ alone is not a result.
    Never create `/tmp` plan shadow files; the notice enters the triage queue
    (`orchestrator.md` §8.1) and is not taken for the owner's words. Send only
    facts that a command of this run showed.
-5. **Tell the owner** the owner items and a status of three lines. When
-   nothing changed, one line.
+5. **Owner status updates belong to the `#3819` owner inbox.** Do not send
+   three-line routine status reports to the owner from scheduled ticks; keep
+   `Needs the owner` items on `advisor-plan` strictly for I1/I2 or deployment
+   holds.
 
 An `[rh-attention]` message is a finding of the attention watcher (or
 `[rh-attention] P1 advisor-stall` from `advisor-timer`), not the owner's
@@ -295,11 +304,14 @@ watcher sends a finding once, until its rule or its subjects change;
 ### 2.1 Advisor timer dispatch plan (auto-pilot on or off)
 
 The resident per-repository advisor timer (`rh board advisor-timer --watch`)
-wakes on `hcEvents` (`<1s` on worker/advisor completions) and periodic cadence
-for the live `advisor` seat resolved by `repo-harness.repository=<id>` and
-`repo-harness.seat=advisor` labels: on `cadence_minutes` (default 60 minutes)
-when local auto-pilot is on (`[rh-autopilot]`), and every 120 minutes when
-auto-pilot is off (`[rh-advisor-timer]`). Never use a hardcoded terminal
+wakes on `hcEvents` (`<1s` on worker/advisor completions and `issue_changed`
+events for `issue.opened`, `issue.edited`, `issue.labeled`, `issue.ci_repair`),
+a 15-minute fallback open-issue poll, and periodic cadence for the live `advisor`
+seat resolved by `repo-harness.repository=<id>` and `repo-harness.seat=advisor`
+labels: on `cadence_minutes` (default 60 minutes) when local auto-pilot is on
+(`[rh-autopilot]`), and every 120 minutes when auto-pilot is off
+(`[rh-advisor-timer]`). Ticks include `new=...` and `changed=...` whenever open
+issues were created or updated since the last tick. Never use a hardcoded terminal
 address. The timer defers a due tick when the advisor is busy, unknown, or in
 a bounded active seat reset (`advisor_in_reset`), or when `board parents` or
 quota authority is unavailable or unknown, and escalates
@@ -310,14 +322,17 @@ quota authority is unavailable or unknown, and escalates
    review state, `rh quota`, read-only `rh arch refactor recommendations --json`,
    and active parked items (`rh autopilot status`), and verify raw target
    source files directly before drafting splits, bundles, or ADRs.
-2. Prepare the dispatch plan with the four parts of §2 step 3
-   (`Ready to dispatch` including non-I1/I2/deployment standalone issues for
-   workshop auto-intake via `orch-adv` dual sign-off and mandatory `[[#a, #b]]`
-   batch units whenever issues share module/design without conflict,
-   `Blocked`, `Ready to review or merge` including `batch/*` integration merge
-   proposals on `R9` when PRs target `main` and an authorized writer claim on
-   `Branch: batch/<slug>` precedes review — else keep constituent per-PR
-   merges — and `Needs the owner`).
+2. Prepare the dispatch plan with the four parts of §2 step 3. Status-only
+   plans are forbidden when any dispatchable work exists; emit an explicit
+   ordered `Ready to dispatch` list (proposing non-I1/I2/deployment standalone
+   issues for workshop auto-intake in the SAME tick via `orch-adv` dual sign-off
+   and mandatory `[[#a, #b]]` `#3823` batch units whenever issues share
+   module/design without conflict — never pause them for the owner), `Blocked`
+   (listing for EVERY open issue why it cannot start when free slots exist and
+   `Ready to dispatch` is empty), `Ready to review or merge` including `batch/*`
+   integration merge proposals on `R9` when PRs target `main` and an
+   authorized writer claim on `Branch: batch/<slug>` precedes review — else
+   keep constituent per-PR merges — and `Needs the owner`.
    When auto-pilot is on, also apply the dual sign-off bar for Medium/High PRs,
    keep council at `N = 0` by default (list a council candidate only for an
    unsettled technical or architectural trade-off), and restrict
@@ -334,8 +349,9 @@ quota authority is unavailable or unknown, and escalates
    run the §1 target check, and send one pointer-only notice
    `[rh-notice] advisor-plan <repository id> <comment-url>`. Without `gh`,
    send the structured plan and any manifest JSON inline via `hc send` to the
-   label-resolved `orchestrator` after the §1 target check. Even when nothing
-   can start, still deliver the plan with the reason for each blocked item.
+   label-resolved `orchestrator` after the §1 target check. When free slots
+   exist and nothing can start, still deliver the plan listing why every open
+   issue cannot start.
 
 Soft target (auto-pilot on or off): keep about 5 busy writer seats and 5 CI
 runs active in parallel when disjoint ready issues exist (within the 8

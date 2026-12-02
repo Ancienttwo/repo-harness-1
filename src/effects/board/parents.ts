@@ -1,17 +1,17 @@
 import { spawnSync } from 'child_process';
 import type { BoardHostPortsV1 } from '../../core/board/board';
 import { projectBoardParents, type BoardParentsV1 } from '../../core/board/parents';
-import { decodeOpenIssuesRead, type BoardOpenIssuesReadV1 } from '../../core/board/source';
+import { decodeOpenIssuesRead, type BoardOpenIssuesReadV1, type BoardOpenIssueSummaryV1 } from '../../core/board/source';
 
 const GH_TIMEOUT_MS = 60_000;
 
-/** The open issues of the local repository with their sub-issue counts, newest update first; gh follows `endCursor`. */
+/** The open issues of the local repository with their creation/update times and sub-issue counts, newest update first; gh follows `endCursor`. */
 export const OPEN_ISSUES_QUERY = `query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner
     issues(states: OPEN, first: 100, after: $endCursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
-      nodes { number title url updatedAt subIssuesSummary { total completed } }
+      nodes { number title url createdAt updatedAt subIssuesSummary { total completed } }
     }
   }
 }`;
@@ -36,6 +36,7 @@ export interface BoardParentsCollectInput {
 export interface BoardParentsReadWithRepositoryV1 {
   readonly repository_id: number;
   readonly parents: BoardParentsV1;
+  readonly open_issues?: readonly BoardOpenIssueSummaryV1[];
 }
 
 /** One paginated GitHub read returning the decoded open-issues document (including `repository.database_id`). */
@@ -63,8 +64,8 @@ export function collectBoardParents(input: BoardParentsCollectInput): BoardParen
   return projectBoardParents(readBoardOpenIssues(input));
 }
 
-/** Same single GitHub read as `collectBoardParents`, carrying `repository.database_id` for the advisor timer (#3762). */
+/** Same single GitHub read as `collectBoardParents`, carrying `repository.database_id` and decoded open issues for the advisor timer (#3762, #3833). */
 export function collectBoardParentsWithRepository(input: BoardParentsCollectInput): BoardParentsReadWithRepositoryV1 {
   const read = readBoardOpenIssues(input);
-  return { repository_id: read.issues.repository.database_id, parents: projectBoardParents(read) };
+  return { repository_id: read.issues.repository.database_id, parents: projectBoardParents(read), open_issues: read.issues.issues };
 }
