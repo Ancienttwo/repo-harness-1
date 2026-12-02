@@ -191,6 +191,38 @@ describe("released managed values", () => {
       expect(run("git", ["tag", "v0.33.1"], repoRoot).status).toBe(0);
       const tagged = await buildReleasedManagedValues(repoRoot);
       expect(renderReleasedManagedValues(tagged)).toBe(renderReleasedManagedValues(prepared));
+
+      // #3830 P1-1: a feature branch off an untagged prep commit (even modifying hooks and unrelated changelog sections)
+      // must keep the pending release bound to the prep commit and stay byte-identical once that prep commit is tagged.
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.5" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.5" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5] - 2026-12-03\n\n- Prep 0.38.5.\n\n## [0.33.1]\n\n- Prior.\n");
+      commitAll(repoRoot, "prepare 0.38.5");
+      const prep0385 = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
+      const prepRendered = renderReleasedManagedValues(await buildReleasedManagedValues(repoRoot));
+
+      expect(run("git", ["checkout", "-b", "feat/post-prep-hook"], repoRoot).status).toBe(0);
+      const postToolHook = {
+        hooks: {
+          ...bashHook.hooks,
+          PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "repo-harness-hook PostToolUse --route edit" }] }],
+        },
+      };
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(postToolHook));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5] - 2026-12-03\n\n- Prep 0.38.5.\n\n## [0.33.1]\n\n- Unrelated note edit.\n");
+      commitAll(repoRoot, "feature branch modifying hook off untagged prep 0.38.5");
+      const featureOffPrep = await buildReleasedManagedValues(repoRoot);
+      expect(featureOffPrep.releases).toEqual(["v0.1.2", "v0.33.0", "v0.33.1", "v0.38.5"]);
+      expect(featureOffPrep.hookRenderings.entries).not.toContainEqual({
+        event: "PostToolUse",
+        block: { matcher: "Edit" },
+        hook: { command: "repo-harness-hook PostToolUse --route edit", type: "command" },
+      });
+      expect(renderReleasedManagedValues(featureOffPrep)).toBe(prepRendered);
+
+      expect(run("git", ["tag", "v0.38.5", prep0385], repoRoot).status).toBe(0);
+      const afterTag = await buildReleasedManagedValues(repoRoot);
+      expect(renderReleasedManagedValues(afterTag)).toBe(prepRendered);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

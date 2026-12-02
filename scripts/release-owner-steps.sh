@@ -37,14 +37,24 @@ json_field() {
   bun -e 'const value = JSON.parse(await Bun.stdin.text()); console.log(process.argv[1].split(".").reduce((v, k) => v?.[k], value) ?? "")' "$1"
 }
 
+changelog_section() {
+  local version="$1" sha="$2" with_heading="${3:-0}"
+  git cat-file -e "$sha:docs/CHANGELOG.md" 2>/dev/null || return 0
+  # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
+  git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" -v with_heading="$with_heading" '
+    ($0 == heading || index($0, heading " ") == 1) {
+      found = 1
+      if (with_heading == 1) print
+      next
+    }
+    /^## \[/ { found = 0 }
+    found { print }
+  '
+}
+
 has_release_notes() {
   local version="$1" sha="$2"
-  git cat-file -e "$sha:docs/CHANGELOG.md" 2>/dev/null || return 1
-  # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
-  git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" '
-    index($0, heading) == 1 { found = 1 }
-    END { exit(found ? 0 : 1) }
-  '
+  [[ -n "$(changelog_section "$version" "$sha" 1)" ]]
 }
 
 manifest_version_at() {
@@ -59,43 +69,32 @@ both_manifests_at_version() {
     && "$(manifest_version_at "$sha" "$CONSOLE_DIR/package.json")" == "$version" ]]
 }
 
+# A release commit either bumps at least one package manifest to the version or amends that
+# version's own ## [<version>] changelog section; post-tag checklist-only filing stays outside.
 commit_changes_release_surface() {
-  local version="$1" sha="$2"
+  local version="$1" sha="$2" cur prev
   git rev-parse -q --verify "$sha^1" >/dev/null || return 0
   both_manifests_at_version "$version" "$sha^1" || return 0
-  ! git diff --quiet "$sha^1" "$sha" -- docs/CHANGELOG.md deploy/release-checklists/
+  cur="$(changelog_section "$version" "$sha" 1)"
+  [[ -n "$cur" ]] || return 1
+  prev="$(changelog_section "$version" "$sha^1" 1)"
+  [[ "$cur" != "$prev" ]]
 }
 
-# After v<version> is tagged, a later checklist-only commit keeps manifests and CHANGELOG unchanged;
-# keep release_commit bound to the tagged commit rather than moving forward to the checklist update.
-is_post_tag_checklist_commit() {
-  local version="$1" candidate="$2" tag_commit="$3"
-  [[ -n "$tag_commit" && "$candidate" != "$tag_commit" ]] || return 1
-  git rev-parse -q --verify "$candidate^1" >/dev/null || return 1
-  git diff --quiet "$candidate^1" "$candidate" -- docs/CHANGELOG.md || return 1
-  git merge-base --is-ancestor "$tag_commit" "$candidate" 2>/dev/null || return 1
-  both_manifests_at_version "$version" "$candidate^1"
-}
-
-# The release commit is the newest first-parent commit on the remote main that touches a release surface
-# (manifests, CHANGELOG, or release checklists) and holds the version in both package manifests. The
-# local remote ref must equal the live remote: a stale ref would bind the steps to an old main.
+# The release commit is the newest first-parent commit on the remote main that touches the
+# version's manifests or ## [<version>] section and holds the version in both package manifests.
+# The local remote ref must equal the live remote: a stale ref would bind the steps to an old main.
 release_commit() {
-  local version="$1" tag_commit="${2:-}" live local_ref tag_refs sha fallback_sha candidate
+  local version="$1" live local_ref sha fallback_sha candidate
   live="$(git ls-remote "$REMOTE" refs/heads/main | cut -f1)" || fail "git ls-remote $REMOTE refs/heads/main failed."
   local_ref="$(git rev-parse -q --verify "refs/remotes/$REMOTE/main" || true)"
   [[ -n "$live" ]] || fail "git ls-remote $REMOTE refs/heads/main returned no commit."
   [[ "$live" == "$local_ref" ]] || fail "$REMOTE/main is $local_ref, the remote is $live. Run git fetch $REMOTE first."
-  if [[ $# -lt 2 ]]; then
-    tag_refs="$(remote_tag_refs "$version")"
-    [[ -z "$tag_refs" ]] || tag_commit="$(peeled_tag_commit "$tag_refs")"
-  fi
   sha=""
   fallback_sha=""
-  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md deploy/release-checklists/); do
+  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md); do
     both_manifests_at_version "$version" "$candidate" || continue
     commit_changes_release_surface "$version" "$candidate" || continue
-    is_post_tag_checklist_commit "$version" "$candidate" "$tag_commit" && continue
     if has_release_notes "$version" "$candidate"; then
       sha="$candidate"
       break
@@ -110,12 +109,7 @@ release_commit() {
 # The CHANGELOG section of the version at the release commit, without its heading.
 release_notes() {
   local version="$1" sha="$2" notes
-  # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
-  notes="$(git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" '
-    index($0, heading) == 1 { found = 1; next }
-    /^## \[/ { found = 0 }
-    found { print }
-  ')"
+  notes="$(changelog_section "$version" "$sha" 0)"
   [[ -n "${notes//[[:space:]]/}" ]] || fail "docs/CHANGELOG.md at $sha has no [${version}] section."
   printf '%s\n' "$notes"
 }
@@ -266,11 +260,11 @@ check_published() {
 }
 
 check_tagged() {
-  local version="$1" refs tag_commit sha slug release
+  local version="$1" sha refs tag_commit slug release
+  sha="$(release_commit "$version")"
   refs="$(remote_tag_refs "$version")"
   [[ -n "$refs" ]] || fail "tag v${version} is not on $REMOTE."
   tag_commit="$(peeled_tag_commit "$refs")"
-  sha="$(release_commit "$version" "$tag_commit")"
   [[ "$tag_commit" == "$sha" ]] || fail "tag v${version} is at $tag_commit, not at the release commit $sha."
   slug="$(repository_slug)"
   release="$(gh release view "v${version}" --repo "$slug" --json tagName,isDraft,isPrerelease)" || fail "GitHub Release v${version} is missing."

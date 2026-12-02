@@ -95,10 +95,11 @@ publish again. The settle above is the other case.
 `bash scripts/release-owner-steps.sh plan <version>` is a read-only preflight:
 it runs the guard checks for a version and prints the release commit, this
 command list and the host post-release steps. Release prep already records the
-new version's values from `HEAD` into `assets/released-managed-values.v1.json`
-(and `scripts/check-released-managed-values.ts` checks only `git tag --merged
-HEAD` plus an untagged release-prep `HEAD`), so step 6 needs no follow-up record
-PR. The projection PR (`archctx/projection`) merges by rule 3 on green CI.
+new version's values from the prepared release commit into
+`assets/released-managed-values.v1.json` (and `scripts/check-released-managed-values.ts`
+checks only `git tag --merged HEAD` plus the prepared release commit reachable
+from `HEAD`), so step 6 needs no follow-up record PR. The projection PR
+(`archctx/projection`) merges by rule 3 on green CI.
 
 The orchestrator and the advisor decide together on the host post-release steps:
 `rh update` on the owner host, the Upgrade steps of the release
