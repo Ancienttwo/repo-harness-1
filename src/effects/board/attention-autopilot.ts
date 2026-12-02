@@ -1,18 +1,26 @@
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AdvisorTimerHostPortsV1 } from '../../core/board/attention-delivery';
 import {
+  ADVISOR_PLAN_DIRECTORY,
+  AUTOPILOT_STATE_RELATIVE_PATH,
   AutopilotError,
   advisorTickCadenceMinutes,
   isAutopilotEnabled,
-  nextAdvisorTickAtMs,
   type AutopilotQuotaAuthorityV1,
   type AutopilotStateV1,
+  type BoardWorkerCapacityV1,
   type planAdvisorTimerTick,
 } from '../../core/board/autopilot';
+import type { BoardHostPortsV1 } from '../../core/board/board';
+import { busyRepositoryWorkerCount } from '../../core/board/desk';
 import { accountExhaustedResetAt, decodeQuotaReport, type QuotaReport } from '../../core/board/quota';
 import type { SeatOverridesV1 } from '../../core/board/seat-overrides';
 import { effectiveSeatConfig, seatAccount, seatAccountQuotas, seatOnCredits } from '../../core/board/seat-routing';
 import type { SeatId, SeatsConfigV1 } from '../../core/board/seats-settings';
-import type { AutopilotStateReadV1 } from './autopilot-store';
+import { resolveGitCommonDirectory } from '../git/common-directory';
+import { configuredGitBinary, withoutRepositorySelectingGitEnv } from '../git/runner';
+import { readAutopilotStateAtPath, type AutopilotStateReadV1 } from './autopilot-store';
 
 export interface AttentionSeatConfiguration {
   readonly seats: SeatsConfigV1;
@@ -109,12 +117,13 @@ export function checkAdvisorTimerSchedule(
   state: AutopilotStateV1,
   nowMs: number,
   deferred: { readonly scheduleKey: string; readonly retryAtMs: number } | null,
-  lastSentAtMs: number | null = null,
+  dueAtMs: number,
+  lastSentAtMs: number | null,
+  tickKind: 'early' | 'regular',
 ): { readonly ready: true; readonly scheduleKey: string; readonly cadenceMs: number }
   | { readonly ready: false; readonly clearDeferred: boolean; readonly result: AdvisorTimerTickResultV1 } {
   const cadenceMs = advisorTickCadenceMinutes(state) * 60_000;
-  const dueAtMs = nextAdvisorTickAtMs(state, lastSentAtMs);
-  const scheduleKey = `${isAutopilotEnabled(state)}:${cadenceMs}:${state.last_advisor_tick_at ?? ''}:${lastSentAtMs ?? ''}`;
+  const scheduleKey = `${tickKind}:${isAutopilotEnabled(state)}:${cadenceMs}:${state.last_advisor_tick_at ?? ''}:${lastSentAtMs ?? ''}`;
   if (deferred !== null && deferred.scheduleKey === scheduleKey && nowMs < deferred.retryAtMs) {
     return {
       ready: false,
@@ -130,4 +139,46 @@ export function checkAdvisorTimerSchedule(
     };
   }
   return { ready: true, scheduleKey, cadenceMs };
+}
+
+/** Reports capacity only when local auto-pilot state and the post-action seat inventory are known. */
+export function readBoardWorkerCapacity(
+  repoRoot: string,
+  repositoryId: string,
+  readTerminals: BoardHostPortsV1['seatTerminals'],
+  env: NodeJS.ProcessEnv = process.env,
+): BoardWorkerCapacityV1 | undefined {
+  let state: AutopilotStateV1;
+  try {
+    const gitEnv = withoutRepositorySelectingGitEnv(env);
+    const commonDir = resolveGitCommonDirectory(repoRoot, configuredGitBinary(gitEnv), undefined, gitEnv);
+    state = readAutopilotStateAtPath(join(commonDir, AUTOPILOT_STATE_RELATIVE_PATH)).state;
+  } catch (error) {
+    // Capacity is optional after cleanup. State decode errors and filesystem failures omit it.
+    if (error instanceof AutopilotError || (error instanceof Error && 'code' in error)) return undefined;
+    throw error;
+  }
+  if (!isAutopilotEnabled(state)) return undefined;
+  const read = readTerminals(repositoryId);
+  if (read.status === 'unavailable') return undefined;
+  const busy = busyRepositoryWorkerCount(read.terminals);
+  const target = state.target_parallel_workers;
+  if (busy >= target) return undefined;
+  return { busy, target, free_slots: target - busy, latest_advisor_plan: latestAdvisorPlan(repositoryId) };
+}
+
+function latestAdvisorPlan(repositoryId: string): string | null {
+  const prefix = `${repositoryId}-`;
+  try {
+    const latest = readdirSync(ADVISOR_PLAN_DIRECTORY, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.startsWith(prefix) && /^\d{8}-\d{4}\.md$/u.test(entry.name.slice(prefix.length)))
+      .map(entry => entry.name)
+      .sort()
+      .at(-1);
+    return latest === undefined ? null : `${ADVISOR_PLAN_DIRECTORY}/${latest}`;
+  } catch (error) {
+    // Plan files are optional, and an unreadable directory cannot establish a path.
+    if ((error as NodeJS.ErrnoException).code === undefined) throw error;
+    return null;
+  }
 }

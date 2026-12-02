@@ -236,6 +236,16 @@ async function runAutopilotCli(args: readonly string[], ports: AutopilotCommandP
   }
 }
 
+function exhaustedCodexQuotaReport(nowMs: number, resetMs: number): QuotaReport {
+  const report = healthyQuotaReport(nowMs);
+  const chatgpt = buildQuotaReport([decodeCodexRateLimitsResult({ rateLimits: {
+    primary: { windowDurationMins: 300, usedPercent: 100, resetsAt: resetMs / 1000 },
+    secondary: { windowDurationMins: 10080, usedPercent: 20, resetsAt: (resetMs + 3_600_000) / 1000 },
+    credits: { hasCredits: true, unlimited: true, balance: null }, rateLimitReachedType: null,
+  } }, report.read_at)], nowMs).accounts[0]!;
+  return { ...report, accounts: [report.accounts[0]!, chatgpt] };
+}
+
 test.each(['review', 'all'] as const)('advisor uses the quota reset unless Codex credits cover it (%s mode)', async creditMode => {
   const repo = createTempGitRepo();
   const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
@@ -252,16 +262,7 @@ test.each(['review', 'all'] as const)('advisor uses the quota reset unless Codex
       recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
       readParents: () => fakeParents([3581], clock),
       readSeats: () => ({ seats, overrides: {} }),
-      readQuota: () => {
-        const report = healthyQuotaReport(clock);
-        if (clock >= resetMs) return report;
-        const chatgpt = buildQuotaReport([decodeCodexRateLimitsResult({ rateLimits: {
-          primary: { windowDurationMins: 300, usedPercent: 100, resetsAt: resetMs / 1000 },
-          secondary: { windowDurationMins: 10080, usedPercent: 20, resetsAt: (resetMs + 3_600_000) / 1000 },
-          credits: { hasCredits: true, unlimited: true, balance: null }, rateLimitReachedType: null,
-        } }, report.read_at)], clock).accounts[0]!;
-        return { ...report, accounts: [report.accounts[0]!, chatgpt] };
-      },
+      readQuota: () => clock >= resetMs ? healthyQuotaReport(clock) : exhaustedCodexQuotaReport(clock, resetMs),
       seatTerminals: () => ({ status: 'observed', terminals: [fakeAdvisorTerminal('t42', 'idle')] }),
       isAdvisorInReset: () => false,
     },
@@ -376,6 +377,79 @@ test('local autopilot store writes 0600 atomic state in git-common-dir shared ac
   expect(() => readAutopilotState(repo)).toThrow('not a regular file');
 });
 
+test.each([20, 14])('advisor timer handles a worker drop %i minutes after the last tick', async (elapsed) => {
+  const repo = createTempGitRepo();
+  const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
+  const startedAt = Date.parse('2026-11-27T10:00:00.000Z');
+  let clock = startedAt;
+  let workers = Array.from({ length: 5 }, (_, index) => fakeAdvisorTerminal(`t2${index}`, 'working', 'worker'));
+  startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, now: new Date(clock) });
+  recordAutopilotAdvisorTick({ repo_root: repo, now: new Date(clock) });
+  const tick = advisorTimerTicker({
+    repository_id: 1186405141,
+    repo_root: repo,
+    host: fakeTimerHost(sent),
+    ports: {
+      readState: () => readAutopilotState(repo),
+      recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
+      readParents: () => fakeParents([], clock),
+      readSeats,
+      readQuota: () => healthyQuotaReport(clock),
+      seatTerminals: () => ({ status: 'observed', terminals: [fakeAdvisorTerminal('t10', 'idle'), ...workers] }),
+      isAdvisorInReset: () => false,
+    },
+  });
+
+  expect(await tick(new Date(clock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+  clock = startedAt + 20 * 60_000;
+  workers = workers.slice(1);
+  expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
+  expect(sent[0]?.text).toContain('[rh-notice] advisor-plan 1186405141');
+  expect(readAutopilotState(repo).state.last_advisor_tick_at).toBe(new Date(clock).toISOString());
+
+  clock += elapsed * 60_000;
+  workers = workers.slice(1);
+  expect((await tick(new Date(clock))).outcome).toBe(elapsed < 15 ? 'skipped' : 'sent');
+  expect(sent).toHaveLength(elapsed < 15 ? 1 : 2);
+});
+
+test('advisor timer rechecks quota and seat settings at the regular deadline after a deferred early tick', async () => {
+  const repo = createTempGitRepo();
+  const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
+  const startedAt = Date.parse('2026-11-27T10:00:00.000Z');
+  const resetMs = startedAt + 4 * 3_600_000;
+  let clock = startedAt;
+  let creditMode: 'off' | 'all' = 'off';
+  let workers = Array.from({ length: 5 }, (_, index) => fakeAdvisorTerminal(`t2${index}`, 'working', 'worker'));
+  const advisor = { ...DEFAULT_SEATS_CONFIG.advisor, runtime: 'codex' as const, model: 'gpt-6.2-sol', effort: 'high', advisor_model: null };
+  startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, now: new Date(clock) });
+  recordAutopilotAdvisorTick({ repo_root: repo, now: new Date(clock) });
+  const tick = advisorTimerTicker({
+    repository_id: 1186405141, repo_root: repo, host: fakeTimerHost(sent),
+    ports: {
+      readState: () => readAutopilotState(repo),
+      recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
+      readParents: () => fakeParents([], clock),
+      readSeats: () => ({ seats: { ...DEFAULT_SEATS_CONFIG, advisor, routing: { ...DEFAULT_SEATS_CONFIG.routing, codex_credit_mode: creditMode } }, overrides: {} }),
+      readQuota: () => exhaustedCodexQuotaReport(clock, resetMs),
+      seatTerminals: () => ({ status: 'observed', terminals: [fakeAdvisorTerminal('t10', 'idle'), ...workers] }),
+      isAdvisorInReset: () => false,
+    },
+  });
+
+  expect(await tick(new Date(clock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+  clock = startedAt + 20 * 60_000;
+  workers = workers.slice(1);
+  expect(await tick(new Date(clock))).toMatchObject({
+    outcome: 'skipped', reason: 'advisor_quota_exhausted', next_due_ms: 40 * 60_000,
+  });
+  expect(sent).toHaveLength(0);
+  creditMode = 'all';
+  clock = startedAt + 60 * 60_000;
+  expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
+  expect(readAutopilotState(repo).state.last_advisor_tick_at).toBe(new Date(clock).toISOString());
+});
+
 test('advisor timer runs with auto-pilot off (120m, no parent) and on (cadence_minutes), resolves advisor dynamically, skips busy/resetting/absent/ambiguous advisor, and keeps running after stop (#3762)', async () => {
   const repo = createTempGitRepo();
   const home = tmpWorkspace('rh-autopilot-home-');
@@ -457,20 +531,20 @@ test('advisor timer runs with auto-pilot off (120m, no parent) and on (cadence_m
   expect(sent).toHaveLength(1);
   expect(queriedRepos).toEqual([]);
 
-  // 3. Enable auto-pilot (60m cadence) at 10:45 after resetting last tick to 10:00 -> not due at 10:45, due at 11:00.
+  // 3. Enable auto-pilot (60m cadence). The timer samples seats before the first scheduled tick.
   clock = Date.parse('2026-11-27T10:45:00.000Z');
   openParents = [3581];
   startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, cadence_minutes: 60, now: new Date(clock) });
   await runCycle();
   expect(sent).toHaveLength(1);
-  expect(queriedRepos).toEqual([]);
+  expect(queriedRepos).toEqual(['1186405141']);
 
   // 11:00: due, advisor working -> skipped (advisor_busy), stamp unchanged.
   clock = Date.parse('2026-11-27T11:00:00.000Z');
   terminals = [fakeAdvisorTerminal('t10', 'working')];
   await runCycle();
   expect(sent).toHaveLength(1);
-  expect(queriedRepos).toEqual(['1186405141']);
+  expect(queriedRepos).toEqual(['1186405141', '1186405141']);
   expect(readAutopilotState(repo).state.last_advisor_tick_at).toBe('2026-11-27T10:00:00.000Z');
 
   // 11:15 (after 15m defer): advisor blocked -> skipped (advisor_busy).
