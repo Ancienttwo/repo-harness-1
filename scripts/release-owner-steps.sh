@@ -24,7 +24,7 @@ export npm_config_userconfig="$NPM_SCRATCH/user-npmrc" npm_config_globalconfig="
 export npm_config_cache="$NPM_SCRATCH/cache" npm_config_logs_dir="$NPM_SCRATCH/logs"
 
 usage() {
-  echo "usage: $0 plan <version> | notes <version> | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version>" >&2
+  echo "usage: $0 plan <version> | notes <version> | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version> [<sha>]" >&2
   exit 2
 }
 
@@ -42,7 +42,7 @@ changelog_section() {
   git cat-file -e "$sha:docs/CHANGELOG.md" 2>/dev/null || return 0
   # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
   git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" -v with_heading="$with_heading" '
-    ($0 == heading || index($0, heading " ") == 1) {
+    index($0, heading) == 1 {
       found = 1
       if (with_heading == 1) print
       next
@@ -69,30 +69,52 @@ both_manifests_at_version() {
     && "$(manifest_version_at "$sha" "$CONSOLE_DIR/package.json")" == "$version" ]]
 }
 
-# A release commit either bumps at least one package manifest to the version or amends that
-# version's own ## [<version>] changelog section; post-tag checklist-only filing stays outside.
+commit_changes_version_checklist() {
+  local version="$1" sha="$2" suffix="-repo-harness-${version}.md" path
+  if git rev-parse -q --verify "$sha^1" >/dev/null; then
+    while IFS= read -r path; do
+      [[ "$path" == deploy/release-checklists/*"$suffix" ]] && return 0
+    done < <(git diff --no-renames --name-only --diff-filter=AM "$sha^1" "$sha" -- deploy/release-checklists)
+  else
+    while IFS= read -r path; do
+      [[ "$path" == deploy/release-checklists/*"$suffix" ]] && return 0
+    done < <(git ls-tree -r --name-only "$sha" -- deploy/release-checklists)
+  fi
+  return 1
+}
+
+# A release commit either bumps at least one package manifest to the version, amends that
+# version's own ## [<version>] changelog section, or updates that version's own checklist file.
 commit_changes_release_surface() {
   local version="$1" sha="$2" cur prev
   git rev-parse -q --verify "$sha^1" >/dev/null || return 0
   both_manifests_at_version "$version" "$sha^1" || return 0
   cur="$(changelog_section "$version" "$sha" 1)"
-  [[ -n "$cur" ]] || return 1
-  prev="$(changelog_section "$version" "$sha^1" 1)"
-  [[ "$cur" != "$prev" ]]
+  if [[ -n "$cur" ]]; then
+    prev="$(changelog_section "$version" "$sha^1" 1)"
+    [[ "$cur" != "$prev" ]] && return 0
+  fi
+  commit_changes_version_checklist "$version" "$sha"
 }
 
-# The release commit is the newest first-parent commit on the remote main that touches the
-# version's manifests or ## [<version>] section and holds the version in both package manifests.
-# The local remote ref must equal the live remote: a stale ref would bind the steps to an old main.
-release_commit() {
-  local version="$1" live local_ref sha fallback_sha candidate
+# The local remote ref must equal the live remote: a stale ref would bind checks to an old main.
+verify_remote_main_fresh() {
+  local live local_ref
   live="$(git ls-remote "$REMOTE" refs/heads/main | cut -f1)" || fail "git ls-remote $REMOTE refs/heads/main failed."
   local_ref="$(git rev-parse -q --verify "refs/remotes/$REMOTE/main" || true)"
   [[ -n "$live" ]] || fail "git ls-remote $REMOTE refs/heads/main returned no commit."
   [[ "$live" == "$local_ref" ]] || fail "$REMOTE/main is $local_ref, the remote is $live. Run git fetch $REMOTE first."
+}
+
+# The release commit is the newest first-parent commit on the remote main that touches the
+# version's manifests, ## [<version>] section, or -repo-harness-<version>.md checklist while
+# holding the version in both package manifests.
+release_commit() {
+  local version="$1" sha fallback_sha candidate
+  verify_remote_main_fresh
   sha=""
   fallback_sha=""
-  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md); do
+  for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md deploy/release-checklists); do
     both_manifests_at_version "$version" "$candidate" || continue
     commit_changes_release_surface "$version" "$candidate" || continue
     if has_release_notes "$version" "$candidate"; then
@@ -240,7 +262,7 @@ A step whose result shows it is done (npm shows the version, the tag is at ${sha
 3. bash scripts/release-owner-steps.sh wait ${console_name} ${version} && bash scripts/release-owner-steps.sh wait ${core_name} ${version} && bash scripts/release-owner-steps.sh check published ${version}
 4. git tag -a v${version} ${sha} -m "${core_name} ${version}" && git push ${REMOTE} v${version}
 5. bash scripts/release-owner-steps.sh notes ${version} > ${worktree}.notes.md && gh release create v${version} --repo ${slug} --verify-tag --title "${core_name} ${version}" --notes-file ${worktree}.notes.md
-6. bash scripts/release-owner-steps.sh check tagged ${version}
+6. bash scripts/release-owner-steps.sh check tagged ${version} ${sha}
 
 Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes:
 7. bun add -g ${core_name}@${version} --no-cache && rh update --version ${version}
@@ -260,8 +282,16 @@ check_published() {
 }
 
 check_tagged() {
-  local version="$1" sha refs tag_commit slug release
-  sha="$(release_commit "$version")"
+  local version="$1" expected_sha="${2:-}" sha refs tag_commit slug release
+  if [[ -n "$expected_sha" ]]; then
+    verify_remote_main_fresh
+    sha="$(git rev-parse -q --verify "${expected_sha}^{commit}" || true)"
+    [[ -n "$sha" ]] || fail "expected release commit ${expected_sha} does not exist."
+    git merge-base --is-ancestor "$sha" "refs/remotes/$REMOTE/main" 2>/dev/null || fail "$sha is not on $REMOTE/main."
+    both_manifests_at_version "$version" "$sha" || fail "package.json and $CONSOLE_DIR/package.json at $sha are not both version ${version}."
+  else
+    sha="$(release_commit "$version")"
+  fi
   refs="$(remote_tag_refs "$version")"
   [[ -n "$refs" ]] || fail "tag v${version} is not on $REMOTE."
   tag_commit="$(peeled_tag_commit "$refs")"
@@ -284,10 +314,12 @@ case "${1:-}" in
   guard) [[ $# -eq 3 ]] || usage; guard "$2" "$3" ;;
   wait) [[ $# -eq 3 ]] || usage; wait_for_npm "$2" "$3" ;;
   check)
-    [[ $# -eq 3 ]] || usage
-    case "$2" in
-      published) check_published "$3" ;;
-      tagged) check_tagged "$3" ;;
+    case "${2:-}" in
+      published) [[ $# -eq 3 ]] || usage; check_published "$3" ;;
+      tagged)
+        [[ $# -eq 3 || ( $# -eq 4 && -n "$4" ) ]] || usage
+        check_tagged "$3" "${4:-}"
+        ;;
       *) usage ;;
     esac
     ;;

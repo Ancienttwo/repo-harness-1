@@ -341,7 +341,8 @@ describe("Bootstrap Script Contracts", () => {
       expect(plan.stdout).toContain(`Done state: a package of ${planVersion} is on npm. Step 1 passed on ${third} before the first publish, so a continued run skips it and runs only: cd ${worktree}`);
       expect(plan.stdout).toContain(`3. bash scripts/release-owner-steps.sh wait repo-harness-operator-web ${planVersion} && bash scripts/release-owner-steps.sh wait repo-harness ${planVersion} && bash scripts/release-owner-steps.sh check published ${planVersion}`);
       expect(plan.stdout).toContain(`4. git tag -a v${planVersion} ${third}`);
-      // #3830: release prep records managed values from HEAD, so plan omits any post-tag record PR step.
+      expect(plan.stdout).toContain(`6. bash scripts/release-owner-steps.sh check tagged ${planVersion} ${third}`);
+      // #3830: release prep records managed values from the prepared commit, so plan omits any post-tag record PR step.
       expect(plan.stdout).not.toContain("check-released-managed-values.ts --write");
       expect(plan.stdout).toContain("Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes:");
       expect(plan.stdout).toContain(`7. bun add -g repo-harness@${planVersion} --no-cache && rh update --version ${planVersion}`);
@@ -421,8 +422,8 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("notes", "1.7.0").stdout).toBe("\n- Seven.\n");
-      // #3830: unrelated checklist or prior-section edits do not hijack 1.8.0; amending ## [1.8.0] updates plan/notes
-      // without stamp reset, accidental tagging of the earlier commit fails closed, and post-tag checklist filing passes.
+      // #3830: unrelated checklist or prior-section edits do not hijack 1.8.0; amending -repo-harness-1.8.0.md or ## [1.8.0]
+      // updates plan/notes without stamp reset, stale tags fail closed, and step 6 check tagged <version> <sha> survives post-tag filing.
       const prep180 = release("1.8.0");
       mkdirSync(join(repo, "src"), { recursive: true });
       writeFileSync(join(repo, "src/feature.ts"), "export const feature = 1;\n");
@@ -438,20 +439,32 @@ describe("Bootstrap Script Contracts", () => {
       git("fetch", "-q", "origin");
       expect(run("plan", "1.8.0").stdout).toContain(`Release GO: repo-harness 1.8.0 at ${prep180}`);
 
-      writeFileSync(join(repo, "docs/CHANGELOG.md"), "# Changelog\n\n## [1.8.0] - 2026-11-13\n\nAmended 1.8.0.\n\n### Upgrade\n\nRun step 1.8.0 amended.\n\n### Changed\n\n- Amended.\n\n## [1.7.0]\n\nOld.\n");
-      git("commit", "-qam", "amend 1.8.0 notes without stamp reset");
+      writeFileSync(join(repo, "deploy/release-checklists/261113-repo-harness-1.8.0.md"), "# 1.8.0\n\nUnpublished checklist amendment.\n");
+      git("add", "deploy/release-checklists/261113-repo-harness-1.8.0.md");
+      git("commit", "-qm", "amend 1.8.0 checklist without stamp reset");
+      const checklistAmendSha = git("rev-parse", "HEAD");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(run("plan", "1.8.0").stdout).toContain(`Release GO: repo-harness 1.8.0 at ${checklistAmendSha}`);
+
+      writeFileSync(join(repo, "docs/CHANGELOG.md"), "# Changelog\n\n## [1.8.0](https://example.invalid/releases/v1.8.0) - 2026-11-13\n\nAmended 1.8.0.\n\n### Upgrade\n\nRun step 1.8.0 amended.\n\n### Changed\n\n- Amended.\n\n## [1.7.0]\n\nOld.\n");
+      git("commit", "-qam", "amend 1.8.0 notes with linked heading without stamp reset");
       const amendedSha = git("rev-parse", "HEAD");
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       const amendedPlan = run("plan", "1.8.0");
       expect(amendedPlan.status).toBe(0);
       expect(amendedPlan.stdout).toContain(`Release GO: repo-harness 1.8.0 at ${amendedSha}`);
+      expect(amendedPlan.stdout).toContain(`6. bash scripts/release-owner-steps.sh check tagged 1.8.0 ${amendedSha}`);
       expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
       git("tag", "-a", "v1.8.0", prep180, "-m", "v1.8.0 accidental stale tag");
       git("push", "-q", "origin", "v1.8.0");
-      const wrongAmendedTag = run("check", "tagged", "1.8.0");
-      expect(wrongAmendedTag.status).toBe(1);
-      expect(wrongAmendedTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}`);
+      const wrongExplicitTag = run("check", "tagged", "1.8.0", amendedSha);
+      expect(wrongExplicitTag.status).toBe(1);
+      expect(wrongExplicitTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}`);
+      const wrongDefaultTag = run("check", "tagged", "1.8.0");
+      expect(wrongDefaultTag.status).toBe(1);
+      expect(wrongDefaultTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}`);
       git("tag", "-fa", "v1.8.0", amendedSha, "-m", "v1.8.0");
       git("push", "-qf", "origin", "v1.8.0");
       writeFileSync(join(repo, "src/after.ts"), "export const after = 1;\n");
@@ -461,14 +474,19 @@ describe("Bootstrap Script Contracts", () => {
       git("commit", "-qam", "non-version package.json edit after tag");
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
+      expect(run("check", "tagged", "1.8.0", amendedSha).stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
       expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
       writeFileSync(join(repo, "deploy/release-checklists/261113-repo-harness-1.8.0.md"), "# 1.8.0\n\nPost-tag checklist update.\n");
       git("add", "deploy/release-checklists/261113-repo-harness-1.8.0.md");
       git("commit", "-qm", "post-tag checklist update");
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
-      expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
+      expect(run("check", "tagged", "1.8.0", amendedSha).stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
       expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
+      expect(run("check", "tagged", "1.8.0", first).stderr).toContain(`package.json and packages/operator-web/package.json at ${first} are not both version 1.8.0`);
+      git("update-ref", "refs/remotes/origin/main", amendedSha);
+      expect(run("check", "tagged", "1.8.0", amendedSha).stderr).toContain("Run git fetch origin first");
+      git("fetch", "-q", "origin");
       // The wait polls npm until it shows the version; one that never shows fails with the package name.
       const waitEnv = { RELEASE_WAIT_INTERVAL: "0", RELEASE_WAIT_POLLS: "5" };
       const shown = runIn(repo, ["wait", "repo-harness-operator-web", "9.9.9"], { ...waitEnv, NPM_VIEW: "third" });

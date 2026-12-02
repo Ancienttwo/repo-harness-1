@@ -85,7 +85,7 @@ published: its publish step runs, and this is not the stop at the first failure.
 5. GitHub Release: run `gh release view v<version> --json tagName,isDraft,isPrerelease`.
    Not found: run `bash scripts/release-owner-steps.sh notes <version> > /tmp/repo-harness-wt-release-<version>.notes.md && gh release create v<version> --verify-tag --title "repo-harness <version>" --notes-file /tmp/repo-harness-wt-release-<version>.notes.md`.
    Found: skip; step 6 checks it.
-6. `bash scripts/release-owner-steps.sh check tagged <version>`
+6. `bash scripts/release-owner-steps.sh check tagged <version> <sha>`
 
 `wait` polls `npm view <name>@<version> version` every 10 s for 15 minutes. A
 wait that ends without the version fails with the package name. Inside step 3,

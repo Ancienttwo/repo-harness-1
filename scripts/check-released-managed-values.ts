@@ -152,7 +152,7 @@ function changelogSection(repoRoot: string, ref: string, version: string): strin
   const section: string[] = [];
   let found = false;
   for (const line of lines) {
-    if (line === heading || line.startsWith(`${heading} `)) {
+    if (line.startsWith(heading)) {
       found = true;
       section.push(line);
       continue;
@@ -167,25 +167,35 @@ function commitParents(repoRoot: string, sha: string): string[] {
   return git(repoRoot, ['rev-list', '--parents', '-n', '1', sha]).toString('utf8').trim().split(/\s+/).slice(1);
 }
 
+function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: string | null, version: string): boolean {
+  const suffix = `-repo-harness-${version}.md`;
+  const paths = parent === null
+    ? git(repoRoot, ['ls-tree', '-r', '--name-only', sha, '--', 'deploy/release-checklists']).toString('utf8').split('\n').filter(Boolean)
+    : git(repoRoot, ['diff', '--no-renames', '--name-only', '--diff-filter=AM', parent, sha, '--', 'deploy/release-checklists']).toString('utf8').split('\n').filter(Boolean);
+  return paths.some((path) => path.startsWith('deploy/release-checklists/') && path.endsWith(suffix));
+}
+
 /**
- * Resolves the fixed commit that prepared or amended `<version>`'s notes rather than moving `HEAD`,
- * so feature branches off an untagged prep commit never alter `<version>`'s managed values.
+ * Walks `--first-parent` from `HEAD` to resolve the release prep/merge commit (including PR merge trees
+ * whose first parent lacks `<version>`) or same-version notes/checklist amendment without following
+ * post-prep feature branches onto moving `HEAD`.
  */
 function findPreparedReleaseCommit(repoRoot: string, version: string): string {
   const hasConsoleManifest = gitFileExists(repoRoot, 'HEAD', 'packages/operator-web/package.json');
-  const candidates = git(repoRoot, [
-    'log', 'HEAD', '--topo-order', '--format=%H', '--', 'package.json', 'packages/operator-web/package.json', 'docs/CHANGELOG.md',
-  ]).toString('utf8').split('\n').filter(Boolean);
+  let cur: string | null = git(repoRoot, ['rev-parse', '--verify', 'HEAD']).toString('utf8').trim();
   let fallback: string | null = null;
-  for (const sha of candidates) {
-    if (!manifestsAtVersion(repoRoot, sha, version, hasConsoleManifest)) continue;
-    const parents = commitParents(repoRoot, sha);
-    const section = changelogSection(repoRoot, sha, version);
-    const bumpedHere = parents.length === 0 || parents.every((parent) => !manifestsAtVersion(repoRoot, parent, version, hasConsoleManifest));
-    const amendedNotesHere = section !== null && parents.every((parent) => changelogSection(repoRoot, parent, version) !== section);
-    if (!bumpedHere && !amendedNotesHere) continue;
-    if (section !== null) return sha;
-    if (fallback === null) fallback = sha;
+  while (cur !== null && manifestsAtVersion(repoRoot, cur, version, hasConsoleManifest)) {
+    const firstParent: string | null = commitParents(repoRoot, cur)[0] ?? null;
+    const introducedHere = firstParent === null || !manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
+    const section = changelogSection(repoRoot, cur, version);
+    const amendedNotesHere = section !== null && (firstParent === null || changelogSection(repoRoot, firstParent, version) !== section);
+    const amendedChecklistHere = commitChangesVersionChecklist(repoRoot, cur, firstParent, version);
+    if (introducedHere || amendedNotesHere || amendedChecklistHere) {
+      if (section !== null) return cur;
+      if (fallback === null) fallback = cur;
+    }
+    if (introducedHere) break;
+    cur = firstParent;
   }
   if (fallback !== null) return fallback;
   throw new Error(`no release prep commit reachable from HEAD sets package manifests to ${version}`);

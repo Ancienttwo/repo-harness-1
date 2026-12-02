@@ -223,6 +223,50 @@ describe("released managed values", () => {
       expect(run("git", ["tag", "v0.38.5", prep0385], repoRoot).status).toBe(0);
       const afterTag = await buildReleasedManagedValues(repoRoot);
       expect(renderReleasedManagedValues(afterTag)).toBe(prepRendered);
+
+      // #3830 R2 P1-2 & R2 P2: a GitHub PR merge commit M_prep (first parent main at 0.38.5 with a new hook,
+      // second parent prep-0.38.6 with stale hooks and linked heading ## [0.38.6](...)) resolves M_prep's merged tree
+      // and detects hooks inherited from main, and a linked-heading amendment also updates the resolved commit.
+      expect(run("git", ["checkout", "-b", "prep-0.38.6", prep0385], repoRoot).status).toBe(0);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.6" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.6" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.6](https://example.invalid/releases/v0.38.6) - 2026-12-03\n\n- Prep 0.38.6.\n\n## [0.38.5]\n\n- Prior.\n");
+      commitAll(repoRoot, "prepare 0.38.6");
+
+      expect(run("git", ["checkout", "-b", "main-after-0.38.5", prep0385], repoRoot).status).toBe(0);
+      const userPromptHook = {
+        hooks: {
+          ...bashHook.hooks,
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: "repo-harness-hook UserPromptSubmit --route prompt" }] }],
+        },
+      };
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(userPromptHook));
+      commitAll(repoRoot, "main adds UserPromptSubmit hook before merging prep 0.38.6");
+
+      expect(run("git", ["merge", "--no-ff", "-m", "merge prep 0.38.6 into main", "prep-0.38.6"], repoRoot).status).toBe(0);
+      const mergedPrep = await buildReleasedManagedValues(repoRoot);
+      expect(mergedPrep.releases).toEqual(["v0.1.2", "v0.33.0", "v0.33.1", "v0.38.5", "v0.38.6"]);
+      expect(mergedPrep.hookRenderings.entries).toContainEqual({
+        event: "UserPromptSubmit",
+        block: {},
+        hook: { command: "repo-harness-hook UserPromptSubmit --route prompt", type: "command" },
+      });
+
+      const sessionStartHook = {
+        hooks: {
+          ...userPromptHook.hooks,
+          SessionStart: [{ hooks: [{ type: "command", command: "repo-harness-hook SessionStart --route session" }] }],
+        },
+      };
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(sessionStartHook));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.6](https://example.invalid/releases/v0.38.6) - 2026-12-03\n\n- Amended 0.38.6.\n\n## [0.38.5]\n\n- Prior.\n");
+      commitAll(repoRoot, "amend 0.38.6 linked heading");
+      const amendedLinked = await buildReleasedManagedValues(repoRoot);
+      expect(amendedLinked.hookRenderings.entries).toContainEqual({
+        event: "SessionStart",
+        block: {},
+        hook: { command: "repo-harness-hook SessionStart --route session", type: "command" },
+      });
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
