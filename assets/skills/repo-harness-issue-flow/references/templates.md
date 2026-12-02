@@ -207,24 +207,30 @@ template only. Do not wrap the posted comment in a fence: its first line is
 the header. A fence that the template itself requires in the body, such as
 the plan block's JSON, stays.
 
-Five kinds have a command that writes them: `plan`, `merge hold`,
-`merge hold released`, `acceptance disposition` and `boundary question`.
-Post them with `rh board post` and keep the templates below as the field
-reference:
+Seven kinds have a command that writes them: `plan`, `advisor-plan`,
+`decision`, `merge hold`, `merge hold released`, `acceptance disposition`,
+and `boundary question`. Post them with `rh board post` and keep the
+templates below as the field reference:
 
 ```bash
-rh board post <plan|hold|release|disposition|question> --target <issue-or-pr-number> --fields-file <path> [--dry-run] [--json]
+rh board post <plan|advisor-plan|decision|hold|release|disposition|question> --target <issue-or-pr-number> --fields-file <path> [--dry-run] [--json]
 ```
 
 `--fields-file` holds one JSON object. Its keys are the field names of the
 matching template, in lower snake case (`coordinator`, `baseline`,
-`supersedes`, `issues`, `reason`, `record`, `subject`, `findings`,
-`decision`, `to`, `claim`, `blocker`, `evidence`, `options`, `holding`);
-`plan` also takes `block`, the plan block object. The command renders the
-comment, decodes the rendered text with the parser of the board, and posts
-it only when that parser accepts it. An unknown key, a missing required
-field or a wrong type exits 2 with `board_post_fields_invalid: <key>:
-<reason>`; text that the parser refuses exits 1 with
+`supersedes`, `summary`, `bundle_audit`, `merge_strategy`, `source_verified`,
+`issues`, `park`, `category`, `reason`, `record`, `subject`, `findings`, `re`,
+`decision`, `why`, `applies_to`, `to`, `claim`, `blocker`, `evidence`,
+`options`, `holding`); `plan` and `advisor-plan` also take `block`, the
+matching JSON block object. `assertBoardPostSeat` restricts
+`REPO_HARNESS_SEAT=advisor` to `advisor-plan`, `decision`, and `hold` only when
+`REPO_HARNESS_SEAT_TOOLS` includes `gh`; `plan`, `release`, `disposition`,
+`question`, or any `rh board post` from `advisor` without `gh`, fails closed
+with `board_write_seat_refused`. The command
+renders the comment, decodes the rendered text with the parser of the board,
+and posts it only when that parser accepts it. An unknown key, a missing
+required field or a wrong type exits 2 with `board_post_fields_invalid:
+<key>: <reason>`; text that the parser refuses exits 1 with
 `board_post_roundtrip_failed`. Neither case posts anything. `plan` also
 needs `supersedes` when the thread holds a plan already: the URL of that
 plan comment. `--dry-run` prints the checked comment and posts nothing.
@@ -316,16 +322,26 @@ Affects: #<n>, #<m>   # every issue whose boundary or dependency moved
 
 ### decision
 
+Post it with `rh board post decision`. In JSON, `re` is `'parent'` or a
+comment URL and `applies_to` is a non-empty list of unique positive issue
+numbers. Reserve `Re: <question comment URL>` strictly for the **coordinator's**
+confirming `repo-harness decision`, because any `Re:` matching a question URL
+immediately resolves that question in `openQuestions` and silences `A16`.
+Advisor decision proposals MUST set `Re: parent` and cite any question URL
+inside `Why:` until the coordinator confirms.
+
 ```text
 repo-harness decision
 Re: <comment URL or "parent">
 Decision: <one sentence>
 Why: <reason and evidence>
-Applies to: #<n> ...
+Applies to: #<a>, #<b>
 ```
 
 `plan`, `decision`, `scope change`, `unblocked` and `issue claim`
-are seat-only. Only the active coordinator holder posts them. Another
+are seat-only. Only the active coordinator holder posts them (`advisor` may
+post `decision` proposals or `orch-adv` intake sign-offs via `rh board post
+decision`, which take effect when confirmed by the coordinator). Another
 agent's comment of one of these kinds takes effect only when the
 coordinator confirms it.
 
@@ -336,6 +352,51 @@ sentence that the trigger does not meet. Then send this text to the seat:
 ```text
 Challenge for <ids>: <sentence>. Write the trigger again for a default environment, or rate the finding by the bar. Reply with the full receipt after RECEIPT-JSON.
 ```
+
+### advisor-plan
+
+With `gh` granted, post dispatch plans and triage proposals directly to GitHub
+Board with `rh board post advisor-plan --target <n> --fields-file <path>`
+(never write `/tmp` plan shadow files; when `gh` is disabled on `advisor`, send
+the structured fields, `block`, and any validated manifest JSON inline via
+`hc send` to the orchestrator for GitHub posting). JSON fields:
+`baseline` (`<branch>@<sha>`), `summary`, `bundle_audit` (`[[#a, #b]]` bundling
+audit), `merge_strategy` (`batch/*` vs per-PR merge evaluation),
+`source_verified` (raw-source verification evidence), optional `supersedes`
+(previous `advisor-plan` URL or `null`), and `block` (`protocol: 1`,
+`kind: "repo-harness.advisor-plan"`, and string arrays `ready_to_dispatch`,
+`blocked`, `ready_to_review_or_merge`, `needs_owner`). Whenever triage changes
+are proposed for `rh board triage-apply --manifest <path>`, name the exact
+`rh board triage-check`-validated `/tmp/rh-triage/<repo>-<parent>.json` path
+in `Summary:` or `Bundle audit:` (or send the exact manifest JSON inline via
+`hc send` when `edit` or `gh` is disabled). Missing or blank `bundle_audit`,
+`merge_strategy`, or `source_verified` fails closed with
+`board_post_fields_invalid`. After posting with `gh`, send pointer-only
+`[rh-notice] advisor-plan <repository id> <comment-url>` to the orchestrator.
+
+```text
+repo-harness advisor-plan
+Baseline: main@<sha>
+Summary: <one-line dispatch or triage summary>
+Bundle audit: <verified [[#a, #b]] units or reason singletons stay separate>
+Merge strategy: <batch/* consolidation vs per-PR merge plan>
+Source verified: <checked source paths and symbols>
+Supersedes: <previous advisor-plan URL>   # omit when absent
+```
+
+```json
+{"protocol": 1, "kind": "repo-harness.advisor-plan", "ready_to_dispatch": ["#101 [tier:medium]: <unit>"], "blocked": ["#102: <reason>"], "ready_to_review_or_merge": ["PR #201: <state or batch/* opportunity>"], "needs_owner": ["<I1/I2/deployment item or none>"]}
+```
+
+### Batch retro (on the closed parent issue)
+
+Deliver batch retrospectives (`<= 30` lines) inline via `hc send` from
+`advisor` to the orchestrator, and have the orchestrator post the retro comment
+on the closed parent issue on GitHub Board (`advisor.md` §5; never write local
+`/tmp` retro shadow files and never run raw `gh issue comment` from `advisor`).
+Include the retro window/parent, top 1–3 bottlenecks with mechanism
+(`over-engineered` / `over-relaxed`), wasted minutes/rounds, exact levers, and
+note non-I1/I2 workflow levers routed into `orch-adv` dual-signoff intake.
 
 ### plan
 
@@ -362,9 +423,9 @@ or more issue numbers that one worker takes as one bundle (one seat, one
 worktree, one PR). An issue appears once in the whole order. The units
 merge in this order; the issues of one unit merge together. A protocol 2
 block is refused: post the plan again with `rh board post plan`.
-`rh board --parent <n>` decodes the newest plan and fails on an
-invalid block. The block holds no dependency, membership or tier: those are
-GitHub fields (Plan data, above).
+`rh board --parent <n>` (and `rh board read --parent <n>`) decodes the newest
+plan and fails on an invalid block. The block holds no dependency,
+membership or tier: those are GitHub fields (Plan data, above).
 
 The coordinator posts a `plan` on a parent with more than two children
 before dispatch. A plan change is a new comment with `Supersedes:`. Never
@@ -511,8 +572,11 @@ Next: run `git merge-tree --write-tree origin/main <head>`. Clean: retarget to m
 
 ### merge hold (on the parent, an issue or a PR)
 
-Post it with `rh board post hold`; the fields are `issues` and `reason`.
-Post a release with `rh board post release` and the field `reason`.
+Post a hold with `rh board post hold`. Never combine `issues` and `park` in one
+`--fields-file` (that fails closed with `board_post_fields_invalid`).
+
+1. **Scoped parent hold or ordinary stop hold** (`issues` optional on parent,
+   omitted on an issue or PR; `reason` required):
 
 ```text
 repo-harness merge hold
@@ -520,11 +584,45 @@ Issues: #<a> #<b>
 Reason: <the stop decision, and who made it>
 ```
 
-`Issues:` is for the parent only; without it, the hold covers every item
-of the batch. A hold on an issue or a PR covers that issue or PR. `rh board merge` reads it (`orchestrator.md` §9.3).
+2. **Non-blocking auto-pilot park on one PR or issue** (`park`:
+   `high_security_uncertain`, `deployment_request`, or `owner_question`, plus
+   `reason`; or CLI shorthand `--park <category> --reason "<text>"`; never sets
+   `Issues:`):
+
+```text
+repo-harness merge hold
+Category: high_security_uncertain
+Non-blocking: true
+Reason: <the stop decision, and who made it>
+```
+
+`Issues:` is for the parent only; without it, the hold covers every item of the
+thread. `rh board merge` reads it (`orchestrator.md` §9.3, §9.4).
+
+Post a release with `rh board post release` using the form that matches the
+thread:
+
+1. **Plain release (parent holds, ordinary stops, and issue holds including
+   parks posted on an issue thread)** (`reason` only; omitting `category` and
+   `subject`):
 
 ```text
 repo-harness merge hold released
+Reason: <the release decision, and who made it>
+```
+
+2. **Category-and-subject bound PR park release (PR threads only)** (required
+   to clear a path-required auto-pilot PR park on a complete, non-truncated PR
+   thread; requires paired `category` and 40-hex `subject` `head_sha` plus
+   `reason` — passing only one of `category` or `subject` fails closed with
+   `board_post_fields_invalid`, a plain `Reason:`-only release never clears a
+   path-required PR park, and a bound release posted on an issue thread leaves
+   the issue hold active):
+
+```text
+repo-harness merge hold released
+Category: high_security_uncertain
+Subject: <40-hex head sha>
 Reason: <the release decision, and who made it>
 ```
 
