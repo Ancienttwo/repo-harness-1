@@ -79,6 +79,12 @@ header, the CI conclusion and the workflow name.
 | `ci.pr` | Check run named exactly `Required / CI` completed. Other jobs and runs in progress are dropped | `pull_requests`, `url`, `head_sha`, `conclusion` |
 | `ci.main` | Workflow run from a push to the default branch completed. `Required / CI` does not run on push. Cancelled runs are dropped | `branch`, `workflow`, `url`, `head_sha`, `conclusion` |
 
+Where the GitHub events Worker runs, the Bot routine forwards
+`issue.opened`, `issue.ci_repair`, `issue.edited`, and `issue.labeled`
+`repo-harness.bot-event/v1` payloads to `rh board advisor-timer event` to
+append onto the repository spool and wake `rh board advisor-timer --watch`
+immediately (otherwise the timer falls back to its 15-minute open-issues poll).
+
 Issues, comments and reviews from the orchestrator login are dropped. All
 other deliveries get HTTP 204.
 

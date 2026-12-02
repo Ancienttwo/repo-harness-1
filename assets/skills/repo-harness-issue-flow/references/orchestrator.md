@@ -812,7 +812,11 @@ the board. It holds no state of its own, so it cannot drift from the board.
 - **Changes without a notice.** A claim release, an owner comment, an
   acceptance record or a CI result can change the board without a
   worker notice. The `repo-harness.bot-event/v1` GitHub events
-  (`events.md`) catch these changes and enter the queue as notices.
+  (`events.md`) catch these changes and enter the queue as notices; where the
+  GitHub Events Worker runs, the Bot routine forwards `issue.opened`,
+  `issue.ci_repair`, `issue.edited`, and `issue.labeled` payloads to
+  `rh board advisor-timer event` to wake the resident timer immediately
+  (otherwise falling back to the 15-minute open-issues poll).
   Without the event Worker, read the parent and every open child before
   each dispatch or merge decision.
 

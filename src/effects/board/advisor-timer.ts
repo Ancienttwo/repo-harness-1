@@ -1,9 +1,17 @@
-import { execFile } from 'node:child_process';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  watch,
+  type FSWatcher,
+} from 'node:fs';
 import { devNull } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import type { AdvisorTimerHostPortsV1 } from '../../core/board/attention-delivery';
 import {
   ADVISOR_EARLY_TICK_INTERVAL_MS,
@@ -29,6 +37,7 @@ import {
   isStandaloneIssueReadyAfterIntake,
   isTimerSelfPostEcho,
   resolveLiveOrchestratorSeat,
+  validateBotEventEnvelope,
   type AdvisorTimerWakeKind,
   type OpenIssueStampV1,
 } from '../../core/board/autopilot-tick-delivery';
@@ -40,7 +49,6 @@ import type { BoardParentV1 } from '../../core/board/parents';
 import type { SeatOverridesV1 } from '../../core/board/seat-overrides';
 import { seatAccountQuotas, type SeatAccountQuotas } from '../../core/board/seat-routing';
 import { isWorkerSeat, type SeatId, type SeatsConfigV1 } from '../../core/board/seats-settings';
-import { isRecord } from '../../core/evidence/is-record';
 import {
   BOARD_PAGE,
   BoardSourceError,
@@ -50,6 +58,7 @@ import {
   type BoardStandaloneIssueCandidateV1,
 } from '../../core/board/source';
 import type { BoardParentsReadWithRepositoryV1 } from './parents';
+import { appendLineDurably } from '../atomic-append';
 import { resolveGitCommonDirectory } from '../git/common-directory';
 import {
   acquireExclusiveDirectoryLock,
@@ -83,6 +92,7 @@ import { sleepFor } from './attention-window';
 import type { AutopilotStateReadV1 } from './autopilot-store';
 import { BoardCollectError, readGhJson, readIssueComments, readParent, type GhCallResult } from './collect';
 import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS } from './collect-github';
+import { readCheckoutGitHubRepository } from './triage-apply';
 
 /**
  * Resident per-repository advisor dispatch-plan timer (#3762, #3794). Runs in its own hc terminal with
@@ -110,11 +120,11 @@ export const ADVISOR_TIMER_START_TIMEOUT_MS = 5_000;
 export const ADVISOR_TIMER_EVENT_RECONNECT_MS = 1_000;
 /** Fallback poll interval for detecting created/updated open issues when no `repo-harness.bot-event/v1` issue worker arrives. */
 export const ISSUE_CHANGE_POLL_MS = 15 * 60_000;
-/** Conditional ETag poll interval for the repository GitHub REST `/events` feed feeding `advisor-timer --watch` (#3833). */
-export const ISSUE_EVENT_FEED_POLL_MS = 60_000;
+/** Shared git-common-dir NDJSON spool receiving live `repo-harness.bot-event/v1` issue events (#3833). */
+export const ADVISOR_TIMER_EVENTS_RELATIVE_PATH = 'repo-harness/advisor-timer-events.ndjson' as const;
+/** Lightweight backup stat interval (ms) alongside `fs.watch` in `createAdvisorTimerEventSpoolSubscriber`. */
+export const ADVISOR_TIMER_EVENT_SPOOL_POLL_MS = 1_000;
 const STANDALONE_OPEN_PAGE_SIZE = 50;
-const SEEN_GITHUB_EVENT_ID_LIMIT = 500;
-const execFileAsync = promisify(execFile);
 
 const OPEN_STANDALONE_ISSUES_QUERY = `query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -154,187 +164,205 @@ export interface AdvisorTimerTickWakeContext {
   readonly issue_refs?: readonly number[];
 }
 
-export interface RepositoryIssueEventPollResponse {
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr?: string;
-}
+export type AdvisorTimerBotEventIngestResult =
+  | { readonly ok: true; readonly accepted: true; readonly issue: number; readonly kind: string }
+  | { readonly ok: true; readonly accepted: false; readonly reason: 'ignored' };
 
-export interface RepositoryIssueEventSubscriberOptions {
+export interface AdvisorTimerEventSpoolSubscriberOptions {
   readonly repo_root: string;
   readonly repository?: string;
-  readonly interval_ms?: number;
-  readonly run_gh?: (args: readonly string[]) => Promise<RepositoryIssueEventPollResponse>;
+  readonly poll_backup_ms?: number;
 }
 
-async function defaultRunGhInclude(repoRoot: string, args: readonly string[]): Promise<RepositoryIssueEventPollResponse> {
+/** Per-repository event spool path under `<git-common-dir>/repo-harness/advisor-timer-events.ndjson`. */
+export function advisorTimerEventsPath(repoRoot: string): string {
   try {
-    const { stdout, stderr } = await execFileAsync(
-      process.env.REPO_HARNESS_GH_BIN ?? 'gh',
-      [...args],
-      {
-        cwd: repoRoot,
-        env: { ...process.env, GH_HOST: 'github.com' },
-        encoding: 'utf8',
-        timeout: 30_000,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-    );
-    return { status: 0, stdout, stderr };
+    return join(resolveGitCommonDirectory(repoRoot), ADVISOR_TIMER_EVENTS_RELATIVE_PATH);
   } catch (error) {
-    const execErr = error as NodeJS.ErrnoException & { readonly code?: string | number; readonly stdout?: string; readonly stderr?: string };
-    return {
-      status: typeof execErr.code === 'number' ? execErr.code : 1,
-      stdout: typeof execErr.stdout === 'string' ? execErr.stdout : '',
-      stderr: typeof execErr.stderr === 'string' ? execErr.stderr : (error instanceof Error ? error.message : String(error)),
-    };
+    throw new AdvisorTimerError(
+      `cannot resolve git common directory for ${repoRoot}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
-function parseHttpIncludeResponse(raw: string): {
-  readonly httpStatus: number | null;
-  readonly etag: string | null;
-  readonly body: string;
-} {
-  let remaining = raw;
-  let httpStatus: number | null = null;
-  let etag: string | null = null;
-  while (remaining.startsWith('HTTP/')) {
-    const crlf = remaining.indexOf('\r\n\r\n');
-    const lf = remaining.indexOf('\n\n');
-    const splitAt = crlf !== -1 && (lf === -1 || crlf < lf) ? crlf : lf;
-    if (splitAt === -1) {
-      const firstLine = remaining.split(/\r?\n/u, 1)[0] ?? '';
-      const match = /^HTTP\/\S+\s+(\d{3})/u.exec(firstLine);
-      return { httpStatus: match === null ? null : Number(match[1]), etag, body: '' };
-    }
-    const separatorLength = splitAt === crlf ? 4 : 2;
-    const headerBlock = remaining.slice(0, splitAt);
-    remaining = remaining.slice(splitAt + separatorLength);
-    const statusMatch = /^HTTP\/\S+\s+(\d{3})/u.exec(headerBlock.split(/\r?\n/u, 1)[0] ?? '');
-    if (statusMatch !== null) httpStatus = Number(statusMatch[1]);
-    const etagMatch = /^etag:\s*(.+)$/imu.exec(headerBlock);
-    if (etagMatch !== null) etag = etagMatch[1]!.trim();
-    if (httpStatus === 200 && remaining.trimStart().startsWith('HTTP/')) continue;
-    break;
+function assertSafeSpoolFile(target: string): void {
+  const dir = dirname(target);
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (dirStat !== undefined && (!dirStat.isDirectory() || dirStat.isSymbolicLink())) {
+    throw new AdvisorTimerError(`advisor-timer event spool directory is not a regular directory: ${dir}`);
   }
-  return { httpStatus, etag, body: remaining };
-}
-
-function mapGitHubIssuesEventKind(action: unknown, issue: Readonly<Record<string, unknown>>): string | null {
-  if (action === 'opened') {
-    return typeof issue.title === 'string' && issue.title.startsWith('[CI repair]') ? 'issue.ci_repair' : 'issue.opened';
+  const fileStat = lstatSync(target, { throwIfNoEntry: false });
+  if (fileStat !== undefined && (!fileStat.isFile() || fileStat.isSymbolicLink())) {
+    throw new AdvisorTimerError(`advisor-timer event spool path is not a regular file: ${target}`);
   }
-  if (action === 'edited') return 'issue.edited';
-  if (action === 'labeled') return 'issue.labeled';
-  return null;
 }
 
 /**
- * Poll GitHub's conditional ETag repository `/events` feed and emit `repo-harness.bot-event/v1`
- * records for live `IssuesEvent` mutations (#3833).
+ * Validate and append one pushed `repo-harness.bot-event/v1` issue event onto the repository's
+ * advisor-timer event spool (#3833). Malformed JSON or invalid envelopes fail closed; unrelated
+ * event kinds or repositories return `{ ok: true, accepted: false, reason: 'ignored' }` without writing.
  */
-export function createRepositoryIssueEventSubscriber(
-  options: RepositoryIssueEventSubscriberOptions,
+export function ingestAdvisorTimerBotEvent(input: {
+  readonly repo_root: string;
+  readonly payload: string | unknown;
+  readonly repository?: string;
+}): AdvisorTimerBotEventIngestResult {
+  let parsed: unknown;
+  if (typeof input.payload === 'string') {
+    try {
+      parsed = JSON.parse(input.payload);
+    } catch {
+      throw new AdvisorTimerError('invalid advisor-timer event payload: malformed JSON');
+    }
+  } else {
+    parsed = input.payload;
+  }
+  const checked = validateBotEventEnvelope(parsed);
+  if (!checked.ok) {
+    throw new AdvisorTimerError(`invalid repo-harness.bot-event/v1 envelope: ${checked.field}`);
+  }
+  const expectedRepository = input.repository ?? readCheckoutGitHubRepository(input.repo_root);
+  if (expectedRepository === null) {
+    throw new AdvisorTimerError('cannot resolve checkout GitHub repository (owner/repo) for advisor-timer event ingestion');
+  }
+  const issue = extractBotIssueEventNumber(checked.event, expectedRepository);
+  if (issue === null) {
+    return { ok: true, accepted: false, reason: 'ignored' };
+  }
+  const eventsPath = advisorTimerEventsPath(input.repo_root);
+  assertSafeSpoolFile(eventsPath);
+  mkdirSync(dirname(eventsPath), { recursive: true, mode: 0o700 });
+  appendLineDurably(eventsPath, JSON.stringify(checked.event), 0o600);
+  return { ok: true, accepted: true, issue, kind: checked.event.kind };
+}
+
+/**
+ * Tail `<git-common-dir>/repo-harness/advisor-timer-events.ndjson` from its EOF byte offset
+ * via `fs.watch` + lightweight backup stat so pushed GitHub issue events wake `advisor-timer --watch`
+ * immediately without replaying pre-existing lines on restart (#3833).
+ */
+export function createAdvisorTimerEventSpoolSubscriber(
+  options: AdvisorTimerEventSpoolSubscriberOptions,
 ): AdvisorTimerIssueEventSubscriber {
-  const intervalMs = Math.max(50, options.interval_ms ?? ISSUE_EVENT_FEED_POLL_MS);
-  const runGhInclude = options.run_gh ?? ((args: readonly string[]) => defaultRunGhInclude(options.repo_root, args));
-  const endpoint = options.repository !== undefined
-    ? `repos/${options.repository}/events?per_page=30`
-    : 'repos/{owner}/{repo}/events?per_page=30';
+  const backupMs = Math.max(20, options.poll_backup_ms ?? ADVISOR_TIMER_EVENT_SPOOL_POLL_MS);
 
   return (_repositoryId, onEvent) => {
+    const eventsPath = advisorTimerEventsPath(options.repo_root);
+    const spoolDir = dirname(eventsPath);
+    const eventFilename = basename(eventsPath);
     let closed = false;
-    let inFlight = false;
-    let initialized = false;
-    let etag: string | null = null;
-    const seenEventIds = new Set<string>();
+    let offset = 0;
+    let remainder = Buffer.alloc(0);
+    let scanning = false;
+    let pendingScan = false;
+    let watcher: FSWatcher | null = null;
     let resolveDone!: () => void;
     const done = new Promise<void>(resolve => {
       resolveDone = resolve;
     });
 
-    const recordEventId = (id: string): void => {
-      seenEventIds.add(id);
-      while (seenEventIds.size > SEEN_GITHUB_EVENT_ID_LIMIT) {
-        const oldest = seenEventIds.values().next().value;
-        if (oldest === undefined) break;
-        seenEventIds.delete(oldest);
-      }
-    };
+    assertSafeSpoolFile(eventsPath);
+    mkdirSync(spoolDir, { recursive: true, mode: 0o700 });
+    const initialStat = lstatSync(eventsPath, { throwIfNoEntry: false });
+    if (initialStat !== undefined && initialStat.isFile() && !initialStat.isSymbolicLink()) {
+      offset = initialStat.size;
+    }
 
-    const poll = async (): Promise<void> => {
-      if (closed || inFlight) return;
-      inFlight = true;
+    const scan = (): void => {
+      if (closed) return;
+      if (scanning) {
+        pendingScan = true;
+        return;
+      }
+      scanning = true;
       try {
-        const args = [
-          'api',
-          '--hostname', 'github.com',
-          '--include',
-          ...(etag === null ? [] : ['-H', `If-None-Match: ${etag}`]),
-          endpoint,
-        ];
-        const response = await runGhInclude(args);
-        if (closed) return;
-        const parsed = parseHttpIncludeResponse(response.stdout);
-        if (parsed.etag !== null) etag = parsed.etag;
-        if (parsed.httpStatus === 304 || /\bHTTP(?:\S+)?\s+304\b/u.test(response.stderr ?? '')) return;
-        if (response.status !== 0 || (parsed.httpStatus !== null && parsed.httpStatus >= 400)) return;
-        let payload: unknown;
-        try {
-          payload = JSON.parse(parsed.body);
-        } catch {
-          return;
-        }
-        if (!Array.isArray(payload)) return;
-        if (!initialized) {
-          for (const item of payload.slice().reverse()) {
-            if (isRecord(item) && typeof item.id === 'string') recordEventId(item.id);
+        do {
+          pendingScan = false;
+          const stat = lstatSync(eventsPath, { throwIfNoEntry: false });
+          if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) {
+            offset = 0;
+            remainder = Buffer.alloc(0);
+            continue;
           }
-          initialized = true;
-          return;
-        }
-        for (const item of payload.slice().reverse()) {
-          if (!isRecord(item) || typeof item.id !== 'string' || seenEventIds.has(item.id)) continue;
-          recordEventId(item.id);
-          if (item.type !== 'IssuesEvent' || !isRecord(item.payload) || !isRecord(item.payload.issue)) continue;
-          const kind = mapGitHubIssuesEventKind(item.payload.action, item.payload.issue);
-          const number = item.payload.issue.number;
-          if (kind === null || typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) continue;
-          const repoName = isRecord(item.repo) && typeof item.repo.name === 'string'
-            ? item.repo.name
-            : (options.repository ?? null);
-          onEvent({
-            protocol: 'repo-harness.bot-event/v1',
-            source: 'github',
-            repository: repoName,
-            kind,
-            ts: typeof item.created_at === 'string' ? item.created_at : new Date().toISOString(),
-            data: {
-              number,
-              ...(typeof item.payload.issue.html_url === 'string' ? { url: item.payload.issue.html_url } : {}),
-            },
-          });
-        }
+          if (stat.size < offset) {
+            offset = 0;
+            remainder = Buffer.alloc(0);
+          }
+          if (stat.size === offset) continue;
+          const bytesToRead = stat.size - offset;
+          const buf = Buffer.allocUnsafe(bytesToRead);
+          const fd = openSync(eventsPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+          let bytesRead = 0;
+          try {
+            while (bytesRead < bytesToRead) {
+              const chunk = readSync(fd, buf, bytesRead, bytesToRead - bytesRead, offset + bytesRead);
+              if (chunk === 0) break;
+              bytesRead += chunk;
+            }
+          } finally {
+            closeSync(fd);
+          }
+          if (bytesRead === 0) continue;
+          offset += bytesRead;
+          const combined = remainder.length > 0
+            ? Buffer.concat([remainder, buf.subarray(0, bytesRead)])
+            : buf.subarray(0, bytesRead);
+          const lastNewline = combined.lastIndexOf(0x0a);
+          if (lastNewline === -1) {
+            remainder = Buffer.from(combined);
+            continue;
+          }
+          const text = combined.subarray(0, lastNewline).toString('utf8');
+          remainder = Buffer.from(combined.subarray(lastNewline + 1));
+          for (const rawLine of text.split('\n')) {
+            if (closed) break;
+            const trimmed = rawLine.trim();
+            if (trimmed === '') continue;
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(trimmed);
+            } catch {
+              continue;
+            }
+            if (options.repository === undefined || extractBotIssueEventNumber(parsed, options.repository) !== null) {
+              onEvent(parsed);
+            }
+          }
+        } while (pendingScan && !closed);
       } catch {
-        // Transient network/process failures stay non-fatal and retry on the next interval.
+        // Keep watching across transient file rotation or stat errors.
       } finally {
-        inFlight = false;
+        scanning = false;
       }
     };
 
-    const timer = setInterval(() => {
-      void poll();
-    }, intervalMs);
-    timer.unref?.();
-    void poll();
+    try {
+      watcher = watch(spoolDir, { persistent: false }, (_eventType, filename) => {
+        if (closed) return;
+        if (filename !== null && String(filename) !== eventFilename) return;
+        scan();
+      });
+      watcher.on('error', () => {
+        watcher?.close();
+        watcher = null;
+      });
+    } catch {
+      // Fallback interval scan covers filesystems where fs.watch is unavailable.
+    }
+
+    const backupTimer = setInterval(() => {
+      scan();
+    }, backupMs);
+    backupTimer.unref?.();
 
     return {
       done,
       close() {
         if (closed) return;
         closed = true;
-        clearInterval(timer);
+        clearInterval(backupTimer);
+        watcher?.close();
+        watcher = null;
         resolveDone();
       },
     };

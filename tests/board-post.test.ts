@@ -12,6 +12,7 @@ import {
   ACCEPTANCE_DISPOSITION_HEADER,
   ADVISOR_PLAN_HEADER,
   BOUNDARY_QUESTION_HEADER,
+  BoardSourceError,
   DECISION_HEADER,
   openQuestions,
   parseAcceptanceDisposition,
@@ -682,6 +683,39 @@ describe('rh board post', () => {
     const proseCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(proseReady), '--json'], contextFake.ports);
     expect(proseCli.exitCode).toBe(2);
 
+    const wrongDispatchSubject = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#9 — unrelated'] },
+    };
+    const wrongSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(wrongDispatchSubject), '--json'], contextFake.ports);
+    expect(wrongSubjectCli.exitCode).toBe(2);
+
+    const mixedUnreadySubject = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — dispatchable', '#9 — unready'] },
+    };
+    const mixedSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(mixedUnreadySubject), '--json'], contextFake.ports);
+    expect(mixedSubjectCli.exitCode).toBe(2);
+
+    // Offline --dry-run with default gitHubPostPorts skips live buildAdvisorPlanPostContext (no gh call required).
+    const dryStdout: string[] = [];
+    const dryStderr: string[] = [];
+    const dryProgram = new Command().name('rh');
+    dryProgram.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts()));
+    const dryOut = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => { dryStdout.push(String(chunk)); return true; });
+    const dryErr = spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => { dryStderr.push(String(chunk)); return true; });
+    const prevDryExit = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await dryProgram.parseAsync(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(ADVISOR_PLAN_FIELDS), '--dry-run', '--json'], { from: 'user' });
+      expect(process.exitCode, dryStderr.join('')).toBe(0);
+      expect(JSON.parse(dryStdout.join(''))).toEqual({ ok: true, kind: 'advisor-plan', url: null });
+    } finally {
+      dryOut.mockRestore();
+      dryErr.mockRestore();
+      process.exitCode = prevDryExit;
+    }
+
     const missingSubjectFake = fakePorts();
     missingSubjectFake.ports = {
       ...missingSubjectFake.ports,
@@ -821,5 +855,67 @@ describe('rh board post', () => {
       busy: 1,
       target: 5,
     });
+
+    // Unrelated parent #3798 throwing BoardSourceError (e.g. >100 timeline cross-refs) is skipped; target parent #3799 still succeeds.
+    const partialContext = await buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3799,
+      host: boardHostPorts(),
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [
+            { number: 3798, title: 'Truncated unrelated parent', url: 'https://github.com/o/r/issues/3798', updated_at: observedAt, sub_issues: { total: 5, completed: 0 } },
+            { number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+          ],
+        },
+        open_issues: [
+          { number: 3801, title: 'Child #3801', url: 'https://github.com/o/r/issues/3801', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
+      }),
+      read_parent_board: ({ parent }) => {
+        if (parent === 3798) throw new BoardSourceError('timelineItems has more pages than one read returns');
+        return { parent: parentBoards[parent]! };
+      },
+      read_issue_comments: () => page([]),
+      read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
+      read_quota: async () => quota,
+      read_state: () => null,
+      scan_standalone: () => [],
+    });
+    expect(partialContext).toEqual({
+      open_issues: [3801],
+      dispatchable_issues: [3801],
+      busy: 0,
+      target: 5,
+    });
+
+    // Target parent #3799 read failure remains fail-closed.
+    await expect(buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3799,
+      host: boardHostPorts(),
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [{ number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } }],
+        },
+        open_issues: [],
+      }),
+      read_parent_board: () => { throw new BoardSourceError('timelineItems has more pages than one read returns'); },
+      read_issue_comments: () => page([]),
+      read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
+      read_quota: async () => quota,
+      read_state: () => null,
+      scan_standalone: () => [],
+    })).rejects.toThrow(BoardSourceError);
   });
 });

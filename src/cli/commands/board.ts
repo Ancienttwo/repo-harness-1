@@ -12,7 +12,8 @@ import {
   advisorTimerLogPath,
   advisorTimerTerminalRepository,
   advisorTimerTicker,
-  createRepositoryIssueEventSubscriber,
+  createAdvisorTimerEventSpoolSubscriber,
+  ingestAdvisorTimerBotEvent,
   runAdvisorTimerCycle,
   scanReadyStandaloneIssues,
   startAdvisorTimer,
@@ -44,7 +45,7 @@ import { SEAT_TOOLS_ENV } from '../../core/board/seat-launch-runtimes';
 import { gitHubPostPorts, runBoardPost, type AdvisorPlanPostContextV1, type BoardPostPorts } from '../../effects/board/post';
 import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS } from '../../core/board/post';
 import { TriageApplyValidationError } from '../../core/board/triage-apply';
-import { gitHubTriageApplyPorts, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
+import { gitHubTriageApplyPorts, readCheckoutGitHubRepository, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
 import { DispatchError, planDispatch, type DispatchPlanV1 } from '../../core/board/dispatch';
 import { runDispatch } from '../../effects/board/dispatch';
 import { runReview, type ReviewObserver, type ReviewResultV1 } from '../../effects/board/review';
@@ -537,6 +538,22 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
       });
       process.stdout.write(`${result.started ? 'Started' : 'Already live:'} the advisor timer of repository ${repositoryId} in hc terminal ${result.address}.\n`);
     })({}));
+  advisorTimer.command('event')
+    .description('Validate and append one pushed repo-harness.bot-event/v1 GitHub issue event to the advisor-timer spool (takes --payload and --json)')
+    .option('--payload <json>', 'JSON repo-harness.bot-event/v1 payload (defaults to reading stdin)')
+    .action((_options: { payload?: string }, command: Command) => {
+      const options = command.optsWithGlobals<BoardOptions & { payload?: string }>();
+      try {
+        const rawPayload = options.payload ?? readFileSync(0, 'utf8');
+        const result = ingestAdvisorTimerBotEvent({ repo_root: process.cwd(), payload: rawPayload });
+        if (options.json === true) process.stdout.write(`${JSON.stringify(result)}\n`);
+        else process.stdout.write(result.accepted ? `Accepted ${result.kind} for #${result.issue}.\n` : `Ignored event (${result.reason}).\n`);
+      } catch (error) {
+        if (!(error instanceof AdvisorTimerError || error instanceof AutopilotError)) throw error;
+        process.stderr.write(`${JSON.stringify({ ok: false, error: error.name, message: error.message })}\n`);
+        process.exitCode = 1;
+      }
+    });
   board.command('parents')
     .description('List the open parent issues of this repository: open issues with sub-issues, their progress and live hc seat count (takes --json)')
     .action((_options: BoardOptions, command: Command) => {
@@ -775,7 +792,10 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
         const target = Number(options.target);
         const repoRoot = process.cwd();
         const basePorts = postPorts(repoRoot);
-        const ports: BoardPostPorts = kind === 'advisor-plan' && basePorts.advisor_plan_context === undefined && postPorts === gitHubPostPorts
+        const ports: BoardPostPorts = kind === 'advisor-plan'
+          && options.dryRun !== true
+          && basePorts.advisor_plan_context === undefined
+          && postPorts === gitHubPostPorts
           ? await buildAdvisorPlanPostContext({ repo_root: repoRoot, target, host }).then(context => ({
             ...basePorts,
             advisor_plan_context: () => context,
@@ -920,11 +940,19 @@ export async function buildAdvisorPlanPostContext(input: {
   const dispatchable = new Set<number>();
   for (const parent of parentsWithRepo.parents.parents) {
     if (parent.sub_issues.completed >= parent.sub_issues.total) continue;
-    const { parent: boardParent } = readParentBoard({
-      repo_root: input.repo_root,
-      repository: parentsWithRepo.parents.repository,
-      parent: parent.number,
-    });
+    let boardParent: BoardParentReadV1;
+    try {
+      boardParent = readParentBoard({
+        repo_root: input.repo_root,
+        repository: parentsWithRepo.parents.repository,
+        parent: parent.number,
+      }).parent;
+    } catch (error) {
+      if (parent.number !== input.target && (error instanceof BoardSourceError || error instanceof BoardCollectError)) {
+        continue;
+      }
+      throw error;
+    }
     try {
       const plan = planDispatch({
         parent: boardParent,
@@ -960,17 +988,19 @@ export async function buildAdvisorPlanPostContext(input: {
   };
 }
 
-/** Wire one resident `advisor-timer --watch` configuration, including the production issue-event subscriber (#3833). */
+/** Wire one resident `advisor-timer --watch` configuration, including the pushed issue-event spool subscriber (#3833). */
 export function createAdvisorTimerWatchConfig(input: {
   readonly repository_id: number;
   readonly repo_root: string;
   readonly host: BoardHostPortsV1;
   readonly advisor_timer_host: AdvisorTimerHostPortsV1;
+  readonly repository?: string;
 }): {
   readonly repository_id: number;
+  readonly repository?: string;
   readonly log_path: string;
   readonly tick: ReturnType<typeof advisorTimerTicker>;
-  readonly subscribeIssueEvents: AdvisorTimerIssueEventSubscriber;
+  readonly subscribe_issue_events: AdvisorTimerIssueEventSubscriber;
 } {
   const readSeats = () => readSeatsConfiguration(process.env);
   const readQuota = () => readQuotaReport(process.env, readSeats().seats.routing.exhausted_at_or_above_used);
@@ -989,11 +1019,16 @@ export function createAdvisorTimerWatchConfig(input: {
       isAdvisorInReset: isAdvisorSeatInReset,
     },
   });
+  const repository = input.repository ?? readCheckoutGitHubRepository(input.repo_root) ?? undefined;
   return {
     repository_id: input.repository_id,
+    ...(repository === undefined ? {} : { repository }),
     log_path: advisorTimerLogPath(input.repository_id),
     tick,
-    subscribeIssueEvents: createRepositoryIssueEventSubscriber({ repo_root: input.repo_root }),
+    subscribe_issue_events: createAdvisorTimerEventSpoolSubscriber({
+      repo_root: input.repo_root,
+      ...(repository === undefined ? {} : { repository }),
+    }),
   };
 }
 
@@ -1008,7 +1043,13 @@ async function watchAdvisorTimer(host: BoardHostPortsV1, advisorTimerHost: Advis
       advisor_timer_host: advisorTimerHost,
     });
     for (;;) {
-      await runAdvisorTimerCycle(config);
+      await runAdvisorTimerCycle({
+        repository_id: config.repository_id,
+        ...(config.repository === undefined ? {} : { repository: config.repository }),
+        tick: config.tick,
+        log_path: config.log_path,
+        subscribeIssueEvents: config.subscribe_issue_events,
+      });
     }
   } catch (error) {
     if (!(error instanceof AdvisorTimerError || error instanceof BoardCollectError || error instanceof BoardSourceError || error instanceof AutopilotError)) throw error;

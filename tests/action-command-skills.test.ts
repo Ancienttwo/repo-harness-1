@@ -686,10 +686,12 @@ describe("repo-harness action command skills", () => {
 
     expect(events).toContain("issue.edited");
     expect(events).toContain("issue.labeled");
+    expect(events).toContain("rh board advisor-timer event");
 
     expect(advisor).toContain("issue.opened");
     expect(advisor).toContain("issue.edited");
     expect(advisor).toContain("issue.labeled");
+    expect(advisor).toContain("rh board advisor-timer event");
     expect(advisor).toContain("15-minute fallback open-issue");
     expect(advisor).toContain("Status-only plans are forbidden");
     expect(advisor).toContain("for EVERY open issue why it cannot start");
@@ -701,5 +703,6 @@ describe("repo-harness action command skills", () => {
     expect(orchestrator).toContain("`rh board dispatch` for the listed units in that same turn");
     expect(orchestrator).toContain("**P3** otherwise");
     expect(orchestrator).toContain("Never hold non-I1/I2/deployment standalone issues for the owner");
+    expect(orchestrator).toContain("rh board advisor-timer event");
   });
 });

@@ -41,10 +41,43 @@ export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchest
 
 const BOT_ISSUE_EVENT_KINDS = new Set(['issue.opened', 'issue.ci_repair', 'issue.edited', 'issue.labeled']);
 const BOT_EVENT_PROTOCOL = 'repo-harness.bot-event/v1';
+const BOT_EVENT_SOURCES = new Set(['herdr', 'github']);
+const BOT_EVENT_KIND_PATTERN = /^[a-z]+(\.[a-z_]+)+$/u;
 const SELF_ECHO_COMMENT_HEADERS = new Set<string>([ADVISOR_PLAN_HEADER, DECISION_HEADER]);
 const SELF_ECHO_TIMESTAMP_WINDOW_MS = 2_000;
 const EMPTY_ISSUE_DIFF = Object.freeze({ new_issues: Object.freeze([] as number[]), changed_issues: Object.freeze([] as number[]) });
 const EMPTY_ENTRY_PATTERN = /^(?:none|n\/a|-)$/iu;
+
+export interface ValidatedBotEventEnvelopeV1 {
+  readonly protocol: typeof BOT_EVENT_PROTOCOL;
+  readonly source: 'herdr' | 'github';
+  readonly repository: string | null;
+  readonly kind: string;
+  readonly ts: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+/** Strict structural check for one `repo-harness.bot-event/v1` envelope (`owner/repo` or short repo name). */
+export function validateBotEventEnvelope(value: unknown):
+  | { readonly ok: true; readonly event: ValidatedBotEventEnvelopeV1 }
+  | { readonly ok: false; readonly field: string } {
+  if (!isRecord(value)) return { ok: false, field: 'envelope' };
+  if (value.protocol !== BOT_EVENT_PROTOCOL) return { ok: false, field: 'protocol' };
+  if (typeof value.source !== 'string' || !BOT_EVENT_SOURCES.has(value.source)) return { ok: false, field: 'source' };
+  if (
+    value.repository !== null
+    && (typeof value.repository !== 'string'
+      || value.repository.length === 0
+      || value.repository.length > 128
+      || /[\r\n\0]/u.test(value.repository))
+  ) {
+    return { ok: false, field: 'repository' };
+  }
+  if (typeof value.kind !== 'string' || !BOT_EVENT_KIND_PATTERN.test(value.kind)) return { ok: false, field: 'kind' };
+  if (typeof value.ts !== 'string' || !Number.isFinite(Date.parse(value.ts))) return { ok: false, field: 'ts' };
+  if (!isRecord(value.data)) return { ok: false, field: 'data' };
+  return { ok: true, event: value as unknown as ValidatedBotEventEnvelopeV1 };
+}
 
 export interface OpenIssueStampV1 {
   readonly created_at: string;
@@ -62,10 +95,10 @@ export interface DiffOpenIssuesOptions {
 /**
  * Partition open issues created or updated since the last delivered tick timestamp.
  * Uses an inclusive overlapping 1-second boundary (for GitHub's 1s timestamp truncation)
- * paired with per-issue stamp deduplication and live bot-event issue refs for timestamp ties.
+ * paired with per-issue stamp deduplication, non-timestamp change checks, and live bot-event issue refs.
  */
 export function diffOpenIssuesSinceTick(
-  issues: readonly Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'>[],
+  issues: readonly (Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'sub_issues'>>)[],
   sinceMs: number | null,
   options?: DiffOpenIssuesOptions,
 ): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } {
@@ -84,7 +117,14 @@ export function diffOpenIssuesSinceTick(
       } else if ((Number.isFinite(updatedMs) && updatedMs >= overlapMs) || eventRef) {
         changed.add(issue.number);
       }
-    } else if (eventRef || issue.updated_at !== prior.updated_at || issue.created_at !== prior.created_at) {
+    } else if (
+      eventRef
+      || issue.updated_at !== prior.updated_at
+      || issue.created_at !== prior.created_at
+      || (prior.title !== undefined && issue.title !== undefined && issue.title !== prior.title)
+      || (prior.sub_issues_total !== undefined && issue.sub_issues !== undefined && issue.sub_issues.total !== prior.sub_issues_total)
+      || (prior.sub_issues_completed !== undefined && issue.sub_issues !== undefined && issue.sub_issues.completed !== prior.sub_issues_completed)
+    ) {
       changed.add(issue.number);
     }
   }
@@ -269,6 +309,20 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       reason: 'status_only_plan_forbidden',
       detail: 'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order',
     };
+  }
+  if (input.dispatchable_issues !== undefined && input.dispatchable_issues.length > 0) {
+    const dispatchableSet = new Set(input.dispatchable_issues);
+    const allReadyEntriesMatchDispatchable = ready.every((entry) => {
+      const { subjects } = parsePlanEntrySubject(entry);
+      return subjects.length > 0 && subjects.some(num => dispatchableSet.has(num));
+    });
+    if (!allReadyEntriesMatchDispatchable) {
+      return {
+        ok: false,
+        reason: 'status_only_plan_forbidden',
+        detail: `status-only plan is forbidden when dispatchable work exists (${input.dispatchable_issues.map(num => `#${num}`).join(', ')}); every Ready to dispatch entry must include a dispatchable issue`,
+      };
+    }
   }
   const free = Math.max(0, input.target - input.busy);
   if (free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {

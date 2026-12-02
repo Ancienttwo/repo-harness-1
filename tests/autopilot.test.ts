@@ -4,7 +4,7 @@ import { devNull } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { Command } from 'commander';
 import { buildAutopilotCommand, type AutopilotCommandPorts } from '../src/cli/commands/autopilot';
-import { createAdvisorTimerWatchConfig } from '../src/cli/commands/board';
+import { buildBoardCommand, createAdvisorTimerWatchConfig } from '../src/cli/commands/board';
 import {
   SEAT_RESET_UNCLAIMED_TTL_MS,
   isAdvisorResetActive,
@@ -30,6 +30,7 @@ import {
   isTimerSelfPostEcho,
   parsePlanEntrySubject,
   validateAdvisorPlan,
+  validateBotEventEnvelope,
   type OpenIssueStampV1,
 } from '../src/core/board/autopilot-tick-delivery';
 import { CREDENTIALS_LABEL } from '../src/core/board/dispatch';
@@ -56,10 +57,12 @@ import {
   AUTOPILOT_STATE_REFRESH_MS,
   AdvisorTimerError,
   ISSUE_CHANGE_POLL_MS,
+  advisorTimerEventsPath,
   advisorTimerLogPath,
   advisorTimerTerminalRepository,
   advisorTimerTicker,
-  createRepositoryIssueEventSubscriber,
+  createAdvisorTimerEventSpoolSubscriber,
+  ingestAdvisorTimerBotEvent,
   runAdvisorTimerCycle,
   scanReadyStandaloneIssues,
   startAdvisorTimer,
@@ -69,6 +72,7 @@ import {
   HERDR_CORE_TIMEOUT_MS,
   RH_LABEL,
   advisorTimerHostPorts,
+  attentionHostPorts,
   boardHostPorts,
   type HcEventStream,
   type HcLabels,
@@ -2352,6 +2356,38 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     changed_issues: [35, 40],
   });
 
+  // Same-second title or sub-issue changes with identical updated_at are still detected on already-seen issues.
+  const sameSecondSeen = new Map<number, OpenIssueStampV1>([
+    [50, { created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Initial title', sub_issues_total: 2, sub_issues_completed: 0 }],
+    [51, { created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Parent #51', sub_issues_total: 2, sub_issues_completed: 0 }],
+    [52, { created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Unchanged #52', sub_issues_total: 2, sub_issues_completed: 0 }],
+  ]);
+  expect(diffOpenIssuesSinceTick([
+    { number: 50, created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Edited title', sub_issues: { total: 2, completed: 0 } },
+    { number: 51, created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Parent #51', sub_issues: { total: 2, completed: 1 } },
+    { number: 52, created_at: '2026-12-02T09:00:00.000Z', updated_at: '2026-12-02T09:00:00.000Z', title: 'Unchanged #52', sub_issues: { total: 2, completed: 0 } },
+  ], sinceMs, { seen: sameSecondSeen })).toEqual({
+    new_issues: [],
+    changed_issues: [50, 51],
+  });
+
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'aimpact-inc/repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833 },
+  })).toMatchObject({ ok: true });
+  expect(validateBotEventEnvelope({
+    protocol: 'wrong/v1',
+    source: 'github',
+    repository: 'aimpact-inc/repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833 },
+  })).toEqual({ ok: false, field: 'protocol' });
+
   expect(classifyBotIssueEvent({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
@@ -2396,6 +2432,30 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     busy: 2,
     target: 5,
   })).toMatchObject({ ok: false, reason: 'status_only_plan_forbidden' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#9 — unrelated'],
+    blocked: [],
+    dispatchable_issues: [101],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'status_only_plan_forbidden' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#101 — dispatchable', '#9 — unready'],
+    blocked: [],
+    dispatchable_issues: [101],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'status_only_plan_forbidden' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#101, #102]] — bundled unit'],
+    blocked: [],
+    dispatchable_issues: [101],
+    busy: 2,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P1' });
 
   expect(validateAdvisorPlan({
     ready_to_dispatch: ['see parent thread'],
@@ -2777,99 +2837,102 @@ test('advisorTimerTicker wakes within <1s on issue events, falls back to 15m pol
   expect(closedIssueSub).toBe(true);
 });
 
-test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, ETag polling, dual streams, reconnect, and concurrent wakes (#3833 R1)', async () => {
-  const repo = createTempGitRepo('rh-autopilot-issue-stream-');
+test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board advisor-timer event ingests strictly, and cycle wakes without polling (#3833 R2)', async () => {
+  const repo = createTempGitRepo('rh-autopilot-issue-spool-');
+  expect(run('git', ['remote', 'add', 'origin', 'https://github.com/aimpact-inc/repo-harness.git'], repo).status).toBe(0);
+
   const watchConfig = createAdvisorTimerWatchConfig({
     repository_id: 1186405141,
     repo_root: repo,
     host: boardHostPorts(),
     advisor_timer_host: advisorTimerHostPorts(),
   });
-  expect(typeof watchConfig.subscribeIssueEvents).toBe('function');
+  expect(watchConfig.repository).toBe('aimpact-inc/repo-harness');
+  expect(typeof watchConfig.subscribe_issue_events).toBe('function');
 
-  // Verify ETag baseline seeding, 304 Not Modified, and IssuesEvent emission.
-  const ghRequests: Array<readonly string[]> = [];
-  let pollStep = 0;
-  const subscriber = createRepositoryIssueEventSubscriber({
-    repo_root: repo,
-    repository: 'aimpact-inc/repo-harness',
-    interval_ms: 60_000,
-    run_gh: async (args) => {
-      ghRequests.push(args);
-      pollStep += 1;
-      if (pollStep === 1) {
-        return {
-          status: 0,
-          stdout: 'HTTP/2.0 200 OK\r\nETag: "etag-1"\r\n\r\n' + JSON.stringify([
-            { id: 'ev-1', type: 'IssuesEvent', repo: { name: 'aimpact-inc/repo-harness' }, created_at: '2026-12-03T10:00:00Z', payload: { action: 'opened', issue: { number: 3800, title: 'Old', html_url: 'u' } } },
-          ]),
-        };
-      }
-      return { status: 0, stdout: 'HTTP/2.0 304 Not Modified\r\n\r\n' };
-    },
-  });
-  const baselineEvents: unknown[] = [];
-  const baselineSub = subscriber(1186405141, event => baselineEvents.push(event));
-  await new Promise(resolve => setTimeout(resolve, 20));
-  baselineSub.close();
-  expect(baselineEvents).toEqual([]);
-  expect(ghRequests[0]).toContain('repos/aimpact-inc/repo-harness/events?per_page=30');
+  // Verify strict validation (exit 1) and ignored non-issue / other-repo events (exit 0 without appending).
+  const runEventCli = async (payloadArg: string) => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const program = new Command().name('rh');
+    program.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts()));
+    const prevCwd = process.cwd();
+    const prevExit = process.exitCode;
+    process.exitCode = 0;
+    const out = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => { stdout.push(String(chunk)); return true; });
+    const err = spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => { stderr.push(String(chunk)); return true; });
+    process.chdir(repo);
+    try {
+      await program.parseAsync(['board', 'advisor-timer', 'event', '--payload', payloadArg, '--json'], { from: 'user' });
+      return { exitCode: process.exitCode, stdout: stdout.join(''), stderr: stderr.join('') };
+    } finally {
+      process.chdir(prevCwd);
+      out.mockRestore();
+      err.mockRestore();
+      process.exitCode = prevExit;
+    }
+  };
 
-  let emitStep = 0;
-  const seenSecondPollArgs: Array<readonly string[]> = [];
-  const emittedEvents: unknown[] = [];
-  const liveSubscriber = createRepositoryIssueEventSubscriber({
-    repo_root: repo,
+  const malformed = await runEventCli('{not-json');
+  expect(malformed.exitCode).toBe(1);
+  expect(JSON.parse(malformed.stderr)).toMatchObject({ ok: false, error: 'AdvisorTimerError' });
+
+  const wrongProtocol = await runEventCli(JSON.stringify({
+    protocol: 'other/v1',
+    source: 'github',
     repository: 'aimpact-inc/repo-harness',
-    interval_ms: 50,
-    run_gh: async (args) => {
-      seenSecondPollArgs.push(args);
-      emitStep += 1;
-      if (emitStep === 1) {
-        return {
-          status: 0,
-          stdout: 'HTTP/2.0 200 OK\r\nETag: "etag-1"\r\n\r\n' + JSON.stringify([
-            { id: 'ev-1', type: 'IssuesEvent', repo: { name: 'aimpact-inc/repo-harness' }, created_at: '2026-12-03T10:00:00Z', payload: { action: 'opened', issue: { number: 3800, title: 'Old' } } },
-          ]),
-        };
-      }
-      if (emitStep === 2) {
-        return { status: 0, stdout: 'HTTP/2.0 304 Not Modified\r\n\r\n' };
-      }
-      return {
-        status: 0,
-        stdout: 'HTTP/2.0 200 OK\r\nETag: "etag-2"\r\n\r\n' + JSON.stringify([
-          { id: 'ev-2', type: 'IssuesEvent', repo: { name: 'aimpact-inc/repo-harness' }, created_at: '2026-12-03T10:01:00Z', payload: { action: 'edited', issue: { number: 3860, title: 'Updated', html_url: 'https://github.com/aimpact-inc/repo-harness/issues/3860' } } },
-          { id: 'ev-1', type: 'IssuesEvent', repo: { name: 'aimpact-inc/repo-harness' }, created_at: '2026-12-03T10:00:00Z', payload: { action: 'opened', issue: { number: 3800, title: 'Old' } } },
-        ]),
-      };
-    },
-  });
-  const liveSub = liveSubscriber(1186405141, event => emittedEvents.push(event));
-  try {
-    await new Promise(resolve => setTimeout(resolve, 160));
-  } finally {
-    liveSub.close();
-  }
-  expect(seenSecondPollArgs.some(args => args.includes('If-None-Match: "etag-1"'))).toBe(true);
-  expect(emittedEvents).toEqual([
-    expect.objectContaining({
+    kind: 'issue.opened',
+    ts: '2026-12-03T10:00:00Z',
+    data: { number: 3860 },
+  }));
+  expect(wrongProtocol.exitCode).toBe(1);
+
+  const ignoredPr = await runEventCli(JSON.stringify({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'aimpact-inc/repo-harness',
+    kind: 'pr.merged',
+    ts: '2026-12-03T10:00:00Z',
+    data: { number: 3861 },
+  }));
+  expect(ignoredPr.exitCode, ignoredPr.stderr).toBe(0);
+  expect(JSON.parse(ignoredPr.stdout)).toEqual({ ok: true, accepted: false, reason: 'ignored' });
+
+  const ignoredRepo = await runEventCli(JSON.stringify({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'other/repo',
+    kind: 'issue.opened',
+    ts: '2026-12-03T10:00:00Z',
+    data: { number: 3861 },
+  }));
+  expect(ignoredRepo.exitCode, ignoredRepo.stderr).toBe(0);
+  expect(JSON.parse(ignoredRepo.stdout)).toEqual({ ok: true, accepted: false, reason: 'ignored' });
+
+  const spoolPath = advisorTimerEventsPath(repo);
+  expect(existsSync(spoolPath)).toBe(false);
+
+  // Pre-seed one historical line before subscribing: subscriber must start at EOF and NOT replay stale events.
+  expect(ingestAdvisorTimerBotEvent({
+    repo_root: repo,
+    payload: {
       protocol: 'repo-harness.bot-event/v1',
       source: 'github',
       repository: 'aimpact-inc/repo-harness',
-      kind: 'issue.edited',
-      data: { number: 3860, url: 'https://github.com/aimpact-inc/repo-harness/issues/3860' },
-    }),
-  ]);
+      kind: 'issue.opened',
+      ts: '2026-12-03T09:00:00Z',
+      data: { number: 3800 },
+    },
+  })).toEqual({ ok: true, accepted: true, issue: 3800, kind: 'issue.opened' });
+  expect(statSync(dirname(spoolPath)).mode & 0o777).toBe(0o700);
+  expect(statSync(spoolPath).mode & 0o777).toBe(0o600);
 
-  // Verify dual subscribeEvents + subscribeIssueEvents stay active, issue subscription reconnects on done,
-  // and concurrent advisor_ready + issue_changed wakes preserve same-second issue_refs without dropping issue_changed.
+  // End-to-end: runAdvisorTimerCycle uses createAdvisorTimerEventSpoolSubscriber; appending via CLI wakes <1s without 15m poll.
   const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
   let clock = Date.parse('2026-12-03T10:00:00.000Z');
   startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, cadence_minutes: 60, now: new Date(clock) });
-  let advisorStatus: string = 'idle';
-  const sameSecondIso = new Date(clock).toISOString();
-  const openIssues = [
+  let advisorStatus = 'idle';
+  let openIssues = [
     {
       number: 3799,
       title: 'Parent #3799',
@@ -2883,11 +2946,11 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
       title: 'Same-second issue #3860',
       url: 'https://github.com/aimpact-inc/repo-harness/issues/3860',
       created_at: '2026-12-01T00:00:00.000Z',
-      updated_at: sameSecondIso,
+      updated_at: new Date(clock).toISOString(),
       sub_issues: { total: 0, completed: 0 },
     },
   ];
-  const tick = advisorTimerTicker({
+  const e2eTick = advisorTimerTicker({
     repository_id: 1186405141,
     repo_root: repo,
     host: fakeTimerHost(sent),
@@ -2901,6 +2964,171 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
         status: 'observed',
         terminals: [
           fakeAdvisorTerminal('t10', advisorStatus, 'advisor'),
+          fakeAdvisorTerminal('t61s', 'idle', 'orchestrator'),
+        ],
+      }),
+      isAdvisorInReset: () => false,
+    },
+  });
+
+  const e2eAbort = new AbortController();
+  const spoolSubscriber = createAdvisorTimerEventSpoolSubscriber({
+    repo_root: repo,
+    repository: 'aimpact-inc/repo-harness',
+    poll_backup_ms: 40,
+  });
+  try {
+    const cycleWait = runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick: e2eTick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 60_000,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: e2eAbort.signal,
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(sent).toHaveLength(1);
+
+    clock += 1_000;
+    openIssues = [
+      ...openIssues,
+      {
+        number: 3862,
+        title: 'Fresh issue #3862',
+        url: 'https://github.com/aimpact-inc/repo-harness/issues/3862',
+        created_at: new Date(clock).toISOString(),
+        updated_at: new Date(clock).toISOString(),
+        sub_issues: { total: 0, completed: 0 },
+      },
+    ];
+    const startedWait = Date.now();
+    const acceptedCli = await runEventCli(JSON.stringify({
+      protocol: 'repo-harness.bot-event/v1',
+      source: 'github',
+      repository: 'aimpact-inc/repo-harness',
+      kind: 'issue.opened',
+      ts: new Date(clock).toISOString(),
+      data: { number: 3862 },
+    }));
+    expect(acceptedCli.exitCode, acceptedCli.stderr).toBe(0);
+    expect(JSON.parse(acceptedCli.stdout)).toEqual({ ok: true, accepted: true, issue: 3862, kind: 'issue.opened' });
+    await cycleWait;
+    expect(Date.now() - startedWait).toBeLessThan(1_000);
+
+    clock += 100;
+    const woke = await runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick: e2eTick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 10,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: e2eAbort.signal,
+    });
+    expect(woke).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent[1]!.text).toContain('new=#3862');
+    expect(sent[1]!.text).not.toContain('3800');
+
+    // Truncation reset: overwriting the spool still detects the next append at byte 0.
+    writeFileSync(spoolPath, '', { mode: 0o600 });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    clock += 1_000;
+    const afterTruncate = runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick: e2eTick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 60_000,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: e2eAbort.signal,
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    openIssues = [
+      ...openIssues,
+      {
+        number: 3863,
+        title: 'Post-truncate #3863',
+        url: 'https://github.com/aimpact-inc/repo-harness/issues/3863',
+        created_at: new Date(clock).toISOString(),
+        updated_at: new Date(clock).toISOString(),
+        sub_issues: { total: 0, completed: 0 },
+      },
+    ];
+    expect(ingestAdvisorTimerBotEvent({
+      repo_root: repo,
+      payload: {
+        protocol: 'repo-harness.bot-event/v1',
+        source: 'github',
+        repository: 'aimpact-inc/repo-harness',
+        kind: 'issue.labeled',
+        ts: new Date(clock).toISOString(),
+        data: { number: 3863 },
+      },
+    })).toEqual({ ok: true, accepted: true, issue: 3863, kind: 'issue.labeled' });
+    await afterTruncate;
+    clock += 100;
+    const wokeTruncate = await runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick: e2eTick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 10,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: e2eAbort.signal,
+    });
+    expect(wokeTruncate).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent[2]!.text).toContain('new=#3863');
+  } finally {
+    e2eAbort.abort();
+  }
+
+  // Verify dual subscribeEvents + subscribeIssueEvents stay active, issue subscription reconnects on done,
+  // and concurrent advisor_ready + issue_changed wakes preserve same-second issue_refs without dropping issue_changed.
+  const sentDual: Array<{ readonly terminal: string; readonly text: string }> = [];
+  let dualClock = Date.parse('2026-12-03T11:00:00.000Z');
+  let dualAdvisorStatus = 'idle';
+  const sameSecondDualIso = new Date(dualClock).toISOString();
+  const dualOpenIssues = [
+    {
+      number: 3799,
+      title: 'Parent #3799',
+      url: 'https://github.com/aimpact-inc/repo-harness/issues/3799',
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-02T09:00:00.000Z',
+      sub_issues: { total: 2, completed: 0 },
+    },
+    {
+      number: 3860,
+      title: 'Same-second issue #3860',
+      url: 'https://github.com/aimpact-inc/repo-harness/issues/3860',
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: sameSecondDualIso,
+      sub_issues: { total: 0, completed: 0 },
+    },
+  ];
+  const tick = advisorTimerTicker({
+    repository_id: 1186405141,
+    repo_root: repo,
+    host: fakeTimerHost(sentDual),
+    ports: {
+      readState: () => readAutopilotState(repo),
+      recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
+      readParents: () => ({ ...fakeParents([3799], dualClock), open_issues: dualOpenIssues }),
+      readSeats,
+      readQuota: () => healthyQuotaReport(dualClock),
+      seatTerminals: () => ({
+        status: 'observed',
+        terminals: [
+          fakeAdvisorTerminal('t10', dualAdvisorStatus, 'advisor'),
           fakeAdvisorTerminal('t61s', 'idle', 'orchestrator'),
         ],
       }),
@@ -2922,7 +3150,7 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
       log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
       refresh_ms: 60_000,
       reconnect_ms: 10,
-      now: () => new Date(clock),
+      now: () => new Date(dualClock),
       subscribeEvents: (_labels, onItem) => {
         seatSubCalls += 1;
         seatOnItem = onItem;
@@ -2960,7 +3188,7 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(seatSubCalls).toBe(1);
     expect(issueSubCalls).toBe(1);
-    expect(sent).toHaveLength(1);
+    expect(sentDual).toHaveLength(1);
 
     // Force issue stream reconnect when the 1st subscription terminates.
     finishFirstIssueSub();
@@ -2968,10 +3196,10 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
     expect(issueSubCalls).toBe(2);
 
     // Mark advisor busy at the next second, defer on tick, then emit BOTH issue_changed (#3860, same second!) and advisor_ready!
-    advisorStatus = 'working';
-    clock += 1_000;
-    expect(await tick(new Date(clock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
-    clock += 30_000;
+    dualAdvisorStatus = 'working';
+    dualClock += 1_000;
+    expect(await tick(new Date(dualClock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+    dualClock += 30_000;
 
     // Emit issue event on reconnected stream while sleeping in c1, followed synchronously by advisor_ready on hcEvents.
     pushIssueEvent!({
@@ -2981,11 +3209,11 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
       repository: 'aimpact-inc/repo-harness',
       data: { number: 3860 },
     });
-    advisorStatus = 'idle';
+    dualAdvisorStatus = 'idle';
     seatOnItem!({ type: 'event', seq: 2, terminal: 't10', event: 'turn', data: { state: 'idle' } });
     await c1;
 
-    clock += 100;
+    dualClock += 100;
     const c2 = await runAdvisorTimerCycle({
       repository_id: 1186405141,
       repository: 'aimpact-inc/repo-harness',
@@ -2993,13 +3221,13 @@ test('createAdvisorTimerWatchConfig wires createRepositoryIssueEventSubscriber, 
       log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
       refresh_ms: 10,
       reconnect_ms: 10,
-      now: () => new Date(clock),
+      now: () => new Date(dualClock),
       subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
       subscribeIssueEvents: () => ({ close: () => {} }),
       signal: abort.signal,
     });
     expect(c2).toMatchObject({ outcome: 'sent', terminal: 't10' });
-    expect(sent[1]!.text).toContain('changed=#3860');
+    expect(sentDual[1]!.text).toContain('changed=#3860');
   } finally {
     abort.abort();
   }

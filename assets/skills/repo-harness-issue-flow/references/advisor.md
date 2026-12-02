@@ -304,9 +304,12 @@ watcher sends a finding once, until its rule or its subjects change;
 ### 2.1 Advisor timer dispatch plan (auto-pilot on or off)
 
 The resident per-repository advisor timer (`rh board advisor-timer --watch`)
-wakes on `hcEvents` (`<1s` on worker/advisor completions and `issue_changed`
-events for `issue.opened`, `issue.edited`, `issue.labeled`, `issue.ci_repair`),
-a 15-minute fallback open-issue poll, and periodic cadence for the live `advisor`
+wakes on `hcEvents` (`<1s` on worker/advisor completions), pushed
+`repo-harness.bot-event/v1` issue envelopes forwarded via
+`rh board advisor-timer event` (where the GitHub Events Worker runs, the Bot
+routine forwards `issue.opened`, `issue.ci_repair`, `issue.edited`, and
+`issue.labeled` payloads to wake the timer immediately), a 15-minute fallback
+open-issue poll otherwise, and periodic cadence for the live `advisor`
 seat resolved by `repo-harness.repository=<id>` and `repo-harness.seat=advisor`
 labels: on `cadence_minutes` (default 60 minutes) when local auto-pilot is on
 (`[rh-autopilot]`), and every 120 minutes when auto-pilot is off
