@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { AutopilotStateV1 } from '../../core/board/autopilot';
+import { GITHUB_REPOSITORY } from '../../core/board/github-repository';
 import { checkPlanSupersedes, checkPostBody } from '../../core/board/post';
 import { withSeatLine } from '../../core/board/seat-line';
 import { githubRemoteRepository, type BoardCommentPageV1 } from '../../core/board/source';
@@ -224,6 +225,26 @@ export function readCheckoutGitHubRepository(repoRoot: string): string | null {
   if (origin !== undefined) return origin;
   const distinct = new Set(parsed.values());
   return distinct.size === 1 ? [...distinct][0]! : null;
+}
+
+/**
+ * Default GitHub repository (`owner/name`) for this checkout (#3833): honors `gh` selection
+ * (`gh repo view --json nameWithOwner`, including `gh repo set-default` upstream) and falls back
+ * to checkout git remotes only when `gh repo view` is unavailable.
+ */
+export function readDefaultGitHubRepository(
+  input: Pick<GhInput, 'repo_root' | 'gh_bin' | 'gh_runner' | 'timeout_ms'>,
+): string | null {
+  try {
+    const data = readGhJson(input, ['repo', 'view', '--json', 'nameWithOwner']);
+    const nameWithOwner = isRecord(data) ? data.nameWithOwner : null;
+    if (typeof nameWithOwner === 'string' && GITHUB_REPOSITORY.test(nameWithOwner)) {
+      return nameWithOwner;
+    }
+  } catch (error) {
+    if (!(error instanceof BoardCollectError)) throw error;
+  }
+  return readCheckoutGitHubRepository(input.repo_root);
 }
 
 function resolveTriageAutopilot(input: {

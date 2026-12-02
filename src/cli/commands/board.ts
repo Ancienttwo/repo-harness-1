@@ -32,7 +32,7 @@ import { evaluateBoardAttention, renderAttentionText } from '../../core/board/at
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../../core/board/attention-delivery';
 import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardSeatTerminalReadV1, BoardV1 } from '../../core/board/board';
 import { BoardSourceError, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
-import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readIssueComments, readParent, readPullRequests, readRepositoryId } from '../../effects/board/collect';
+import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readIssueComments, readParent, readPullRequests, readRepositoryId, type GhCallResult } from '../../effects/board/collect';
 import { createKeyedSources } from '../../effects/board/keyed-sources';
 import { renderDependencyMigrationPlan } from '../../core/board/dependency-migration';
 import { DependencyMigrationError, runDependencyMigration, type DependencyMigrationResultV1 } from '../../effects/board/dependency-migration';
@@ -45,7 +45,7 @@ import { SEAT_TOOLS_ENV } from '../../core/board/seat-launch-runtimes';
 import { gitHubPostPorts, runBoardPost, type AdvisorPlanPostContextV1, type BoardPostPorts } from '../../effects/board/post';
 import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS } from '../../core/board/post';
 import { TriageApplyValidationError } from '../../core/board/triage-apply';
-import { gitHubTriageApplyPorts, readCheckoutGitHubRepository, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
+import { gitHubTriageApplyPorts, readDefaultGitHubRepository, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
 import { DispatchError, planDispatch, type DispatchPlanV1 } from '../../core/board/dispatch';
 import { runDispatch } from '../../effects/board/dispatch';
 import { runReview, type ReviewObserver, type ReviewResultV1 } from '../../effects/board/review';
@@ -927,7 +927,7 @@ export async function buildAdvisorPlanPostContext(input: {
   const openIssuesRaw = parentsWithRepo.open_issues ?? [];
   const parentNumbers = new Set(parentsWithRepo.parents.parents.map(parent => parent.number));
   const openIssues = openIssuesRaw
-    .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number) && issue.number !== input.target)
+    .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
     .map(issue => issue.number);
 
   if (quotaAuthority.status !== 'observed') {
@@ -938,22 +938,15 @@ export async function buildAdvisorPlanPostContext(input: {
   const readParentBoard = input.read_parent_board ?? (args => readParent(args));
   const readThread = input.read_issue_comments ?? ((repository, issue) => readIssueComments({ repo_root: input.repo_root }, repository, issue));
   const dispatchable = new Set<number>();
+  const unavailableScopes: string[] = [];
   for (const parent of parentsWithRepo.parents.parents) {
     if (parent.sub_issues.completed >= parent.sub_issues.total) continue;
-    let boardParent: BoardParentReadV1;
     try {
-      boardParent = readParentBoard({
+      const boardParent = readParentBoard({
         repo_root: input.repo_root,
         repository: parentsWithRepo.parents.repository,
         parent: parent.number,
       }).parent;
-    } catch (error) {
-      if (parent.number !== input.target && (error instanceof BoardSourceError || error instanceof BoardCollectError)) {
-        continue;
-      }
-      throw error;
-    }
-    try {
       const plan = planDispatch({
         parent: boardParent,
         terminals: terminals.map(({ state: termState, status, labels }) => ({ state: termState, status, labels })),
@@ -965,24 +958,35 @@ export async function buildAdvisorPlanPostContext(input: {
         for (const issueNumber of unit) dispatchable.add(issueNumber);
       }
     } catch (error) {
-      if (!(error instanceof DispatchError)) throw error;
+      if (error instanceof DispatchError) continue;
+      if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
+        unavailableScopes.push(`parent #${parent.number}`);
+        continue;
+      }
+      throw error;
     }
   }
   const scanStandalone = input.scan_standalone ?? (args => scanReadyStandaloneIssues(args));
-  for (const issueNumber of scanStandalone({
-    repo_root: input.repo_root,
-    repository: parentsWithRepo.parents.repository,
-    open_issues: openIssuesRaw,
-    terminals,
-    seats,
-    quota: accountQuotas,
-    overrides,
-  })) {
-    dispatchable.add(issueNumber);
+  try {
+    for (const issueNumber of scanStandalone({
+      repo_root: input.repo_root,
+      repository: parentsWithRepo.parents.repository,
+      open_issues: openIssuesRaw,
+      terminals,
+      seats,
+      quota: accountQuotas,
+      overrides,
+    })) {
+      dispatchable.add(issueNumber);
+    }
+  } catch (error) {
+    if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
+    unavailableScopes.push('standalone');
   }
   return {
     open_issues: openIssues,
     dispatchable_issues: [...dispatchable].sort((left, right) => left - right),
+    ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: unavailableScopes }),
     busy,
     target,
   };
@@ -995,6 +999,8 @@ export function createAdvisorTimerWatchConfig(input: {
   readonly host: BoardHostPortsV1;
   readonly advisor_timer_host: AdvisorTimerHostPortsV1;
   readonly repository?: string;
+  readonly gh_bin?: string;
+  readonly gh_runner?: (args: readonly string[]) => GhCallResult;
 }): {
   readonly repository_id: number;
   readonly repository?: string;
@@ -1019,7 +1025,11 @@ export function createAdvisorTimerWatchConfig(input: {
       isAdvisorInReset: isAdvisorSeatInReset,
     },
   });
-  const repository = input.repository ?? readCheckoutGitHubRepository(input.repo_root) ?? undefined;
+  const repository = input.repository ?? readDefaultGitHubRepository({
+    repo_root: input.repo_root,
+    ...(input.gh_bin === undefined ? {} : { gh_bin: input.gh_bin }),
+    ...(input.gh_runner === undefined ? {} : { gh_runner: input.gh_runner }),
+  }) ?? undefined;
   return {
     repository_id: input.repository_id,
     ...(repository === undefined ? {} : { repository }),

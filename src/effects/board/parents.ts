@@ -11,7 +11,7 @@ export const OPEN_ISSUES_QUERY = `query($owner: String!, $name: String!, $endCur
     databaseId nameWithOwner
     issues(states: OPEN, first: 100, after: $endCursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
-      nodes { number title url createdAt updatedAt subIssuesSummary { total completed } }
+      nodes { number title body url createdAt updatedAt labels(first: 100) { nodes { name } } subIssuesSummary { total completed } }
     }
   }
 }`;

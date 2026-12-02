@@ -92,7 +92,7 @@ import { sleepFor } from './attention-window';
 import type { AutopilotStateReadV1 } from './autopilot-store';
 import { BoardCollectError, readGhJson, readIssueComments, readParent, type GhCallResult } from './collect';
 import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS } from './collect-github';
-import { readCheckoutGitHubRepository } from './triage-apply';
+import { readDefaultGitHubRepository } from './triage-apply';
 
 /**
  * Resident per-repository advisor dispatch-plan timer (#3762, #3794). Runs in its own hc terminal with
@@ -206,6 +206,8 @@ export function ingestAdvisorTimerBotEvent(input: {
   readonly repo_root: string;
   readonly payload: string | unknown;
   readonly repository?: string;
+  readonly gh_bin?: string;
+  readonly gh_runner?: (args: readonly string[]) => GhCallResult;
 }): AdvisorTimerBotEventIngestResult {
   let parsed: unknown;
   if (typeof input.payload === 'string') {
@@ -221,7 +223,11 @@ export function ingestAdvisorTimerBotEvent(input: {
   if (!checked.ok) {
     throw new AdvisorTimerError(`invalid repo-harness.bot-event/v1 envelope: ${checked.field}`);
   }
-  const expectedRepository = input.repository ?? readCheckoutGitHubRepository(input.repo_root);
+  const expectedRepository = input.repository ?? readDefaultGitHubRepository({
+    repo_root: input.repo_root,
+    ...(input.gh_bin === undefined ? {} : { gh_bin: input.gh_bin }),
+    ...(input.gh_runner === undefined ? {} : { gh_runner: input.gh_runner }),
+  });
   if (expectedRepository === null) {
     throw new AdvisorTimerError('cannot resolve checkout GitHub repository (owner/repo) for advisor-timer event ingestion');
   }
@@ -579,6 +585,8 @@ export function advisorTimerTicker(input: {
     created_at: issue.created_at,
     updated_at: issue.updated_at,
     title: issue.title,
+    ...(issue.body_sha256 === undefined ? {} : { body_sha256: issue.body_sha256 }),
+    ...(issue.labels === undefined ? {} : { labels: issue.labels }),
     sub_issues_total: issue.sub_issues.total,
     sub_issues_completed: issue.sub_issues.completed,
   });

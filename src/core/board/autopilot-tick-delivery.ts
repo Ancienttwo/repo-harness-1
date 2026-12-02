@@ -95,6 +95,8 @@ export interface OpenIssueStampV1 {
   readonly created_at: string;
   readonly updated_at: string;
   readonly title?: string;
+  readonly body_sha256?: string;
+  readonly labels?: readonly string[];
   readonly sub_issues_total?: number;
   readonly sub_issues_completed?: number;
 }
@@ -104,13 +106,35 @@ export interface DiffOpenIssuesOptions {
   readonly event_issue_refs?: ReadonlySet<number>;
 }
 
+function sameIssueLabels(left: readonly string[], right: readonly string[]): boolean {
+  const normalize = (labels: readonly string[]) => [...new Set(labels)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const normalizedLeft = normalize(left);
+  const normalizedRight = normalize(right);
+  return normalizedLeft.length === normalizedRight.length
+    && normalizedLeft.every((label, index) => label === normalizedRight[index]);
+}
+
+function hasIssueStampContentChanged(
+  issue: Pick<BoardOpenIssueSummaryV1, 'number'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'body_sha256' | 'labels' | 'sub_issues'>>,
+  prior: OpenIssueStampV1,
+): boolean {
+  return (
+    (prior.title !== undefined && issue.title !== undefined && issue.title !== prior.title)
+    || (prior.body_sha256 !== undefined && issue.body_sha256 !== undefined && issue.body_sha256 !== prior.body_sha256)
+    || (prior.labels !== undefined && issue.labels !== undefined && !sameIssueLabels(prior.labels, issue.labels))
+    || (prior.sub_issues_total !== undefined && issue.sub_issues !== undefined && issue.sub_issues.total !== prior.sub_issues_total)
+    || (prior.sub_issues_completed !== undefined && issue.sub_issues !== undefined && issue.sub_issues.completed !== prior.sub_issues_completed)
+  );
+}
+
 /**
  * Partition open issues created or updated since the last delivered tick timestamp.
  * Uses an inclusive overlapping 1-second boundary (for GitHub's 1s timestamp truncation)
- * paired with per-issue stamp deduplication, non-timestamp change checks, and live bot-event issue refs.
+ * paired with per-issue stamp deduplication, content change checks (`title`, `body_sha256`,
+ * `labels`, `sub_issues`), and live bot-event issue refs.
  */
 export function diffOpenIssuesSinceTick(
-  issues: readonly (Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'sub_issues'>>)[],
+  issues: readonly (Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'body_sha256' | 'labels' | 'sub_issues'>>)[],
   sinceMs: number | null,
   options?: DiffOpenIssuesOptions,
 ): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } {
@@ -133,9 +157,7 @@ export function diffOpenIssuesSinceTick(
       eventRef
       || issue.updated_at !== prior.updated_at
       || issue.created_at !== prior.created_at
-      || (prior.title !== undefined && issue.title !== undefined && issue.title !== prior.title)
-      || (prior.sub_issues_total !== undefined && issue.sub_issues !== undefined && issue.sub_issues.total !== prior.sub_issues_total)
-      || (prior.sub_issues_completed !== undefined && issue.sub_issues !== undefined && issue.sub_issues.completed !== prior.sub_issues_completed)
+      || hasIssueStampContentChanged(issue, prior)
     ) {
       changed.add(issue.number);
     }
@@ -147,24 +169,18 @@ export function diffOpenIssuesSinceTick(
 /**
  * True when an open issue's post-tick `updated_at` bump came strictly from internal
  * `repo-harness advisor-plan` or `repo-harness decision` comment writes, with identical
- * title and sub-issue counts and no external edits or non-timer comments since `since_ms`.
+ * title, body digest, labels, and sub-issue counts and no external edits or non-timer comments since `since_ms`.
  */
 export function isTimerSelfPostEcho(input: {
-  readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'>;
+  readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'> & Partial<Pick<BoardOpenIssueSummaryV1, 'body_sha256' | 'labels'>>;
   readonly prior?: OpenIssueStampV1;
   readonly thread: BoardCommentPageV1;
   readonly since_ms: number | null;
 }): boolean {
   if (input.since_ms === null || !Number.isFinite(input.since_ms)) return false;
   if (input.thread.truncated || input.thread.comments.length === 0) return false;
-  if (input.prior !== undefined) {
-    if (
-      (input.prior.title !== undefined && input.prior.title !== input.issue.title)
-      || (input.prior.sub_issues_total !== undefined && input.prior.sub_issues_total !== input.issue.sub_issues.total)
-      || (input.prior.sub_issues_completed !== undefined && input.prior.sub_issues_completed !== input.issue.sub_issues.completed)
-    ) {
-      return false;
-    }
+  if (input.prior !== undefined && hasIssueStampContentChanged(input.issue, input.prior)) {
+    return false;
   }
   const updatedMs = Date.parse(input.issue.updated_at);
   if (!Number.isFinite(updatedMs)) return false;
@@ -319,39 +335,29 @@ export type AdvisorPlanValidationResult =
 export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorPlanValidationResult {
   const clean = (entries: readonly string[]) => entries.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry));
   const ready = clean(input.ready_to_dispatch);
-  const readyHasSubject = ready.some(entry => parsePlanEntrySubject(entry).subjects.length > 0);
-  if (ready.length > 0 && !readyHasSubject) {
+  if (ready.some(entry => parsePlanEntrySubject(entry).subjects.length === 0)) {
     return {
       ok: false,
       reason: 'status_only_plan_forbidden',
-      detail: 'status-only plan is forbidden; Ready to dispatch entries must name explicit #N dispatch units',
+      detail: 'status-only plan is forbidden; every Ready to dispatch entry must name an explicit #N dispatch unit',
     };
   }
+  const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])].map(parsePlanEntrySubject);
   const dispatchableCount = input.dispatchable_count ?? input.dispatchable_issues?.length ?? 0;
-  if (dispatchableCount > 0 && (ready.length === 0 || !readyHasSubject)) {
-    return {
-      ok: false,
-      reason: 'status_only_plan_forbidden',
-      detail: 'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order',
-    };
-  }
-  if (input.dispatchable_issues !== undefined && input.dispatchable_issues.length > 0) {
-    const dispatchableSet = new Set(input.dispatchable_issues);
-    const allReadyEntriesMatchDispatchable = ready.every((entry) => {
-      const { subjects } = parsePlanEntrySubject(entry);
-      return subjects.length > 0 && subjects.some(num => dispatchableSet.has(num));
-    });
-    if (!allReadyEntriesMatchDispatchable) {
+  if (dispatchableCount > 0 && ready.length === 0) {
+    const allDispatchableExplained = input.dispatchable_issues !== undefined
+      && input.dispatchable_issues.length > 0
+      && input.dispatchable_issues.every(num => explanations.some(entry => entry.has_reason && entry.subjects.includes(num)));
+    if (!allDispatchableExplained) {
       return {
         ok: false,
         reason: 'status_only_plan_forbidden',
-        detail: `status-only plan is forbidden when dispatchable work exists (${input.dispatchable_issues.map(num => `#${num}`).join(', ')}); every Ready to dispatch entry must include a dispatchable issue`,
+        detail: 'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order or explain every blocked/held unit',
       };
     }
   }
   const free = Math.max(0, input.target - input.busy);
   if (free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {
-    const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])].map(parsePlanEntrySubject);
     const open = [...new Set(input.open_issues)].sort((left, right) => left - right);
     const missing = open.filter(issueNum =>
       !explanations.some(entry => entry.has_reason && entry.subjects.includes(issueNum)));

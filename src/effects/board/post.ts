@@ -13,6 +13,7 @@ export interface AdvisorPlanPostContextV1 {
   readonly open_issues: readonly number[];
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
+  readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
   readonly target: number;
 }

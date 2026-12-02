@@ -666,9 +666,10 @@ describe('rh board post', () => {
       }),
     };
 
+    // Unexplained dispatchable issue with empty Ready is rejected as status-only; explained Blocked passes.
     const statusOnly = {
       ...ADVISOR_PLAN_FIELDS,
-      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['#100 wait', '#101 blocked'] },
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['#101 blocked'] },
     };
     expect(() => runBoardPost({ target: 3799, kind: 'advisor-plan', fields: statusOnly, dry_run: false }, contextFake.ports, {})).toThrow(BoardPostFieldsError);
 
@@ -683,19 +684,29 @@ describe('rh board post', () => {
     const proseCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(proseReady), '--json'], contextFake.ports);
     expect(proseCli.exitCode).toBe(2);
 
-    const wrongDispatchSubject = {
+    const mixedProseSubject = {
       ...ADVISOR_PLAN_FIELDS,
-      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#9 — unrelated'] },
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — dispatchable', 'wait on review'] },
     };
-    const wrongSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(wrongDispatchSubject), '--json'], contextFake.ports);
-    expect(wrongSubjectCli.exitCode).toBe(2);
+    const mixedProseCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(mixedProseSubject), '--json'], contextFake.ports);
+    expect(mixedProseCli.exitCode).toBe(2);
 
-    const mixedUnreadySubject = {
+    // Valid #N dispatch order not yet in projected dispatchable_issues (e.g., seat_limits capped projection) is allowed.
+    const cappedDispatchOrder = {
       ...ADVISOR_PLAN_FIELDS,
-      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — dispatchable', '#9 — unready'] },
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#102 — route:codex'], blocked: ['#100 — file overlap'] },
     };
-    const mixedSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(mixedUnreadySubject), '--json'], contextFake.ports);
-    expect(mixedSubjectCli.exitCode).toBe(2);
+    const cappedDispatchCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(cappedDispatchOrder), '--json'], contextFake.ports);
+    expect(cappedDispatchCli.exitCode, cappedDispatchCli.stderr).toBe(0);
+
+    // Empty Ready with explicit reasons covering both dispatchable (#100) and open issues (#100, #101) is allowed.
+    const explainedAllBlocked = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['#100 — cross-parent file overlap', '#101 blocked'] },
+    };
+    const explainedCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(explainedAllBlocked), '--json'], contextFake.ports);
+    expect(explainedCli.exitCode, explainedCli.stderr).toBe(0);
+    expect(contextFake.writes).toHaveLength(2);
 
     // Offline --dry-run with default gitHubPostPorts skips live buildAdvisorPlanPostContext (no gh call required).
     const dryStdout: string[] = [];
@@ -733,7 +744,7 @@ describe('rh board post', () => {
     const missingSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(missingOwnBlocker), '--json'], missingSubjectFake.ports);
     expect(missingSubjectCli.exitCode).toBe(2);
     expect(JSON.parse(missingSubjectCli.stderr).message).toContain('#100');
-    expect(contextFake.writes).toEqual([]);
+    expect(contextFake.writes).toHaveLength(2);
     expect(missingSubjectFake.writes).toEqual([]);
 
     const bundledBlocker = {
@@ -890,12 +901,13 @@ describe('rh board post', () => {
     expect(partialContext).toEqual({
       open_issues: [3801],
       dispatchable_issues: [3801],
+      unavailable_scopes: ['parent #3798'],
       busy: 0,
       target: 5,
     });
 
-    // Target parent #3799 read failure remains fail-closed.
-    await expect(buildAdvisorPlanPostContext({
+    // Target parent #3799 auxiliary read failure (e.g. truncated timelineItems) preserves standalone/other scopes without aborting.
+    const targetFailedContext = await buildAdvisorPlanPostContext({
       repo_root: '/tmp/unused',
       target: 3799,
       host: boardHostPorts(),
@@ -908,14 +920,57 @@ describe('rh board post', () => {
           repository: 'o/r',
           parents: [{ number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } }],
         },
-        open_issues: [],
+        open_issues: [
+          { number: 3850, title: 'Standalone #3850', url: 'https://github.com/o/r/issues/3850', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
       }),
       read_parent_board: () => { throw new BoardSourceError('timelineItems has more pages than one read returns'); },
       read_issue_comments: () => page([]),
       read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
       read_quota: async () => quota,
       read_state: () => null,
-      scan_standalone: () => [],
-    })).rejects.toThrow(BoardSourceError);
+      scan_standalone: () => [3850],
+    });
+    expect(targetFailedContext).toEqual({
+      open_issues: [3850],
+      dispatchable_issues: [3850],
+      unavailable_scopes: ['parent #3799'],
+      busy: 0,
+      target: 5,
+    });
+
+    // Standalone scan failure degrades cleanly too, and open standalone --target remains in open_issues.
+    const standaloneFailedContext = await buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3850,
+      host: boardHostPorts(),
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [{ number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } }],
+        },
+        open_issues: [
+          { number: 3801, title: 'Child #3801', url: 'https://github.com/o/r/issues/3801', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+          { number: 3850, title: 'Standalone #3850', url: 'https://github.com/o/r/issues/3850', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
+      }),
+      read_parent_board: ({ parent }) => ({ parent: parentBoards[parent]! }),
+      read_issue_comments: () => page([]),
+      read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
+      read_quota: async () => quota,
+      read_state: () => null,
+      scan_standalone: () => { throw new BoardCollectError('standalone GraphQL HTTP 502'); },
+    });
+    expect(standaloneFailedContext).toEqual({
+      open_issues: [3801, 3850],
+      dispatchable_issues: [3801],
+      unavailable_scopes: ['standalone'],
+      busy: 0,
+      target: 5,
+    });
   });
 });
