@@ -20,6 +20,7 @@ import { readSeatsSettings, seatsSettingsWriteRoute, SEATS_CONFIGURATION_FAILURE
 import { applySeatsSettings, probeAgySeat, readSeatsConfiguration, resolveAgyInstallation } from '../../src/effects/board/seats-configuration';
 import { agyProbeEnv, readAgyCatalogOffThread } from '../../src/effects/board/seats-catalog';
 import { buildSeatLaunch } from '../../src/core/board/seat-launch';
+import { seatAccountQuotas, selectSeatRoute } from '../../src/core/board/seat-routing';
 import { migrateSeatsConfiguration } from '../../src/effects/board/seats-migration';
 import { buildQuotaReport, OPERATOR_QUOTA_PATH, unknownQuotaReading } from '../../src/core/board/quota';
 import { probeAgentRuntimes, registryRuntimes } from '../../src/effects/setup/agent-runtime-probe';
@@ -677,7 +678,7 @@ describe('seat settings contract without transport', () => {
       { runtime: 'claude', model: 'fable' }, { runtime: 'pi', model: 'antigravity-acp/gemini-4-carbon' },
     ]);
     for (const id of WORKER_SEAT_IDS) expect(before.ranges.seats[id].models).toEqual([
-      opus,
+      opus, { runtime: 'agy', model: 'claude-opus-5-5-high' },
       ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-neon-${effort}` })),
       neon,
       { runtime: 'pi', model: 'magpie/codex/gpt-6.2-sol' }, { runtime: 'codex', model: 'gpt-6.2-sol' },
@@ -811,13 +812,14 @@ describe('seat settings contract without transport', () => {
     expect(Object.keys(settings.defaults)).toEqual([...SEAT_IDS, 'routing']);
     expect(settings.ranges.routing).toEqual({ classes: ROUTING_CLASSES, worker_seats: ['worker', 'worker-deep', 'worker-opus', 'worker-neon', 'worker-neon-deep', 'worker-light'],
       frontend_seats: ['worker-opus', 'worker-neon'] });
-    for (const id of ['gatekeeper', 'gatekeeper-fallback', 'reviewer'] as const) expect(settings.ranges.seats[id]).toEqual({ tools: ['net', 'read', 'shell'], fleet: [],
+    for (const id of ['gatekeeper', 'gatekeeper-fallback', 'gatekeeper-light', 'reviewer'] as const) expect(settings.ranges.seats[id]).toEqual({ tools: ['net', 'read', 'shell'], fleet: [],
       models: [
         { runtime: 'pi', model: 'magpie/codex/gpt-6.2-sol' }, { runtime: 'codex', model: 'gpt-6.2-sol' },
         { runtime: 'claude', model: 'opus' }, { runtime: 'pi', model: 'zai/glm-5.3-flash' },
         { runtime: 'pi', model: 'magpie/group/deepseek-v4.1-flash' },
         ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-hydrogen-${effort}` })),
         { runtime: 'pi', model: 'antigravity-acp/gemini-4-hydrogen' },
+        ...(id === 'gatekeeper' ? [{ runtime: 'agy' as const, model: 'gemini-4-carbon-high' }] : []),
         ...(id === 'reviewer' ? [{ runtime: 'pi' as const, model: 'magpie/zcode/GLM-5.4' }] : []),
       ] });
     expect(settings.defaults['gatekeeper-fallback']).toBeNull();
@@ -936,7 +938,7 @@ describe('seat settings contract without transport', () => {
     } }, [])).toThrow('seats_settings_request_invalid');
   });
 
-  test('routing refuses unknown, duplicate, empty and non-worker routes and Codex frontend seats', async () => {
+  test('routing refuses unknown, duplicate, empty and non-worker routes', async () => {
     const home = mkdtempSync(join(tmpdir(), 'seats-contract-'));
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));
     mkdirSync(join(home, '.repo-harness'));
@@ -955,24 +957,23 @@ describe('seat settings contract without transport', () => {
     expect(() => route.decode({ expected_revision: settings.config.revision, seats: {
       ...settings.defaults, 'worker-light': null, routing: { ...settings.defaults.routing, simple_fast: ['worker-light'] },
     } }, [])).toThrow('seats_settings_request_invalid');
-    const changedRuntime = { ...settings.defaults, 'worker-opus': { ...settings.defaults['worker-opus'], runtime: 'codex', model: 'gpt-6.1-terra' } };
-    expect(() => route.decode({ expected_revision: settings.config.revision, seats: changedRuntime }, []))
-      .toThrow('seats_settings_request_invalid');
     expect(readFileSync(path, 'utf8')).toBe(original);
   });
 
-  test('a save refuses a frontend route to a Pi DeepSeek seat as the read path does and writes nothing', async () => {
+  test('saving a seat with a Pi DeepSeek model preserves the configuration and frontend skips it', async () => {
     const home = mkdtempSync(join(tmpdir(), 'seats-save-decoder-')), dir = join(home, '.repo-harness'), path = join(dir, 'config.json'), env = { HOME: home };
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));
     const written = JSON.stringify({ agents: PANE_AGENTS, seats: { ...PI_ACP_SEATS, routing: { ...PI_ACP_SEATS.routing, frontend: ['worker-opus'] },
       'worker-neon': { ...PI_ACP_SEATS['worker-neon'], runtime: 'pi', model: 'magpie/cursor/deepseek-v41-flash-1017', effort: null, fleet: [] } } });
     mkdirSync(dir); writeFileSync(path, written);
     const { revision, seats } = readSeatsConfiguration(env);
-    // The request decoder takes this section; the read decoder refuses it, so the save refuses it with the read path's code.
-    await expect(applySeatsSettings({ expected_revision: revision, seats: { ...seats, routing: { ...seats.routing, frontend: ['worker-neon'] } } }, env))
-      .rejects.toMatchObject({ code: 'config_invalid' });
-    expect(readFileSync(path, 'utf8')).toBe(written);
-    expect([(await applySeatsSettings({ expected_revision: revision, seats: { ...seats, advisor: { ...seats.advisor, effort: 'medium' } } }, env)).changed_keys,
+    const saved = await applySeatsSettings({ expected_revision: revision, seats: { ...seats, routing: { ...seats.routing, frontend: ['worker-neon'] } } }, env);
+    const { seats: stored } = readSeatsConfiguration(env);
+    expect(stored['worker-neon']).toEqual(seats['worker-neon']);
+    expect(selectSeatRoute('frontend', stored, seatAccountQuotas([], stored.routing))).toMatchObject({
+      id: null, line: expect.stringContaining('model is not eligible for frontend routing'),
+    });
+    expect([(await applySeatsSettings({ expected_revision: saved.config_revision, seats: { ...stored, advisor: { ...stored.advisor, effort: 'medium' } } }, env)).changed_keys,
       JSON.parse(readFileSync(path, 'utf8')).seats.advisor.effort]).toEqual([['seats.advisor.effort'], 'medium']);
   });
 });
@@ -1056,7 +1057,8 @@ describe('seat settings routes', () => {
 
   test.each([
     ['orchestrator', { tools: ['edit', 'gh', 'mcp', 'net', 'read', 'shell', 'tasks'] }, 'seat_tool_not_allowed'],
-    ['reviewer', {}, 'seat_runtime_not_allowed'],
+    ['gatekeeper', { tools: ['edit', 'net', 'read', 'shell'] }, 'seat_tool_not_allowed'],
+    ['reviewer', { tools: ['gh', 'net', 'read', 'shell'] }, 'seat_tool_not_allowed'],
     ['advisor', { model: null }, 'seat_model_invalid'],
     ['advisor', { model: 'Malformed model' }, 'seat_model_invalid'],
     ['advisor', { effort: 'medium' }, 'seat_effort_invalid'],
@@ -1081,9 +1083,6 @@ describe('seat settings routes', () => {
     expect(response.status).toBe(422);
     const body = await response.json();
     expect(body.error.code).toBe(code);
-    if (code === 'seat_runtime_not_allowed') {
-      expect(body.error.next_action).toBe('Use agy only on orchestrator, advisor, council, worker seats, gatekeeper, or gatekeeper-fallback.');
-    }
     expect(sha256(harness.configPath)).toBe(revision);
   });
 
@@ -1293,19 +1292,48 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
     expect((await response.json()).error.code).toBe('seat_runtime_not_enabled');
   });
 
-  test('saves agy gemini-4-hydrogen-high on worker-light, gatekeeper, and gatekeeper-fallback with role tools, and rejects it on the reviewer', async () => {
+  test('saves agy on worker-light and on review seats with their role tools', async () => {
     const harness = await startHarness({ agents: { ...PANE_AGENTS, enabled: ['antigravity', ...PANE_AGENTS.enabled] } });
     const workerHydrogen = { runtime: 'agy', model: 'gemini-4-hydrogen-high', effort: null, advisor_model: null, fleet: [], tools: ['edit', 'gh', 'net', 'read', 'shell'] } as const;
     const fallbackHydrogen = { runtime: 'agy', model: 'gemini-4-hydrogen-high', effort: null, advisor_model: null, fleet: [], tools: ['net', 'read', 'shell'] } as const;
-    for (const [id, entry] of [['worker-light', workerHydrogen], ['gatekeeper', fallbackHydrogen], ['gatekeeper-fallback', fallbackHydrogen]] as const) {
+    for (const [id, entry] of [
+      ['worker-light', workerHydrogen], ['gatekeeper-fallback', fallbackHydrogen],
+      ['gatekeeper', { ...fallbackHydrogen, model: 'gemini-4-carbon-high' }], ['reviewer', fallbackHydrogen],
+    ] as const) {
       const { revision, ...section } = (await seats(harness)).config;
       const response = await post(harness, { expected_revision: revision, seats: { ...section, [id]: entry } }, 'seats');
       expect(response.status).toBe(200);
       expect((await seats(harness)).config[id]).toEqual(entry);
     }
+  });
+
+  test.each(['claude-opus-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-xhigh'])('recommends and saves agy %s on worker', async model => {
+    const harness = await startHarness({ agents: ALL_PANE_AGENTS });
+    const { config: { revision, ...section }, ranges } = await seats(harness);
+    const route = { runtime: 'agy', model } as const;
+    for (const id of WORKER_SEAT_IDS) expect(ranges.seats[id].models).toContainEqual(route);
+    const worker = { ...route, effort: null, advisor_model: null, tools: ['edit', 'gh', 'net', 'read', 'shell'], fleet: [] } as const;
+    const response = await post(harness, { expected_revision: revision, seats: { ...section, worker, 'worker-opus': worker } }, 'seats');
+    expect(response.status).toBe(200);
+    expect((await seats(harness)).config).toMatchObject({ worker, 'worker-opus': worker });
+  });
+
+  test('saves Codex on orchestrator and advisor and applies each seat’s sandbox mode', async () => {
+    const harness = await startHarness({ agents: ALL_PANE_AGENTS });
     const { revision, ...section } = (await seats(harness)).config;
-    const response = await post(harness, { expected_revision: revision, seats: { ...section, reviewer: fallbackHydrogen } }, 'seats');
-    expect([response.status, (await response.json()).error.code]).toEqual([422, 'seat_runtime_not_allowed']);
+    const route = { runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high' } as const;
+    const response = await post(harness, { expected_revision: revision, seats: {
+      ...section, orchestrator: { ...section.orchestrator, ...route }, advisor: { ...section.advisor, ...route },
+    } }, 'seats');
+    expect(response.status).toBe(200);
+    for (const id of ['orchestrator', 'advisor'] as const) {
+      const output = execFileSync(process.execPath, [resolve(import.meta.dir, '../../src/cli/index.ts'), 'seats', 'argv', id, '--json'], {
+        env: { HOME: harness.home, REPO_HARNESS_HOME: harness.harnessHome, PATH: '' }, encoding: 'utf8',
+      });
+      expect(JSON.parse(output)).toMatchObject({ runtime: 'codex', argv: expect.arrayContaining([
+        'codex', '-m', route.model, 'model_reasoning_effort="high"', id === 'orchestrator' ? 'read-only' : 'workspace-write',
+      ]) });
+    }
   });
 
   test('settings GET and the browser decoder serve the cached pool, with a stale mark and no free model id in the pool', async () => {
@@ -1524,14 +1552,7 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
         body: JSON.stringify({ request_id: randomUUID(), ...body }),
       });
 
-    // Without an override, an out-of-catalog route on worker-opus in frontend routing still fails closed.
-    const initial = await seats(harness);
-    const { revision: baseRev, ...baseSection } = initial.config;
-    const directOutOfCatalog = await post(harness, {
-      expected_revision: baseRev,
-      seats: { ...baseSection, 'worker-opus': { ...baseSection['worker-opus'], runtime: 'pi', model: overrideModel } },
-    }, 'seats');
-    expect(directOutOfCatalog.status).toBe(400);
+    const { revision: baseRev, ...baseSection } = (await seats(harness)).config;
 
     // GET /api/v1/settings/seats/overrides starts empty.
     const emptyGet = await fetch(`${harness.server.url}/api/v1/settings/seats/overrides`);
@@ -1644,7 +1665,6 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
       ['blank instruction', { ...base, instruction: '   ' }, 422, 'seat_override_instruction_invalid'],
       ['newline instruction', { ...base, instruction: 'line1\nline2' }, 422, 'seat_override_instruction_invalid'],
       ['disabled runtime', { ...base, runtime: 'agy', model: 'custom-model', effort: null }, 422, 'seat_runtime_not_enabled'],
-      ['agy disallowed seat', { ...base, seat: 'reviewer', runtime: 'agy', model: 'custom-model', effort: null }, 422, 'seat_runtime_not_allowed'],
       ['bad pi model shape', { ...base, model: 'no-slash' }, 422, 'seat_model_invalid'],
       ['retired model', { ...base, runtime: 'codex', model: 'gpt-6.1-terra' }, 422, 'seat_model_retired'],
       ['invalid effort', { ...base, effort: 'extreme' }, 422, 'seat_effort_invalid'],

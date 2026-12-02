@@ -448,11 +448,9 @@ describe.skipIf(process.platform === "win32")("agy multi-seat launch", () => {
     }
   })());
 
-  test.each(["missing", "unsupported", "signed out", "unknown", "model absent", "effort mismatch", "outside opt-in", "guard absent", "guard force_ask", "host disabled", "reviewer"])("agy refuses %s before any agent projection or tab", (branch) => withAgySeat(f => {
+  test.each(["missing", "unsupported", "signed out", "unknown", "model absent", "effort mismatch", "outside opt-in", "guard absent", "guard force_ask", "host disabled"])("agy refuses %s before any agent projection or tab", (branch) => withAgySeat(f => {
     let cwd = f.cwd;
-    let seat = "advisor";
     let error: string;
-    const extraArgs: string[] = [];
     switch (branch) {
       case "missing": rmSync(f.agy); error = "seat_runtime_missing"; break;
       case "unsupported": f.catalog([], "1.4.9"); error = "seat_runtime_unsupported"; break;
@@ -478,11 +476,8 @@ describe.skipIf(process.platform === "win32")("agy multi-seat launch", () => {
         error = "antigravity_guard_unready";
         break;
       case "host disabled": f.configure(AGY_ADVISOR, false); error = "seat_runtime_not_enabled"; break;
-      default: seat = "reviewer"; extraArgs.push("--pr", "3377"); f.configure(AGY_ADVISOR, true, { reviewer: AGY_ADVISOR }); error = "seat_runtime_not_allowed"; break;
     }
-    const args = [...agyTabArgs(cwd), ...extraArgs];
-    args[1] = seat;
-    const result = f.run(args);
+    const result = f.run(agyTabArgs(cwd));
     expect([result.status, result.stdout, JSON.parse(result.stderr).error]).toEqual([1, "", error]);
     expect(result.stderr).not.toContain("private");
     expect(existsSync(join(f.home, ".gemini", "config", "agents"))).toBe(false);
@@ -567,6 +562,16 @@ console.log(JSON.stringify(await seatResetLaunch({ seat: "advisor", repository: 
       expect(argv).not.toContain("/credits");
     }
   }));
+
+  test.each(['claude-opus-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-xhigh'])('launches worker on agy with %s', model => withAgySeat(f => {
+    f.configure(AGY_ADVISOR, true, { worker: { ...AGY_WORKER, model } });
+    f.catalog([model]);
+    const result = f.run(['argv', 'worker', '--json']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ runtime: 'agy', argv: expect.arrayContaining([
+      f.agy, '--model', model, `REPO_HARNESS_SEAT_TOOLS=${AGY_WORKER.tools.join(',')}`,
+    ]) });
+  })());
 
   test('worker-neon-deep launches the native Neon xhigh preset', withAgySeat(f => {
     f.configure(AGY_ADVISOR, true, { 'worker-neon-deep': NATIVE_SEATS_PRESET['worker-neon-deep'] });
@@ -709,10 +714,13 @@ console.log(JSON.stringify(await seatResetLaunch({ seat: "advisor", repository: 
 
   test.each([
     ["gatekeeper", "gemini-4-neon-xhigh"],
+    ["gatekeeper", "gemini-4-carbon-high"],
     ["gatekeeper-fallback", "gemini-4-hydrogen-high"],
-  ] as const)("%s on agy carries the gatekeeper identity and denies edits", (configured, model) => withAgySeat(f => {
+    ["reviewer", "gemini-4-hydrogen-high"],
+  ] as const)("%s on agy with %s carries its review identity and denies edits", (configured, model) => withAgySeat(f => {
+    const reviewSeat = configured === 'reviewer' ? 'reviewer' : 'gatekeeper';
     const labels = { repositoryId: "1186405141", pr: "42" };
-    const launchGatekeeper = (() => {
+    const launchReview = (() => {
       if (configured === "gatekeeper-fallback") {
         f.configure(AGY_ADVISOR, true, {
           gatekeeper: { runtime: "codex", model: "gpt-6.2-sol", advisor_model: null, effort: "high", tools: ["net", "read", "shell"], fleet: [] },
@@ -723,20 +731,20 @@ console.log(JSON.stringify(await seatResetLaunch({ seat: "advisor", repository: 
         return () => f.run(["argv", "gatekeeper", "--repository-id", labels.repositoryId, "--pr", labels.pr, "--json"], { PATH });
       }
       const seat = { ...AGY_FALLBACK, model };
-      f.configure(AGY_ADVISOR, true, { gatekeeper: seat });
-      f.catalog([{ id: "gemini-4-neon", efforts: ["high", "xhigh"] }]);
+      f.configure(AGY_ADVISOR, true, { [configured]: seat });
+      f.catalog([model]);
       const seatsSource = join(import.meta.dir, "../../src/cli/commands/seats.ts");
       const launchSource = join(import.meta.dir, "../../src/cli/commands/seats-launch.ts");
       const boundLabels = { ...labels, agyReview: { label: "fixture-binding", startup: join(f.home, "review-startup") } };
-      const planned = { id: configured, seat, line: "gatekeeper fixture route" };
+      const planned = { id: configured, seat, line: "review fixture route" };
       const script = `import { seatLaunch } from ${JSON.stringify(seatsSource)};
 import { writeLaunchError } from ${JSON.stringify(launchSource)};
 try {
-  console.log(JSON.stringify(await seatLaunch("gatekeeper", ${JSON.stringify(boundLabels)}, process.env, process.cwd(), ${JSON.stringify(planned)})));
+  console.log(JSON.stringify(await seatLaunch(${JSON.stringify(reviewSeat)}, ${JSON.stringify(boundLabels)}, process.env, process.cwd(), ${JSON.stringify(planned)})));
 } catch (error) { writeLaunchError(error); }`;
       return () => spawnSync(process.execPath, ["--eval", script], { cwd: f.cwd, env: f.env, encoding: "utf8" });
     })();
-    const raw = launchGatekeeper();
+    const raw = launchReview();
     expect(raw.status, raw.stderr).toBe(0);
     const gk = JSON.parse(raw.stdout);
     expect(gk.runtime).toBe("agy");
@@ -744,7 +752,7 @@ try {
     expect(gk.argv).not.toContain("--add-dir");
     expect(gk.argv).not.toContain("--agent");
     expect(agent(gk)).toEqual(expect.arrayContaining([
-      "REPO_HARNESS_SEAT=gatekeeper", "REPO_HARNESS_SEAT_TOOLS=net,read,shell", "REPO_HARNESS_SEAT_EDIT_SCOPE=none",
+      `REPO_HARNESS_SEAT=${reviewSeat}`, "REPO_HARNESS_SEAT_TOOLS=net,read,shell", "REPO_HARNESS_SEAT_EDIT_SCOPE=none",
     ]));
     expect(gk.brief).toContain("Do not edit files.");
     const parsedSettings = JSON.parse(gk.argv[gk.argv.indexOf("--settings") + 1]);
@@ -753,7 +761,7 @@ try {
 
     // Removing hooks still blocks the launch.
     rmSync(f.hooks);
-    const refused = launchGatekeeper();
+    const refused = launchReview();
     expect([refused.status, JSON.parse(refused.stderr).error]).toEqual([1, "antigravity_guard_unready"]);
     expect(existsSync(join(f.home, ".gemini", "config", "agents"))).toBe(false);
     expect(existsSync(join(f.home, ".repo-harness", "seats", "agy"))).toBe(false);
@@ -1326,6 +1334,23 @@ describe("rh seats argv", () => {
     }
   });
 
+  test.each(['defaults', 'stored section'] as const)('gatekeeper-light builds the default Pi review argv from %s', source => {
+    const { 'gatekeeper-light': light, ...existing } = DEFAULT_SEATS_CONFIG;
+    expect(light).toMatchObject({ runtime: 'pi', model: 'magpie/group/deepseek-v4.1-flash', effort: 'high', tools: ['net', 'read', 'shell'], fleet: [] });
+    withHome(undefined, home => {
+      const path = join(home, '.repo-harness', 'config.json');
+      mkdirSync(dirname(path), { recursive: true });
+      const bytes = JSON.stringify({ agents: { enabled: ['pi'], uses: { docs: [], review: [] }, default_docs: null }, ...(source === 'stored section' ? { seats: existing } : {}) });
+      writeFileSync(path, bytes);
+      const result = argv(home, 'gatekeeper-light', '--pr', '42', '--json');
+      expect(result.status, result.stderr).toBe(0);
+      const launch = JSON.parse(result.stdout);
+      expect(launch).toMatchObject({ seat: 'gatekeeper-light', runtime: 'pi' });
+      expect(bare(launch.argv).slice(0, 9)).toEqual(['pi', '--provider', 'magpie', '--model', 'group/deepseek-v4.1-flash', '--thinking', 'high', '--exclude-tools', 'edit,write']);
+      expect(readFileSync(path, 'utf8')).toBe(bytes);
+    });
+  });
+
   test("an old seats section fails closed with the update action", () => {
     const seats = { orchestrator: DEFAULT_SEATS_CONFIG.orchestrator, advisor: DEFAULT_SEATS_CONFIG.advisor, worker: DEFAULT_SEATS_CONFIG.worker };
     withHome(seats, home => {
@@ -1425,7 +1450,7 @@ describe("rh seats argv", () => {
       }
       const retired = argv(home, "gatekeeper-deep", "--pr", "1925", "--json");
       expect([retired.status, JSON.parse(retired.stderr).error]).toEqual([1, "seat_unknown"]);
-      expect(LAUNCH_SEAT_IDS).toEqual(["orchestrator", "advisor", "council", "worker", "worker-deep", "worker-opus", "worker-neon", "worker-neon-deep", "worker-light", "gatekeeper", "reviewer"]);
+      expect(LAUNCH_SEAT_IDS).toEqual(["orchestrator", "advisor", "council", "worker", "worker-deep", "worker-opus", "worker-neon", "worker-neon-deep", "worker-light", "gatekeeper", "gatekeeper-light", "reviewer"]);
     }));
   });
 
@@ -3797,10 +3822,10 @@ describe("rh seats overrides (#3641)", () => {
 
   test("owner override changes seats argv launch, displays read-only in seats overrides, and restores catalog route on revoke (#3641)", () => {
     const outOfCatalog = { ...DEFAULT_SEATS_CONFIG['worker-opus'], runtime: 'pi' as const, model: 'example-provider/custom-model' };
-    // Without an override record, an out-of-catalog route in seats still fails closed.
     withHome({ ...DEFAULT_SEATS_CONFIG, 'worker-opus': outOfCatalog }, home => {
-      const refused = argv(home, "worker-opus", "--json");
-      expect([refused.status, JSON.parse(refused.stderr).error]).toEqual([1, "config_invalid"]);
+      const direct = argv(home, 'worker-opus', '--json');
+      expect(direct.status, direct.stderr).toBe(0);
+      expect(JSON.parse(direct.stdout)).toMatchObject({ runtime: 'pi', argv: expect.arrayContaining(['--provider', 'example-provider', '--model', 'custom-model']) });
     });
 
     // With an active owner override record, argv honors the override and surfaces read-only metadata.
