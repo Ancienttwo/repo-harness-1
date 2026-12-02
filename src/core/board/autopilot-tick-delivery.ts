@@ -1,13 +1,14 @@
 import { isRecord } from '../evidence/is-record';
 import { AdvisorSeatError, resolveAdvisorSeat } from './advisor-seat';
 import { advisorTurnState } from './advisor-turn-state';
-import type {
-  AdvisorParentsAuthorityV1,
-  AutopilotQuotaAuthorityV1,
-  AutopilotStateV1,
-  AutopilotStatusDocumentV1,
-  AutopilotTickPlanV1,
-  AutopilotTickSkipReason,
+import {
+  isAutopilotParkCategory,
+  type AdvisorParentsAuthorityV1,
+  type AutopilotQuotaAuthorityV1,
+  type AutopilotStateV1,
+  type AutopilotStatusDocumentV1,
+  type AutopilotTickPlanV1,
+  type AutopilotTickSkipReason,
 } from './autopilot';
 import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from './board';
 import { CREDENTIALS_LABEL, ROUTE_LABEL_PREFIX } from './dispatch';
@@ -17,6 +18,8 @@ import type { SeatOverridesV1 } from './seat-overrides';
 import { selectSeatRoute, type SeatAccountQuotas } from './seat-routing';
 import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from './seats-settings';
 import {
+  ADVISOR_PLAN_HEADER,
+  DECISION_HEADER,
   issueClaim,
   type BoardCommentPageV1,
   type BoardIssueDependencyV1,
@@ -38,23 +41,50 @@ export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchest
 
 const BOT_ISSUE_EVENT_KINDS = new Set(['issue.opened', 'issue.ci_repair', 'issue.edited', 'issue.labeled']);
 const BOT_EVENT_PROTOCOL = 'repo-harness.bot-event/v1';
+const SELF_ECHO_COMMENT_HEADERS = new Set<string>([ADVISOR_PLAN_HEADER, DECISION_HEADER]);
+const SELF_ECHO_TIMESTAMP_WINDOW_MS = 2_000;
 const EMPTY_ISSUE_DIFF = Object.freeze({ new_issues: Object.freeze([] as number[]), changed_issues: Object.freeze([] as number[]) });
 const EMPTY_ENTRY_PATTERN = /^(?:none|n\/a|-)$/iu;
 
-/** Partition open issues created or updated strictly after the last delivered tick timestamp. */
+export interface OpenIssueStampV1 {
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly title?: string;
+  readonly sub_issues_total?: number;
+  readonly sub_issues_completed?: number;
+}
+
+export interface DiffOpenIssuesOptions {
+  readonly seen?: ReadonlyMap<number, OpenIssueStampV1>;
+  readonly event_issue_refs?: ReadonlySet<number>;
+}
+
+/**
+ * Partition open issues created or updated since the last delivered tick timestamp.
+ * Uses an inclusive overlapping 1-second boundary (for GitHub's 1s timestamp truncation)
+ * paired with per-issue stamp deduplication and live bot-event issue refs for timestamp ties.
+ */
 export function diffOpenIssuesSinceTick(
   issues: readonly Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'>[],
   sinceMs: number | null,
+  options?: DiffOpenIssuesOptions,
 ): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } {
   if (sinceMs === null || !Number.isFinite(sinceMs) || issues.length === 0) return EMPTY_ISSUE_DIFF;
+  const overlapMs = Math.floor(sinceMs / 1_000) * 1_000 - 1_000;
   const created = new Set<number>();
   const changed = new Set<number>();
   for (const issue of issues) {
     const createdMs = Date.parse(issue.created_at);
     const updatedMs = Date.parse(issue.updated_at);
-    if (Number.isFinite(createdMs) && createdMs > sinceMs) {
-      created.add(issue.number);
-    } else if (Number.isFinite(updatedMs) && updatedMs > sinceMs && (!Number.isFinite(createdMs) || createdMs <= sinceMs)) {
+    const prior = options?.seen?.get(issue.number);
+    const eventRef = options?.event_issue_refs?.has(issue.number) ?? false;
+    if (prior === undefined) {
+      if (Number.isFinite(createdMs) && createdMs >= overlapMs) {
+        created.add(issue.number);
+      } else if ((Number.isFinite(updatedMs) && updatedMs >= overlapMs) || eventRef) {
+        changed.add(issue.number);
+      }
+    } else if (eventRef || issue.updated_at !== prior.updated_at || issue.created_at !== prior.created_at) {
       changed.add(issue.number);
     }
   }
@@ -62,23 +92,68 @@ export function diffOpenIssuesSinceTick(
   return Object.freeze({ new_issues: sortAsc(created), changed_issues: sortAsc(changed) });
 }
 
-/** Classify one `repo-harness.bot-event/v1` GitHub issue event into an advisor-timer wakeup trigger, or null when irrelevant. */
-export function classifyBotIssueEvent(
+/**
+ * True when an open issue's post-tick `updated_at` bump came strictly from internal
+ * `repo-harness advisor-plan` or `repo-harness decision` comment writes, with identical
+ * title and sub-issue counts and no external edits or non-timer comments since `since_ms`.
+ */
+export function isTimerSelfPostEcho(input: {
+  readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'>;
+  readonly prior?: OpenIssueStampV1;
+  readonly thread: BoardCommentPageV1;
+  readonly since_ms: number | null;
+}): boolean {
+  if (input.since_ms === null || !Number.isFinite(input.since_ms)) return false;
+  if (input.thread.truncated || input.thread.comments.length === 0) return false;
+  if (input.prior !== undefined) {
+    if (
+      (input.prior.title !== undefined && input.prior.title !== input.issue.title)
+      || (input.prior.sub_issues_total !== undefined && input.prior.sub_issues_total !== input.issue.sub_issues.total)
+      || (input.prior.sub_issues_completed !== undefined && input.prior.sub_issues_completed !== input.issue.sub_issues.completed)
+    ) {
+      return false;
+    }
+  }
+  const updatedMs = Date.parse(input.issue.updated_at);
+  if (!Number.isFinite(updatedMs)) return false;
+  const overlapMs = Math.floor(input.since_ms / 1_000) * 1_000 - 1_000;
+  const recentComments = input.thread.comments.filter((comment) => {
+    const createdMs = Date.parse(comment.created_at);
+    return Number.isFinite(createdMs) && createdMs >= overlapMs;
+  });
+  if (recentComments.length === 0) return false;
+  let latestSelfMs = -Infinity;
+  for (const comment of recentComments) {
+    const header = comment.body.split(/\r?\n/u, 1)[0]?.trim() ?? '';
+    if (!SELF_ECHO_COMMENT_HEADERS.has(header)) return false;
+    const createdMs = Date.parse(comment.created_at);
+    if (createdMs > latestSelfMs) latestSelfMs = createdMs;
+  }
+  return Math.abs(updatedMs - latestSelfMs) <= SELF_ECHO_TIMESTAMP_WINDOW_MS;
+}
+
+/** Extract the positive issue number from one valid `repo-harness.bot-event/v1` GitHub issue event, or null when irrelevant. */
+export function extractBotIssueEventNumber(
   event: unknown,
   expectedRepository?: string,
-): 'issue_changed' | null {
+): number | null {
   if (!isRecord(event)) return null;
   if (event.protocol !== BOT_EVENT_PROTOCOL || event.source !== 'github') return null;
   if (typeof event.kind !== 'string' || !BOT_ISSUE_EVENT_KINDS.has(event.kind)) return null;
   if (expectedRepository !== undefined) {
     if (typeof event.repository !== 'string' || event.repository === '') return null;
-    const expected = expectedRepository.toLowerCase();
-    const expectedShort = expected.includes('/') ? expected.split('/').at(-1)! : expected;
-    const actual = event.repository.toLowerCase();
-    if (actual !== expected && actual !== expectedShort) return null;
+    if (event.repository.toLowerCase() !== expectedRepository.toLowerCase()) return null;
   }
   if (!isRecord(event.data) || !Number.isSafeInteger(event.data.number) || (event.data.number as number) < 1) return null;
-  return 'issue_changed';
+  return event.data.number as number;
+}
+
+/** Classify one `repo-harness.bot-event/v1` GitHub issue event into an advisor-timer wakeup trigger, or null when irrelevant. */
+export function classifyBotIssueEvent(
+  event: unknown,
+  expectedRepository?: string,
+): 'issue_changed' | null {
+  return extractBotIssueEventNumber(event, expectedRepository) !== null ? 'issue_changed' : null;
 }
 
 export interface StandaloneIssueReadinessInput {
@@ -89,14 +164,20 @@ export interface StandaloneIssueReadinessInput {
   readonly has_open_pr: boolean;
   readonly has_live_worker: boolean;
   readonly parked: boolean;
+  readonly labels_truncated?: boolean;
+  readonly blocked_by_truncated?: boolean;
+  readonly timeline_truncated?: boolean;
   readonly seats: SeatsConfigV1;
   readonly quota: SeatAccountQuotas;
   readonly overrides?: SeatOverridesV1;
 }
 
-/** True when a non-parent standalone issue has no blocker, claim, open PR, park, deferred label, or exhausted route. */
+/** True when a non-I1/I2/deployment non-parent standalone issue has no blocker, claim, open PR, park, hold, deferred label, truncated edge, or exhausted route. */
 export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadinessInput): boolean {
-  if (input.labels.includes('status:deferred')) return false;
+  if (input.labels_truncated === true || input.blocked_by_truncated === true || input.timeline_truncated === true) return false;
+  if (input.labels.some(label => label === 'status:deferred' || label === CREDENTIALS_LABEL || isAutopilotParkCategory(label))) {
+    return false;
+  }
   if (input.has_open_pr || input.has_live_worker || input.parked) return false;
   if (input.blocked_by.some(blocker => blocker.state === 'open')) return false;
   if (issueClaim(input.comments, input.number).status !== 'none') return false;
@@ -109,14 +190,12 @@ export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadines
     .filter(label => label.startsWith(ROUTE_LABEL_PREFIX))
     .map(label => label.slice(ROUTE_LABEL_PREFIX.length));
   if (routeNames.length > 1) return false;
-  const credentials = input.labels.includes(CREDENTIALS_LABEL);
-  const filter = credentials ? (seat: { readonly runtime: string }) => seat.runtime !== 'pi' : undefined;
   if (routeNames.length === 1) {
     const kind = ROUTING_CLASSES.find(candidate => candidate === routeNames[0]);
     if (kind === undefined) return false;
-    return selectSeatRoute(kind, input.seats, input.quota, filter, undefined, input.overrides).id !== null;
+    return selectSeatRoute(kind, input.seats, input.quota, undefined, undefined, input.overrides).id !== null;
   }
-  return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, input.seats, input.quota, filter, undefined, input.overrides).id !== null);
+  return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, input.seats, input.quota, undefined, undefined, input.overrides).id !== null);
 }
 
 /** Priority of an `[rh-notice] advisor-plan` notice in `orchestrator.md` §8.1 (`P1` with ready units and free slots, `P3` otherwise). */
@@ -129,6 +208,26 @@ export function classifyAdvisorPlanPriority(input: {
     ? input.ready_to_dispatch
     : input.ready_to_dispatch.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry)).length;
   return readyCount > 0 && input.busy < input.target ? 'P1' : 'P3';
+}
+
+/** Parse leading subject issue reference(s) (`#N` or `[#a, #b]` / `[[#a, #b]]`) and whether explanatory reason text follows. */
+export function parsePlanEntrySubject(line: string): { readonly subjects: readonly number[]; readonly has_reason: boolean } {
+  const trimmed = line.trim().replace(/^(?:[-*]|\d+\.)\s+/u, '');
+  const bundleMatch = /^\[+\s*(#[1-9][0-9]*(?:\s*(?:,|\+|&)\s*#[1-9][0-9]*)*)\s*\]+/u.exec(trimmed);
+  let subjectSlice = '';
+  let rest = '';
+  if (bundleMatch !== null) {
+    subjectSlice = bundleMatch[1]!;
+    rest = trimmed.slice(bundleMatch[0].length);
+  } else {
+    const leadMatch = /^(#[1-9][0-9]*(?:\s*(?:,|\+|&)\s*#[1-9][0-9]*)*)(?=$|[\s:;—–\-()[\]])/u.exec(trimmed);
+    if (leadMatch === null) return { subjects: [], has_reason: false };
+    subjectSlice = leadMatch[1]!;
+    rest = trimmed.slice(leadMatch[0].length);
+  }
+  const subjects = [...subjectSlice.matchAll(/#([1-9][0-9]*)/gu)].map(match => Number(match[1]));
+  const cleanedReason = rest.replace(/[\s:;\-—–()[\]]+/gu, '');
+  return { subjects, has_reason: cleanedReason.length > 0 };
 }
 
 export interface AdvisorPlanValidationInput {
@@ -155,8 +254,16 @@ export type AdvisorPlanValidationResult =
 export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorPlanValidationResult {
   const clean = (entries: readonly string[]) => entries.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry));
   const ready = clean(input.ready_to_dispatch);
+  const readyHasSubject = ready.some(entry => parsePlanEntrySubject(entry).subjects.length > 0);
+  if (ready.length > 0 && !readyHasSubject) {
+    return {
+      ok: false,
+      reason: 'status_only_plan_forbidden',
+      detail: 'status-only plan is forbidden; Ready to dispatch entries must name explicit #N dispatch units',
+    };
+  }
   const dispatchableCount = input.dispatchable_count ?? input.dispatchable_issues?.length ?? 0;
-  if (dispatchableCount > 0 && (ready.length === 0 || !ready.some(entry => /#[1-9][0-9]*/u.test(entry)))) {
+  if (dispatchableCount > 0 && (ready.length === 0 || !readyHasSubject)) {
     return {
       ok: false,
       reason: 'status_only_plan_forbidden',
@@ -165,17 +272,10 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
   }
   const free = Math.max(0, input.target - input.busy);
   if (free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {
-    const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])];
+    const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])].map(parsePlanEntrySubject);
     const open = [...new Set(input.open_issues)].sort((left, right) => left - right);
-    const missing = open.filter((issueNum) => {
-      const hasRef = new RegExp(`#${issueNum}(?!\\d)`, 'u');
-      const replaceRef = new RegExp(`#${issueNum}(?!\\d)`, 'gu');
-      return !explanations.some((line) => {
-        if (!hasRef.test(line)) return false;
-        const remainder = line.replace(replaceRef, '').replace(/[\s:;\-—()[\]]+/gu, '');
-        return remainder.length > 0;
-      });
-    });
+    const missing = open.filter(issueNum =>
+      !explanations.some(entry => entry.has_reason && entry.subjects.includes(issueNum)));
     if (missing.length > 0) {
       return {
         ok: false,
@@ -225,13 +325,10 @@ export function formatCapacityReadyNotice(input: {
     return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${readyUnits}: run \`rh board dispatch --parent ${input.parent} --space <space>\`.`;
   }
   const standaloneRefs = standalone.map(issue => `#${issue}`).join(', ');
-  if (input.parent === null) {
-    return `[rh-notice] capacity-ready standalone repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${standalone.length} standalone=${standaloneRefs}: intake into workshop batch (\`rh board post decision\` + \`rh board triage-apply\`) and run \`rh board dispatch --parent <parent> --space <space>\`.`;
+  if (input.parent !== null && readyUnits > 0) {
+    return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${readyUnits} standalone=${standaloneRefs}: run \`rh board dispatch --parent ${input.parent} --space <space>\` (intake standalone ${standaloneRefs} into the workshop batch via orch-adv dual sign-off with \`rh board post decision\` + \`rh board triage-apply\`, without holding for the owner).`;
   }
-  if (readyUnits > 0) {
-    return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${readyUnits} standalone=${standaloneRefs}: run \`rh board dispatch --parent ${input.parent} --space <space>\` (intake standalone ${standaloneRefs} via \`rh board triage-apply\`).`;
-  }
-  return `[rh-notice] capacity-ready #${input.parent} repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${standalone.length} standalone=${standaloneRefs}: intake standalone ${standaloneRefs} into #${input.parent} (\`rh board triage-apply\`) and run \`rh board dispatch --parent ${input.parent} --space <space>\`.`;
+  return `[rh-notice] capacity-ready standalone repository=${input.repository_id} workers=${input.busy}/${input.target} free=${free} ready=${standalone.length} standalone=${standaloneRefs}: intake into the workshop batch via orch-adv dual sign-off (\`rh board post decision\` + \`rh board triage-apply\`) and dispatch without holding for the owner.`;
 }
 
 /** P1 stall notice escalated to the live orchestrator after consecutive advisor-timer skips. */

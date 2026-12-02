@@ -18,14 +18,18 @@ import {
   parseAdvisorPlanComment,
   parseDecisionComment,
   type BoardCommentPageV1,
+  type BoardParentReadV1,
 } from '../src/core/board/source';
 import * as collectModule from '../src/effects/board/collect';
 import { BoardCollectError } from '../src/effects/board/collect';
 import type { BoardV1 } from '../src/core/board/board';
+import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL } from '../src/core/board/parents';
 import { runBoardPost, type BoardPostPorts } from '../src/effects/board/post';
 import { TRIAGE_MANIFEST_SCHEMA_VERSION } from '../src/core/board/triage-apply';
 import type { TriageApplyPorts } from '../src/effects/board/triage-apply';
-import { assertBoardPostSeat, assertBoardWriteSeat, BoardWriteSeatError, buildBoardCommand } from '../src/cli/commands/board';
+import { assertBoardPostSeat, assertBoardWriteSeat, BoardWriteSeatError, buildAdvisorPlanPostContext, buildBoardCommand } from '../src/cli/commands/board';
+import { DEFAULT_SEATS_CONFIG } from '../src/core/board/seats-settings';
+import { buildQuotaReport, decodeClaudeQuotaCapture, decodeCodexRateLimitsResult } from '../src/core/board/quota';
 import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../src/effects/terminal/herdr-core';
 
 const SHA = 'a'.repeat(40);
@@ -647,5 +651,175 @@ describe('rh board post', () => {
     } finally {
       collectSpy.mockRestore();
     }
+  });
+
+  test('advisor-plan enforces validateAdvisorPlan via advisor_plan_context in runBoardPost and rh board post CLI', async () => {
+    const contextFake = fakePorts();
+    contextFake.ports = {
+      ...contextFake.ports,
+      advisor_plan_context: () => ({
+        open_issues: [100, 101],
+        dispatchable_issues: [100],
+        busy: 1,
+        target: 5,
+      }),
+    };
+
+    const statusOnly = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['#100 wait', '#101 blocked'] },
+    };
+    expect(() => runBoardPost({ target: 3799, kind: 'advisor-plan', fields: statusOnly, dry_run: false }, contextFake.ports, {})).toThrow(BoardPostFieldsError);
+
+    const statusOnlyCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(statusOnly), '--json'], contextFake.ports);
+    expect(statusOnlyCli.exitCode).toBe(2);
+    expect(JSON.parse(statusOnlyCli.stderr)).toMatchObject({ ok: false, error: 'board_post_fields_invalid' });
+
+    const proseReady = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['see parent thread'] },
+    };
+    const proseCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(proseReady), '--json'], contextFake.ports);
+    expect(proseCli.exitCode).toBe(2);
+
+    const missingSubjectFake = fakePorts();
+    missingSubjectFake.ports = {
+      ...missingSubjectFake.ports,
+      advisor_plan_context: () => ({
+        open_issues: [100, 101],
+        dispatchable_issues: [],
+        busy: 1,
+        target: 5,
+      }),
+    };
+    const missingOwnBlocker = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['#101 blocked by #100'] },
+    };
+    const missingSubjectCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(missingOwnBlocker), '--json'], missingSubjectFake.ports);
+    expect(missingSubjectCli.exitCode).toBe(2);
+    expect(JSON.parse(missingSubjectCli.stderr).message).toContain('#100');
+    expect(contextFake.writes).toEqual([]);
+    expect(missingSubjectFake.writes).toEqual([]);
+
+    const bundledBlocker = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: ['[[#100, #101]]: shared lock held on #99'] },
+    };
+    const validCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(bundledBlocker), '--json'], missingSubjectFake.ports);
+    expect(validCli.exitCode, validCli.stderr).toBe(0);
+    expect(missingSubjectFake.writes).toHaveLength(1);
+  });
+
+  test('buildAdvisorPlanPostContext combines parent planDispatch and standalone readiness while excluding batch parents from open_issues', async () => {
+    const nowMs = Date.parse('2026-12-03T10:00:00Z');
+    const observedAt = new Date(nowMs - 60_000).toISOString();
+    const reset5h = Math.floor((nowMs + 4 * 3_600_000) / 1000);
+    const reset7d = Math.floor((nowMs + 5 * 86_400_000) / 1000);
+    const quota = buildQuotaReport([
+      decodeClaudeQuotaCapture({ observed_at: observedAt, rate_limits: { five_hour: { used_percentage: 20, resets_at: reset5h }, seven_day: { used_percentage: 25, resets_at: reset7d } } }),
+      decodeCodexRateLimitsResult({ rateLimits: { primary: { windowDurationMins: 300, usedPercent: 15, resetsAt: reset5h }, secondary: { windowDurationMins: 10080, usedPercent: 20, resetsAt: reset7d }, credits: null, planType: 'pro', rateLimitReachedType: null } }, observedAt),
+    ], nowMs);
+    const plannedComment = renderPostBody(decodePostFields('plan', {
+      coordinator: COORDINATOR,
+      baseline: 'main@abc1234',
+      block: { protocol: 3, kind: 'repo-harness.plan', merge_order: [3801], holds: [], seat_limits: { worker: 3 } },
+    }));
+    const parentBoards: Record<number, BoardParentReadV1> = {
+      3798: {
+        repository: { database_id: 42, name_with_owner: 'o/r', default_branch: 'main' },
+        parent: {
+          number: 3798,
+          title: 'Unplanned parent',
+          url: 'https://github.com/o/r/issues/3798',
+          state: 'open',
+          labels: [],
+          milestone: null,
+          comments: page([]),
+        },
+        sub_issues: [],
+        repair_candidates: [],
+      },
+      3799: {
+        repository: { database_id: 42, name_with_owner: 'o/r', default_branch: 'main' },
+        parent: {
+          number: 3799,
+          title: 'Batch parent',
+          url: 'https://github.com/o/r/issues/3799',
+          state: 'open',
+          labels: [],
+          milestone: null,
+          comments: page([{ url: PLAN_URL, body: plannedComment }]),
+        },
+        sub_issues: [{
+          number: 3801,
+          title: 'Child #3801',
+          url: 'https://github.com/o/r/issues/3801',
+          state: 'open',
+          labels: ['tier:low', 'route:simple_fast'],
+          milestone: null,
+          comments: page([]),
+          blocked_by: [],
+          pull_request_candidates: [],
+        }],
+        repair_candidates: [],
+      },
+    };
+    const context = await buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3799,
+      host: {
+        ...boardHostPorts(),
+        seatTerminals: () => ({
+          status: 'observed',
+          terminals: [{
+            address: 'tw-1',
+            name: 'rh-w1',
+            agent: 'claude',
+            state: 'live',
+            status: 'working',
+            status_kind: null,
+            status_msg: null,
+            status_ms: null,
+            turn: 1,
+            cwd: '/tmp/unused',
+            where: null,
+            agent_pid: 10,
+            labels: { seat: 'worker', issue: '3900' },
+          }],
+        }),
+      },
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [
+            { number: 3798, title: 'Unplanned parent', url: 'https://github.com/o/r/issues/3798', updated_at: observedAt, sub_issues: { total: 1, completed: 0 } },
+            { number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+          ],
+        },
+        open_issues: [
+          { number: 3798, title: 'Unplanned parent', url: 'https://github.com/o/r/issues/3798', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 1, completed: 0 } },
+          { number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+          { number: 3801, title: 'Child #3801', url: 'https://github.com/o/r/issues/3801', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+          { number: 3850, title: 'Standalone #3850', url: 'https://github.com/o/r/issues/3850', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
+      }),
+      read_parent_board: ({ parent }) => ({ parent: parentBoards[parent]! }),
+      read_issue_comments: () => page([]),
+      read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
+      read_quota: async () => quota,
+      read_state: () => null,
+      scan_standalone: () => [3850],
+    });
+    expect(context).toEqual({
+      open_issues: [3801, 3850],
+      dispatchable_issues: [3801, 3850],
+      busy: 1,
+      target: 5,
+    });
   });
 });
