@@ -81,9 +81,11 @@ header, the CI conclusion and the workflow name.
 
 Where the GitHub events Worker runs, the Bot routine forwards
 `issue.opened`, `issue.ci_repair`, `issue.edited`, and `issue.labeled`
-`repo-harness.bot-event/v1` payloads to `rh board advisor-timer event` to
-append onto the repository spool and wake `rh board advisor-timer --watch`
-immediately (otherwise the timer falls back to its 15-minute open-issues poll).
+`repo-harness.bot-event/v1` envelopes (with leaf `repository`, such as
+`"repo-harness"`, canonical UTC `ts`, and `data: { number, url }`) to
+`rh board advisor-timer event` to append onto the repository spool and wake
+`rh board advisor-timer --watch` immediately (otherwise the timer falls back
+to its 15-minute open-issues poll).
 
 Issues, comments and reviews from the orchestrator login are dropped. All
 other deliveries get HTTP 204.

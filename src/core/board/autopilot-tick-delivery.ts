@@ -42,7 +42,9 @@ export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchest
 const BOT_ISSUE_EVENT_KINDS = new Set(['issue.opened', 'issue.ci_repair', 'issue.edited', 'issue.labeled']);
 const BOT_EVENT_PROTOCOL = 'repo-harness.bot-event/v1';
 const BOT_EVENT_SOURCES = new Set(['herdr', 'github']);
-const BOT_EVENT_KIND_PATTERN = /^[a-z]+(\.[a-z_]+)+$/u;
+const BOT_EVENT_REPOSITORY_NAME_PATTERN = /^[\w.-]{1,128}$/;
+const BOT_EVENT_KIND_PATTERN = /^[a-z]+(\.[a-z_]+)+$/;
+const GITHUB_ISSUE_URL_REPOSITORY_PATTERN = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/\d+(?:[?#].*)?$/i;
 const SELF_ECHO_COMMENT_HEADERS = new Set<string>([ADVISOR_PLAN_HEADER, DECISION_HEADER]);
 const SELF_ECHO_TIMESTAMP_WINDOW_MS = 2_000;
 const EMPTY_ISSUE_DIFF = Object.freeze({ new_issues: Object.freeze([] as number[]), changed_issues: Object.freeze([] as number[]) });
@@ -57,25 +59,35 @@ export interface ValidatedBotEventEnvelopeV1 {
   readonly data: Readonly<Record<string, unknown>>;
 }
 
-/** Strict structural check for one `repo-harness.bot-event/v1` envelope (`owner/repo` or short repo name). */
+function isBotEventPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function isBotEventIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+/**
+ * Strict structural check matching `assets/herdr/github-events/bot-event.mjs` (`assertBotEvent`):
+ * leaf repository name (`NAME_PATTERN`), canonical UTC ISO timestamp, and plain-object `data`.
+ */
 export function validateBotEventEnvelope(value: unknown):
   | { readonly ok: true; readonly event: ValidatedBotEventEnvelopeV1 }
   | { readonly ok: false; readonly field: string } {
-  if (!isRecord(value)) return { ok: false, field: 'envelope' };
+  if (!isBotEventPlainObject(value)) return { ok: false, field: 'envelope' };
   if (value.protocol !== BOT_EVENT_PROTOCOL) return { ok: false, field: 'protocol' };
   if (typeof value.source !== 'string' || !BOT_EVENT_SOURCES.has(value.source)) return { ok: false, field: 'source' };
   if (
     value.repository !== null
-    && (typeof value.repository !== 'string'
-      || value.repository.length === 0
-      || value.repository.length > 128
-      || /[\r\n\0]/u.test(value.repository))
+    && (typeof value.repository !== 'string' || !BOT_EVENT_REPOSITORY_NAME_PATTERN.test(value.repository))
   ) {
     return { ok: false, field: 'repository' };
   }
   if (typeof value.kind !== 'string' || !BOT_EVENT_KIND_PATTERN.test(value.kind)) return { ok: false, field: 'kind' };
-  if (typeof value.ts !== 'string' || !Number.isFinite(Date.parse(value.ts))) return { ok: false, field: 'ts' };
-  if (!isRecord(value.data)) return { ok: false, field: 'data' };
+  if (!isBotEventIsoTimestamp(value.ts)) return { ok: false, field: 'ts' };
+  if (!isBotEventPlainObject(value.data)) return { ok: false, field: 'data' };
   return { ok: true, event: value as unknown as ValidatedBotEventEnvelopeV1 };
 }
 
@@ -172,7 +184,11 @@ export function isTimerSelfPostEcho(input: {
   return Math.abs(updatedMs - latestSelfMs) <= SELF_ECHO_TIMESTAMP_WINDOW_MS;
 }
 
-/** Extract the positive issue number from one valid `repo-harness.bot-event/v1` GitHub issue event, or null when irrelevant. */
+/**
+ * Extract the positive issue number from one valid `repo-harness.bot-event/v1` GitHub issue event, or null when irrelevant.
+ * Matches `event.repository` against the expected leaf name (`repo-harness`), and when `expectedRepository` carries `<owner>/<repo>`
+ * and `data.url` is present, requires the GitHub issue URL to match `<owner>/<repo>` case-insensitively.
+ */
 export function extractBotIssueEventNumber(
   event: unknown,
   expectedRepository?: string,
@@ -180,11 +196,20 @@ export function extractBotIssueEventNumber(
   if (!isRecord(event)) return null;
   if (event.protocol !== BOT_EVENT_PROTOCOL || event.source !== 'github') return null;
   if (typeof event.kind !== 'string' || !BOT_ISSUE_EVENT_KINDS.has(event.kind)) return null;
-  if (expectedRepository !== undefined) {
-    if (typeof event.repository !== 'string' || event.repository === '') return null;
-    if (event.repository.toLowerCase() !== expectedRepository.toLowerCase()) return null;
-  }
   if (!isRecord(event.data) || !Number.isSafeInteger(event.data.number) || (event.data.number as number) < 1) return null;
+  if (expectedRepository !== undefined) {
+    const expected = expectedRepository.trim();
+    if (expected === '') return null;
+    const slashIndex = expected.indexOf('/');
+    const expectedLeaf = slashIndex >= 0 ? expected.slice(slashIndex + 1) : expected;
+    if (typeof event.repository !== 'string' || event.repository === '') return null;
+    if (event.repository.toLowerCase() !== expectedLeaf.toLowerCase()) return null;
+    if (slashIndex >= 0 && event.data.url !== undefined) {
+      if (typeof event.data.url !== 'string') return null;
+      const urlMatch = GITHUB_ISSUE_URL_REPOSITORY_PATTERN.exec(event.data.url);
+      if (urlMatch === null || urlMatch[1]!.toLowerCase() !== expected.toLowerCase()) return null;
+    }
+  }
   return event.data.number as number;
 }
 

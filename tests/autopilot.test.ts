@@ -2374,15 +2374,31 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
   expect(validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
+    repository: 'repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833, url: 'https://github.com/aimpact-inc/repo-harness/issues/3833' },
+  })).toMatchObject({ ok: true });
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
     repository: 'aimpact-inc/repo-harness',
     kind: 'issue.opened',
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
-  })).toMatchObject({ ok: true });
+  })).toEqual({ ok: false, field: 'repository' });
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00Z',
+    data: { number: 3833 },
+  })).toEqual({ ok: false, field: 'ts' });
   expect(validateBotEventEnvelope({
     protocol: 'wrong/v1',
     source: 'github',
-    repository: 'aimpact-inc/repo-harness',
+    repository: 'repo-harness',
     kind: 'issue.opened',
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
@@ -2392,28 +2408,40 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     kind: 'issue.edited',
-    repository: 'Aimpact-Inc/Repo-Harness',
-    data: { number: 3833 },
+    repository: 'Repo-Harness',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833, url: 'https://github.com/Aimpact-Inc/Repo-Harness/issues/3833' },
   }, 'aimpact-inc/repo-harness')).toBe('issue_changed');
   expect(classifyBotIssueEvent({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     kind: 'issue.labeled',
     repository: 'repo-harness',
-    data: { number: 3833 },
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833, url: 'https://github.com/other-owner/repo-harness/issues/3833' },
   }, 'aimpact-inc/repo-harness')).toBeNull();
   expect(classifyBotIssueEvent({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
+    kind: 'issue.labeled',
+    repository: 'repo-harness',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833 },
+  }, 'aimpact-inc/repo-harness')).toBe('issue_changed');
+  expect(classifyBotIssueEvent({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
     kind: 'issue.edited',
-    repository: 'other/repo',
+    repository: 'other-repo',
+    ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   }, 'aimpact-inc/repo-harness')).toBeNull();
   expect(classifyBotIssueEvent({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     kind: 'issue.comment',
-    repository: 'aimpact-inc/repo-harness',
+    repository: 'repo-harness',
+    ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   }, 'aimpact-inc/repo-harness')).toBeNull();
 
@@ -2760,8 +2788,9 @@ test('advisorTimerTicker wakes within <1s on issue events, falls back to 15m pol
       protocol: 'repo-harness.bot-event/v1',
       source: 'github',
       kind: 'issue.opened',
-      repository: 'aimpact-inc/repo-harness',
-      data: { number: 3850 },
+      repository: 'repo-harness',
+      ts: new Date(clock).toISOString(),
+      data: { number: 3850, url: 'https://github.com/aimpact-inc/repo-harness/issues/3850' },
     });
     expect(await cycle1Promise).toMatchObject({ outcome: 'sent', terminal: 't10' });
     expect(Date.now() - startedWait).toBeLessThan(1_000);
@@ -2880,19 +2909,29 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
   const wrongProtocol = await runEventCli(JSON.stringify({
     protocol: 'other/v1',
     source: 'github',
-    repository: 'aimpact-inc/repo-harness',
+    repository: 'repo-harness',
     kind: 'issue.opened',
-    ts: '2026-12-03T10:00:00Z',
-    data: { number: 3860 },
+    ts: '2026-12-03T10:00:00.000Z',
+    data: { number: 3860, url: 'https://github.com/aimpact-inc/repo-harness/issues/3860' },
   }));
   expect(wrongProtocol.exitCode).toBe(1);
+
+  const slashRepo = await runEventCli(JSON.stringify({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'aimpact-inc/repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-03T10:00:00.000Z',
+    data: { number: 3860 },
+  }));
+  expect(slashRepo.exitCode).toBe(1);
 
   const ignoredPr = await runEventCli(JSON.stringify({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
-    repository: 'aimpact-inc/repo-harness',
+    repository: 'repo-harness',
     kind: 'pr.merged',
-    ts: '2026-12-03T10:00:00Z',
+    ts: '2026-12-03T10:00:00.000Z',
     data: { number: 3861 },
   }));
   expect(ignoredPr.exitCode, ignoredPr.stderr).toBe(0);
@@ -2901,13 +2940,24 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
   const ignoredRepo = await runEventCli(JSON.stringify({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
-    repository: 'other/repo',
+    repository: 'other-repo',
     kind: 'issue.opened',
-    ts: '2026-12-03T10:00:00Z',
+    ts: '2026-12-03T10:00:00.000Z',
     data: { number: 3861 },
   }));
   expect(ignoredRepo.exitCode, ignoredRepo.stderr).toBe(0);
   expect(JSON.parse(ignoredRepo.stdout)).toEqual({ ok: true, accepted: false, reason: 'ignored' });
+
+  const crossOwnerUrl = await runEventCli(JSON.stringify({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-03T10:00:00.000Z',
+    data: { number: 3861, url: 'https://github.com/other-owner/repo-harness/issues/3861' },
+  }));
+  expect(crossOwnerUrl.exitCode, crossOwnerUrl.stderr).toBe(0);
+  expect(JSON.parse(crossOwnerUrl.stdout)).toEqual({ ok: true, accepted: false, reason: 'ignored' });
 
   const spoolPath = advisorTimerEventsPath(repo);
   expect(existsSync(spoolPath)).toBe(false);
@@ -2918,14 +2968,18 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
     payload: {
       protocol: 'repo-harness.bot-event/v1',
       source: 'github',
-      repository: 'aimpact-inc/repo-harness',
+      repository: 'repo-harness',
       kind: 'issue.opened',
-      ts: '2026-12-03T09:00:00Z',
-      data: { number: 3800 },
+      ts: '2026-12-03T09:00:00.000Z',
+      data: { number: 3800, url: 'https://github.com/aimpact-inc/repo-harness/issues/3800' },
     },
   })).toEqual({ ok: true, accepted: true, issue: 3800, kind: 'issue.opened' });
   expect(statSync(dirname(spoolPath)).mode & 0o777).toBe(0o700);
   expect(statSync(spoolPath).mode & 0o777).toBe(0o600);
+
+  // Feed a real classify + botEvent output from assets/herdr/github-events/{filter,bot-event}.mjs end-to-end.
+  const { classify } = await import(join(import.meta.dir, '../assets/herdr/github-events/filter.mjs'));
+  const { botEvent } = await import(join(import.meta.dir, '../assets/herdr/github-events/bot-event.mjs'));
 
   // End-to-end: runAdvisorTimerCycle uses createAdvisorTimerEventSpoolSubscriber; appending via CLI wakes <1s without 15m poll.
   const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
@@ -3004,15 +3058,26 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
         sub_issues: { total: 0, completed: 0 },
       },
     ];
-    const startedWait = Date.now();
-    const acceptedCli = await runEventCli(JSON.stringify({
-      protocol: 'repo-harness.bot-event/v1',
+    const classified = classify('issues', {
+      action: 'opened',
+      sender: { login: 'alice' },
+      repository: { name: 'repo-harness' },
+      issue: {
+        number: 3862,
+        title: 'Fresh issue #3862',
+        html_url: 'https://github.com/aimpact-inc/repo-harness/issues/3862',
+      },
+    }, 'coord-bot');
+    expect(classified).not.toBeNull();
+    const workerEnvelope = botEvent({
       source: 'github',
-      repository: 'aimpact-inc/repo-harness',
-      kind: 'issue.opened',
+      repository: 'repo-harness',
+      kind: classified!.kind,
       ts: new Date(clock).toISOString(),
-      data: { number: 3862 },
-    }));
+      data: classified!.data,
+    });
+    const startedWait = Date.now();
+    const acceptedCli = await runEventCli(JSON.stringify(workerEnvelope));
     expect(acceptedCli.exitCode, acceptedCli.stderr).toBe(0);
     expect(JSON.parse(acceptedCli.stdout)).toEqual({ ok: true, accepted: true, issue: 3862, kind: 'issue.opened' });
     await cycleWait;
@@ -3066,10 +3131,10 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
       payload: {
         protocol: 'repo-harness.bot-event/v1',
         source: 'github',
-        repository: 'aimpact-inc/repo-harness',
+        repository: 'repo-harness',
         kind: 'issue.labeled',
         ts: new Date(clock).toISOString(),
-        data: { number: 3863 },
+        data: { number: 3863, url: 'https://github.com/aimpact-inc/repo-harness/issues/3863' },
       },
     })).toEqual({ ok: true, accepted: true, issue: 3863, kind: 'issue.labeled' });
     await afterTruncate;
@@ -3206,8 +3271,9 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
       protocol: 'repo-harness.bot-event/v1',
       source: 'github',
       kind: 'issue.edited',
-      repository: 'aimpact-inc/repo-harness',
-      data: { number: 3860 },
+      repository: 'repo-harness',
+      ts: new Date(dualClock).toISOString(),
+      data: { number: 3860, url: 'https://github.com/aimpact-inc/repo-harness/issues/3860' },
     });
     dualAdvisorStatus = 'idle';
     seatOnItem!({ type: 'event', seq: 2, terminal: 't10', event: 'turn', data: { state: 'idle' } });
