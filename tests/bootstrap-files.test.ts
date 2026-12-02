@@ -421,13 +421,23 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("notes", "1.7.0").stdout).toBe("\n- Seven.\n");
-      // #3830: amending CHANGELOG notes after non-release commits resolves plan to the amended commit without reset/re-cut,
-      // and subsequent non-release commits (including non-version package.json edits) keep check tagged bound to the release commit.
-      release("1.8.0");
+      // #3830: unrelated checklist or prior-section edits do not hijack 1.8.0; amending ## [1.8.0] updates plan/notes
+      // without stamp reset, accidental tagging of the earlier commit fails closed, and post-tag checklist filing passes.
+      const prep180 = release("1.8.0");
       mkdirSync(join(repo, "src"), { recursive: true });
       writeFileSync(join(repo, "src/feature.ts"), "export const feature = 1;\n");
       git("add", "src/feature.ts");
       git("commit", "-qm", "feature after initial prep");
+      mkdirSync(join(repo, "deploy/release-checklists"), { recursive: true });
+      writeFileSync(join(repo, "deploy/release-checklists/261112-repo-harness-1.7.0.md"), "# 1.7.0\n\nUnrelated checklist update.\n");
+      git("add", "deploy/release-checklists/261112-repo-harness-1.7.0.md");
+      git("commit", "-qm", "unrelated checklist update");
+      writeFileSync(join(repo, "docs/CHANGELOG.md"), `# Changelog\n\n## [1.8.0] - 2026-11-09\n\nRelease 1.8.0.\n\n### Upgrade\n\nRun step 1.8.0.\n\n### Changed\n\n- Change.\n\n## [0.0.1]\n\nOld unrelated edit.\n`);
+      git("commit", "-qam", "unrelated changelog section edit");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(run("plan", "1.8.0").stdout).toContain(`Release GO: repo-harness 1.8.0 at ${prep180}`);
+
       writeFileSync(join(repo, "docs/CHANGELOG.md"), "# Changelog\n\n## [1.8.0] - 2026-11-13\n\nAmended 1.8.0.\n\n### Upgrade\n\nRun step 1.8.0 amended.\n\n### Changed\n\n- Amended.\n\n## [1.7.0]\n\nOld.\n");
       git("commit", "-qam", "amend 1.8.0 notes without stamp reset");
       const amendedSha = git("rev-parse", "HEAD");
@@ -437,8 +447,13 @@ describe("Bootstrap Script Contracts", () => {
       expect(amendedPlan.status).toBe(0);
       expect(amendedPlan.stdout).toContain(`Release GO: repo-harness 1.8.0 at ${amendedSha}`);
       expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
-      git("tag", "-a", "v1.8.0", amendedSha, "-m", "v1.8.0");
+      git("tag", "-a", "v1.8.0", prep180, "-m", "v1.8.0 accidental stale tag");
       git("push", "-q", "origin", "v1.8.0");
+      const wrongAmendedTag = run("check", "tagged", "1.8.0");
+      expect(wrongAmendedTag.status).toBe(1);
+      expect(wrongAmendedTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}`);
+      git("tag", "-fa", "v1.8.0", amendedSha, "-m", "v1.8.0");
+      git("push", "-qf", "origin", "v1.8.0");
       writeFileSync(join(repo, "src/after.ts"), "export const after = 1;\n");
       git("add", "src/after.ts");
       git("commit", "-qm", "feature after tag");
@@ -447,7 +462,6 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
-      mkdirSync(join(repo, "deploy/release-checklists"), { recursive: true });
       writeFileSync(join(repo, "deploy/release-checklists/261113-repo-harness-1.8.0.md"), "# 1.8.0\n\nPost-tag checklist update.\n");
       git("add", "deploy/release-checklists/261113-repo-harness-1.8.0.md");
       git("commit", "-qm", "post-tag checklist update");

@@ -116,19 +116,79 @@ interface ReleaseEntry {
   readonly tag: string;
 }
 
-function headPreparedVersion(repoRoot: string): string | null {
-  const exists = spawnSync('git', ['cat-file', '-e', 'HEAD:package.json'], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
+function gitFileExists(repoRoot: string, ref: string, path: string): boolean {
+  const exists = spawnSync('git', ['cat-file', '-e', `${ref}:${path}`], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
   if (exists.error) throw new Error(`git cat-file failed: ${exists.error.message}`);
-  if (exists.status !== 0) return null;
-  const raw = git(repoRoot, ['cat-file', 'blob', 'HEAD:package.json']).toString('utf8');
+  return exists.status === 0;
+}
+
+function manifestVersionAt(repoRoot: string, ref: string, path: string): string | null {
+  if (!gitFileExists(repoRoot, ref, path)) return null;
+  const raw = git(repoRoot, ['cat-file', 'blob', `${ref}:${path}`]).toString('utf8');
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    throw new Error(`HEAD:package.json is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${ref}:${path} is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!isPlainObject(parsed) || typeof parsed.version !== 'string') return null;
-  return /^\d+\.\d+\.\d+$/.test(parsed.version) ? `v${parsed.version}` : null;
+  return /^\d+\.\d+\.\d+$/.test(parsed.version) ? parsed.version : null;
+}
+
+function headPreparedVersion(repoRoot: string): string | null {
+  const version = manifestVersionAt(repoRoot, 'HEAD', 'package.json');
+  return version === null ? null : `v${version}`;
+}
+
+function manifestsAtVersion(repoRoot: string, ref: string, version: string, checkConsole: boolean): boolean {
+  if (manifestVersionAt(repoRoot, ref, 'package.json') !== version) return false;
+  return !checkConsole || manifestVersionAt(repoRoot, ref, 'packages/operator-web/package.json') === version;
+}
+
+function changelogSection(repoRoot: string, ref: string, version: string): string | null {
+  if (!gitFileExists(repoRoot, ref, 'docs/CHANGELOG.md')) return null;
+  const heading = `## [${version}]`;
+  const lines = git(repoRoot, ['cat-file', 'blob', `${ref}:docs/CHANGELOG.md`]).toString('utf8').split(/\r?\n/);
+  const section: string[] = [];
+  let found = false;
+  for (const line of lines) {
+    if (line === heading || line.startsWith(`${heading} `)) {
+      found = true;
+      section.push(line);
+      continue;
+    }
+    if (found && /^## \[/.test(line)) break;
+    if (found) section.push(line);
+  }
+  return section.length > 0 ? section.join('\n') : null;
+}
+
+function commitParents(repoRoot: string, sha: string): string[] {
+  return git(repoRoot, ['rev-list', '--parents', '-n', '1', sha]).toString('utf8').trim().split(/\s+/).slice(1);
+}
+
+/**
+ * Resolves the fixed commit that prepared or amended `<version>`'s notes rather than moving `HEAD`,
+ * so feature branches off an untagged prep commit never alter `<version>`'s managed values.
+ */
+function findPreparedReleaseCommit(repoRoot: string, version: string): string {
+  const hasConsoleManifest = gitFileExists(repoRoot, 'HEAD', 'packages/operator-web/package.json');
+  const candidates = git(repoRoot, [
+    'log', 'HEAD', '--topo-order', '--format=%H', '--', 'package.json', 'packages/operator-web/package.json', 'docs/CHANGELOG.md',
+  ]).toString('utf8').split('\n').filter(Boolean);
+  let fallback: string | null = null;
+  for (const sha of candidates) {
+    if (!manifestsAtVersion(repoRoot, sha, version, hasConsoleManifest)) continue;
+    const parents = commitParents(repoRoot, sha);
+    const section = changelogSection(repoRoot, sha, version);
+    const bumpedHere = parents.length === 0 || parents.every((parent) => !manifestsAtVersion(repoRoot, parent, version, hasConsoleManifest));
+    const amendedNotesHere = section !== null && parents.every((parent) => changelogSection(repoRoot, parent, version) !== section);
+    if (!bumpedHere && !amendedNotesHere) continue;
+    if (section !== null) return sha;
+    if (fallback === null) fallback = sha;
+  }
+  if (fallback !== null) return fallback;
+  throw new Error(`no release prep commit reachable from HEAD sets package manifests to ${version}`);
 }
 
 function defaultReleaseEntries(repoRoot: string): ReleaseEntry[] {
@@ -136,7 +196,7 @@ function defaultReleaseEntries(repoRoot: string): ReleaseEntry[] {
   const entries: ReleaseEntry[] = tags.map((tag) => ({ ref: tag, tag }));
   const prepared = headPreparedVersion(repoRoot);
   if (prepared !== null && compareTags(prepared, tags.at(-1)!) > 0) {
-    entries.push({ ref: 'HEAD', tag: prepared });
+    entries.push({ ref: findPreparedReleaseCommit(repoRoot, prepared.slice(1)), tag: prepared });
   }
   return entries;
 }
@@ -683,8 +743,9 @@ async function inPool<T, R>(items: readonly T[], limit: number, run: (item: T) =
 }
 
 /**
- * `refs` defaults to the release tags reachable from HEAD, plus `HEAD` labeled with its
- * `package.json` version when preparing an untagged release; explicit `refs` read those exact refs.
+ * `refs` defaults to the release tags reachable from HEAD, plus the prepared release commit reachable
+ * from HEAD (labeled with its `package.json` version) when preparing an untagged release; explicit `refs`
+ * read those exact refs.
  */
 export async function buildReleasedManagedValues(repoRoot: string, refs?: readonly string[]): Promise<ReleasedManagedValues> {
   const entries: ReleaseEntry[] = refs !== undefined ? refs.map((ref) => ({ ref, tag: ref })) : defaultReleaseEntries(repoRoot);
