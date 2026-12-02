@@ -43,6 +43,8 @@ import { publishSeatReceipt, readSeatReceipt } from '../../effects/review/review
 import { agyReviewSource } from '../../effects/board/agy-review-session';
 import { ReviewPublishError } from '../../effects/review/review-publish';
 import { runBoardMerge, type BoardMergeResultV1 } from '../../effects/board/merge';
+import { buildMergeOutcomeUnknownNotifyEvent } from '../../core/board/owner-inbox';
+import { createScheduledOwnerDigestRunner, type OwnerDigestNotify } from '../../effects/board/owner-inbox';
 import { seatLaunch, SeatProviderUnavailableError } from './seats';
 import { runBoardCloseout, stopCodegraphServers } from '../../effects/board/closeout';
 import { formatBoardReapText } from '../../core/board/reap';
@@ -89,6 +91,10 @@ interface PostOptions extends BoardOptions {
   readonly fieldsFile?: string;
   readonly park?: string;
   readonly reason?: string;
+  readonly recommendation?: string;
+  readonly default?: string;
+  readonly deadline?: string;
+  readonly after?: string;
   readonly dryRun?: boolean;
 }
 
@@ -114,7 +120,7 @@ export function assertBoardWriteSeat(env: NodeJS.ProcessEnv = process.env, comma
   }
 }
 
-const ADVISOR_ALLOWED_POST_KINDS: ReadonlySet<string> = new Set(['decision', 'advisor-plan', 'hold']);
+const ADVISOR_ALLOWED_POST_KINDS: ReadonlySet<string> = new Set(['decision', 'advisor-plan', 'hold', 'release-set-go']);
 
 export function assertBoardPostSeat(kind: string, env: NodeJS.ProcessEnv = process.env): void {
   if (env[SEAT_ENV] !== 'advisor') return;
@@ -445,7 +451,8 @@ function runTriageCommand(
 
 export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: AttentionHostPortsV1, advisorTimerHost: AdvisorTimerHostPortsV1,
   postPorts: (repo_root: string) => BoardPostPorts = gitHubPostPorts,
-  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot)): Command {
+  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot),
+  notify?: OwnerDigestNotify): Command {
   const board = new Command('board')
     .description('Read a parent issue board, or list the parents and seats of this repository')
     .option('--parent <number>', 'Parent issue number')
@@ -468,7 +475,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .option('--space <id>', 'With --review: the Herdr space that receives the review tabs')
     .action(async (_options: AttentionOptions, command: Command) => {
       const options = command.optsWithGlobals<AttentionOptions>();
-      if (options.watch === true) return watchAttention(options, host, attentionHost);
+      if (options.watch === true) return watchAttention(options, host, attentionHost, notify);
       guarded((options: AttentionOptions) => {
         if (options.deliver === true) throw new AttentionWatchError('--deliver needs --watch');
         if (options.review === true) throw new AttentionWatchError('--review needs --watch');
@@ -502,7 +509,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .description('Resident per-repository timer that asks the live advisor for a dispatch plan (cadence_minutes when auto-pilot is on, 120 minutes when off)')
     .option('--watch', 'Stay resident inside the hc terminal that `advisor-timer start` opens')
     .action(async (options: { watch?: boolean }) => {
-      if (options.watch === true) return watchAdvisorTimer(host, advisorTimerHost);
+      if (options.watch === true) return watchAdvisorTimer(host, advisorTimerHost, notify);
       guarded(() => {
         throw new AdvisorTimerError('pass --watch (inside an advisor-timer hc terminal) or run `rh board advisor-timer start`');
       })({});
@@ -626,13 +633,27 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .description('Merge one eligible pull request of the parent with publication merge (takes --parent): PASS record for the head, Required / CI, readiness, plan order and no hold. Start it from the orchestrator seat; exit codes follow publication merge, 4 when none is eligible')
     .option('--pr <number>', 'The pull request to merge; default: the first eligible one in plan merge order')
     .option('--dry-run', 'Print the decision for each pull request and merge nothing')
-    .action((options: { pr?: string; dryRun?: boolean }, command: Command) => {
+    .action(async (options: { pr?: string; dryRun?: boolean }, command: Command) => {
       try {
         assertBoardWriteSeat(process.env, 'board merge');
         if (options.pr !== undefined && !/^[1-9][0-9]*$/u.test(options.pr)) throw new BoardCollectError('--pr must be a pull request number');
         const pr = options.pr === undefined ? null : Number(options.pr);
-        const result = runBoardMerge({ repo_root: process.cwd(), parent: parentNumber(command.optsWithGlobals<BoardOptions>()), host, pr, dry_run: options.dryRun === true });
+        const parent = parentNumber(command.optsWithGlobals<BoardOptions>());
+        const result = runBoardMerge({ repo_root: process.cwd(), parent, host, pr, dry_run: options.dryRun === true });
         process.stdout.write(mergeText(result, pr, options.dryRun === true));
+        if (result.exit_code === 5 && notify !== undefined && result.target !== null) {
+          const message = result.merge !== null && 'message' in result.merge ? result.merge.message : 'merge outcome unknown';
+          try {
+            await notify(process.env, buildMergeOutcomeUnknownNotifyEvent({
+              repository: result.repository ?? 'unknown',
+              pr: result.target,
+              parent,
+              message,
+            }));
+          } catch {
+            // Immediate notify is best-effort and never alters exit code 5 or stdout.
+          }
+        }
         process.exitCode = result.exit_code;
       } catch (error) {
         if (error instanceof BoardWriteSeatError) {
@@ -746,19 +767,52 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .requiredOption('--target <number>', 'The issue or pull request number that receives the comment')
     .option('--fields-file <path>', 'A JSON object of the fields for the comment')
     .option('--park <category>', 'Park one issue or pull request with a hold comment')
-    .option('--reason <text>', 'The one-line decision needed on a parked item')
+    .option('--reason <text>', 'The one-line decision needed on a parked item or release-set-go request')
+    .option('--recommendation <text>', 'Optional one-line recommendation for an owner inbox item')
+    .option('--default <text>', 'Optional default action on an owner_question park')
+    .option('--deadline <iso>', 'Optional ISO-8601 deadline on an owner_question park or release-set-go request')
+    .option('--after <duration>', 'Optional relative duration (for example 24h, 7d) on an owner_question park or release-set-go request')
     .option('--dry-run', 'Print the checked comment and post nothing')
     .action((kind: string, _options: PostOptions, command: Command) => {
       const options = command.optsWithGlobals<PostOptions>();
       try {
         assertBoardPostSeat(kind, process.env);
         if (!/^[1-9][0-9]*$/u.test(options.target)) throw new BoardPostFieldsError('target', 'not an issue or pull request number');
+        const hasShorthand = options.park !== undefined
+          || options.reason !== undefined
+          || options.recommendation !== undefined
+          || options.default !== undefined
+          || options.deadline !== undefined
+          || options.after !== undefined;
         let fields: Readonly<Record<string, unknown>>;
-        if (options.park !== undefined || options.reason !== undefined) {
-          if (kind !== 'hold' || options.park === undefined || options.fieldsFile !== undefined) {
-            throw new BoardPostFieldsError('park', 'use hold --park <category> --reason <text> with one --target');
+        if (hasShorthand) {
+          if (options.fieldsFile !== undefined) {
+            throw new BoardPostFieldsError('fields-file', 'cannot combine --fields-file with shorthand field flags');
           }
-          fields = { park: options.park, reason: options.reason };
+          if (kind === 'hold') {
+            if (options.park === undefined) {
+              throw new BoardPostFieldsError('park', 'use hold --park <category> --reason <text> with one --target');
+            }
+            fields = {
+              park: options.park,
+              reason: options.reason,
+              ...(options.recommendation === undefined ? {} : { recommendation: options.recommendation }),
+              ...(options.default === undefined ? {} : { default: options.default }),
+              ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+              ...(options.after === undefined ? {} : { after: options.after }),
+            };
+          } else if (kind === 'release-set-go') {
+            fields = {
+              reason: options.reason,
+              ...(options.park === undefined ? {} : { park: options.park }),
+              ...(options.recommendation === undefined ? {} : { recommendation: options.recommendation }),
+              ...(options.default === undefined ? {} : { default: options.default }),
+              ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+              ...(options.after === undefined ? {} : { after: options.after }),
+            };
+          } else {
+            throw new BoardPostFieldsError('park', 'use hold --park <category> --reason <text> or release-set-go --reason <text> with one --target');
+          }
         } else {
           if (options.fieldsFile === undefined) throw new BoardPostFieldsError('fields-file', 'required');
           fields = readFieldsFile(options.fieldsFile);
@@ -808,7 +862,12 @@ function reviewRunner(options: AttentionOptions, parent: number, host: BoardHost
 }
 
 /** The resident loop. A provider 5xx or a gh call with no exit status skips one window; other board read or hc failures end it with exit 1. */
-async function watchAttention(options: AttentionOptions, host: BoardHostPortsV1, attentionHost: AttentionHostPortsV1): Promise<void> {
+async function watchAttention(
+  options: AttentionOptions,
+  host: BoardHostPortsV1,
+  attentionHost: AttentionHostPortsV1,
+  notify?: OwnerDigestNotify,
+): Promise<void> {
   try {
     const parent = parentNumber(options);
     const repositoryId = serviceTerminalRepository(parent, attentionHost);
@@ -828,6 +887,8 @@ async function watchAttention(options: AttentionOptions, host: BoardHostPortsV1,
       review_collect: reviewCollect,
       observe_quota: attentionQuotaWatcher({ readQuota, readSeats }),
       collect: () => collectBoardThrough({ repo_root: repoRoot, parent, host }, sources), host: attentionHost,
+      notify,
+      env: process.env,
     };
     // The sent slots live in this process only: a new watcher sends each open finding once.
     let sent: AttentionSentV1 = new Map();
@@ -846,7 +907,11 @@ async function watchAttention(options: AttentionOptions, host: BoardHostPortsV1,
 }
 
 /** Resident per-repository advisor dispatch-plan timer loop (#3762). Handles transient board, quota and state errors and continues. */
-async function watchAdvisorTimer(host: BoardHostPortsV1, advisorTimerHost: AdvisorTimerHostPortsV1): Promise<void> {
+async function watchAdvisorTimer(
+  host: BoardHostPortsV1,
+  advisorTimerHost: AdvisorTimerHostPortsV1,
+  notify?: OwnerDigestNotify,
+): Promise<void> {
   try {
     const repositoryId = advisorTimerTerminalRepository(advisorTimerHost);
     const repoRoot = process.cwd();
@@ -867,9 +932,15 @@ async function watchAdvisorTimer(host: BoardHostPortsV1, advisorTimerHost: Advis
         isAdvisorInReset: isAdvisorSeatInReset,
       },
     });
+    const runOwnerDigest = createScheduledOwnerDigestRunner({
+      repo_root: repoRoot,
+      host,
+      env: process.env,
+      notify,
+    });
     const logPath = advisorTimerLogPath(repositoryId);
     for (;;) {
-      await runAdvisorTimerCycle({ repository_id: repositoryId, tick, log_path: logPath });
+      await runAdvisorTimerCycle({ repository_id: repositoryId, tick, log_path: logPath, run_owner_digest: runOwnerDigest });
     }
   } catch (error) {
     if (!(error instanceof AdvisorTimerError || error instanceof BoardCollectError || error instanceof BoardSourceError || error instanceof AutopilotError)) throw error;

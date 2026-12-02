@@ -313,6 +313,7 @@ describe.skipIf(process.platform === "win32")("agy multi-seat launch", () => {
         "command(rh board post decision)",
         "command(rh board post advisor-plan)",
         "command(rh board post hold)",
+        "command(rh board post release-set-go)",
         "command(gh issue create)"
       ],
       "deny": [
@@ -358,7 +359,7 @@ describe.skipIf(process.platform === "win32")("agy multi-seat launch", () => {
     expect(AGY_READONLY_COMMAND_PREFIXES.some(prefix => ["git", "gh", "hc", "rh"].includes(prefix))).toBe(false);
     expect(settings.permissions.allow).toEqual(expect.arrayContaining([
       "command(rh board read)", "command(rh board triage-check)", "command(rh board post decision)",
-      "command(rh board post advisor-plan)", "command(rh board post hold)", "command(rh board advisor-timer start)",
+      "command(rh board post advisor-plan)", "command(rh board post hold)", "command(rh board post release-set-go)", "command(rh board advisor-timer start)",
       "command(rh autopilot status)", "command(herdr-app ls)", "command(gh issue create)",
     ]));
     expect(settings.permissions.deny).toEqual(expect.arrayContaining([
@@ -1090,7 +1091,7 @@ try {
       { runtime: "agy", model: "gemini-4-neon-high", advisor_model: null, effort: null, tools: AGY_ADVISOR_ALLOWED_SEAT_TOOLS, fleet: [] },
     ] as const) {
       const result = buildSeatLaunch("advisor", config, "seats", [], config.runtime === "agy" ? { agy: agyInput } : {});
-      expect(result.brief).toContain("You may write to GitHub only with `rh board post advisor-plan`, `rh board post decision`, `rh board post hold`, and `gh issue create` (never run raw `gh api`, `gh issue comment`, `gh pr comment`");
+      expect(result.brief).toContain("You may write to GitHub only with `rh board post advisor-plan`, `rh board post decision`, `rh board post hold`, `rh board post release-set-go`, and `gh issue create` (never run raw `gh api`, `gh issue comment`, `gh pr comment`");
       expect(result.brief).toContain("`[[#a, #b]]` batch execution via `rh board cluster`");
       expect(result.brief).toContain("`batch/*` integration merge branch");
       expect(result.brief).toContain("`bundle_audit`, `merge_strategy`, and `source_verified`");
@@ -1167,7 +1168,7 @@ try {
 
     const withGh = agySeatCommandRules("advisor", { ...AGY_ADVISOR, tools: AGY_ADVISOR_ALLOWED_SEAT_TOOLS });
     expect(withGh.allow).toEqual(expect.arrayContaining([
-      "rh board read", "rh board triage-check", "rh board post decision", "rh board post advisor-plan", "rh board post hold",
+      "rh board read", "rh board triage-check", "rh board post decision", "rh board post advisor-plan", "rh board post hold", "rh board post release-set-go",
       "rh board advisor-timer start", "rh autopilot status", "herdr-app ls",
       "gh issue create",
     ]));

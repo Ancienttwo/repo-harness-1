@@ -1,13 +1,18 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { BoardHostPortsV1, BoardV1 } from '../../core/board/board';
+import { readMergeHold } from '../../core/board/merge';
 import {
   DEFAULT_OWNER_DIGEST_TIMES,
+  OWNER_DIGEST_EVENT_KIND,
   OWNER_DIGEST_LOCK_RELATIVE_PATH,
   OWNER_DIGEST_STATE_RELATIVE_PATH,
   OWNER_INBOX_PROTOCOL,
   OwnerInboxError,
+  assertOwnerDigestNowAllowed,
+  buildOwnerDigestWebhookData,
+  classifyBoardBlockedContext,
   decodeOwnerDigestState,
   defaultOwnerDigestState,
   dueDigestSlot,
@@ -15,22 +20,43 @@ import {
   notifyEventRepositoryName,
   parseDigestTimes,
   projectOwnerInbox,
+  recordOwnerDigestPartialState,
   recordOwnerDigestSentState,
+  type BlockedBoardContextV1,
   type OwnerDigestStateV1,
   type OwnerInboxBoardInputV1,
   type OwnerInboxV1,
 } from '../../core/board/owner-inbox';
 import type { BoardParentsV1 } from '../../core/board/parents';
-import { BoardSourceError, type BoardCommentPageV1 } from '../../core/board/source';
+import { BoardSourceError, githubRemoteRepository, type BoardCommentPageV1 } from '../../core/board/source';
+import type { NotifyChannel } from '../../core/decision/notify-relay-record';
+import { isRecord } from '../../core/evidence/is-record';
 import { publishFileByRename } from '../atomic-append';
 import { resolveGitCommonDirectory } from '../git/common-directory';
 import { acquireExclusiveDirectoryLock } from '../locking/exclusive-directory-lock';
-import { BoardCollectError, collectBoard, readIssueComments, type BoardCollectInput, type GhCallResult } from './collect';
+import { readRegisteredRepoHarnessRepos } from '../repo-registry';
+import {
+  BoardCollectError,
+  collectBoard,
+  readGhJson,
+  readIssueComments,
+  readLocalRepositoryId,
+  type BoardCollectInput,
+  type GhCallResult,
+} from './collect';
 import { BoardParentsError, collectBoardParents } from './parents';
 
 export const OWNER_DIGEST_KIND = 'repo-harness.owner-digest' as const;
+export const OWNER_DIGEST_RETRY_BACKOFF_MS = 5 * 60_000;
+const BLOCKED_CLASSIFY_TIMEOUT_MS = 4_000;
 
-/** Core notify port for owner digests; composition root (`src/cli/index.ts`) supplies `postNotifyEvent` when `peer-runtime` is selected. */
+export interface OwnerNotifyDeliveryV1 {
+  readonly status: 'sent' | 'failed' | 'not_configured';
+  readonly succeeded_channels: readonly NotifyChannel[];
+  readonly failed_channels: readonly NotifyChannel[];
+}
+
+/** Core notify port for owner digests and urgent producers; composition root (`src/cli/index.ts`) supplies `postNotifyEventDetailed` when `peer-runtime` is selected. */
 export type OwnerDigestNotify = (
   env: NodeJS.ProcessEnv,
   event: {
@@ -38,8 +64,9 @@ export type OwnerDigestNotify = (
     readonly kind: string;
     readonly data: Record<string, unknown>;
     readonly text: string;
+    readonly skip_channels?: readonly NotifyChannel[];
   },
-) => Promise<'sent' | 'failed' | 'not_configured'>;
+) => Promise<OwnerNotifyDeliveryV1>;
 
 export interface OwnerDigestStateReadV1 {
   readonly path: string;
@@ -68,6 +95,8 @@ export interface OwnerDigestRunInput extends OwnerInboxCollectInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly times?: readonly string[];
   readonly at?: Date;
+  /** Wall-clock reference used to refuse future local dates on live `--now` sends; defaults to `input.now ?? () => new Date()`. */
+  readonly real_now?: () => Date;
   readonly dry_run?: boolean;
   readonly notify?: OwnerDigestNotify;
   /** Effect seam for tests: provide an already-collected inbox directly. */
@@ -161,18 +190,19 @@ function writeOwnerDigestStateAtomically(target: string, state: OwnerDigestState
 function threadNumbersToRead(board: BoardV1): number[] {
   const numbers = new Set<number>([board.parent.number]);
   for (const item of board.items) {
-    if (item.state === 'open' && item.merge_hold.status !== 'none') numbers.add(item.number);
+    if (item.state === 'open') numbers.add(item.number);
   }
   for (const pr of board.pull_requests) {
-    if (pr.state === 'open' && pr.merge_hold.status !== 'none') numbers.add(pr.number);
+    if (pr.state === 'open') numbers.add(pr.number);
   }
   return [...numbers].sort((left, right) => left - right);
 }
 
 /**
  * Read-only owner inbox collector across all open batch parents.
- * Reuses `collectBoardParents` and `collectBoard`, then fetches thread comments only for open parents
- * and open items/PRs with active or unknown holds so field extraction reads directly from GitHub comments.
+ * Reuses `collectBoardParents` and `collectBoard`, then fetches thread comments for open parents,
+ * open child issues, and open linked PRs so active holds, parks, and `repo-harness release set go`
+ * records are always projected from GitHub comments even when no merge hold exists.
  */
 export function collectOwnerInbox(input: OwnerInboxCollectInput): OwnerInboxV1 {
   const now = input.now ?? (() => new Date());
@@ -241,14 +271,15 @@ export function collectOwnerInbox(input: OwnerInboxCollectInput): OwnerInboxV1 {
 /**
  * Evaluate and optionally send the scheduled owner inbox digest.
  * Checks `dueDigestSlot` against `<git-common-dir>/repo-harness/owner-digest-state.json`,
- * sends via `notify` (`postNotifyEvent`) ONLY when due and non-empty, and stamps state only after `'sent'`.
+ * forbids future local dates on live sends, sends via `notify` (`postNotifyEventDetailed`) ONLY when due
+ * and non-empty, persists partially succeeded channels without advancing `last_sent_slot` on partial failures,
+ * and advances `last_sent_slot` only after every selected channel succeeds.
  */
 export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<OwnerDigestResultV1> {
   const times = parseDigestTimes(input.times ?? DEFAULT_OWNER_DIGEST_TIMES);
-  const effectiveNow = input.at ?? input.now?.() ?? new Date();
-  if (!(effectiveNow instanceof Date) || !Number.isFinite(effectiveNow.getTime())) {
-    throw new OwnerInboxError('owner_inbox_invalid_option', 'now must be a valid Date');
-  }
+  const realNow = (input.real_now ?? input.now ?? (() => new Date()))();
+  const effectiveNow = input.at ?? realNow;
+  assertOwnerDigestNowAllowed(effectiveNow, realNow, input.dry_run === true);
   const commonDir = resolveCommonDir(input.repo_root);
   const statePath = join(commonDir, OWNER_DIGEST_STATE_RELATIVE_PATH);
   const readInbox = (): OwnerInboxV1 => (
@@ -257,45 +288,58 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
       : collectOwnerInbox({ ...input, now: () => effectiveNow })
   );
 
+  const makeResult = (
+    outcome: OwnerDigestOutcome,
+    slot: string | null,
+    inbox: OwnerInboxV1 | null,
+    text: string | null,
+    lastSentSlot: string | null,
+  ): OwnerDigestResultV1 => Object.freeze({
+    protocol: OWNER_INBOX_PROTOCOL,
+    kind: OWNER_DIGEST_KIND,
+    outcome,
+    slot,
+    times,
+    state_path: statePath,
+    last_sent_slot: lastSentSlot,
+    item_count: inbox?.items.length ?? 0,
+    text,
+    inbox,
+  });
+
   const evaluate = async (locked: { readonly assertOwned: () => void } | null): Promise<OwnerDigestResultV1> => {
     const current = readOwnerDigestStateAtPath(statePath);
-    const makeResult = (
-      outcome: OwnerDigestOutcome,
-      slot: string | null,
-      inbox: OwnerInboxV1 | null,
-      text: string | null,
-      lastSentSlot: string | null = current.state.last_sent_slot,
-    ): OwnerDigestResultV1 => Object.freeze({
-      protocol: OWNER_INBOX_PROTOCOL,
-      kind: OWNER_DIGEST_KIND,
-      outcome,
-      slot,
-      times,
-      state_path: statePath,
-      last_sent_slot: lastSentSlot,
-      item_count: inbox?.items.length ?? 0,
-      text,
-      inbox,
-    });
     const slot = dueDigestSlot(effectiveNow, times, current.state.last_sent_slot);
-    if (slot === null) return makeResult('skipped_not_due', null, null, null);
+    if (slot === null) return makeResult('skipped_not_due', null, null, null, current.state.last_sent_slot);
     const inbox = readInbox();
     const text = formatOwnerInboxDigest(inbox);
-    if (text === null) return makeResult('skipped_empty', slot, inbox, null);
-    if (input.dry_run === true) return makeResult('dry_run', slot, inbox, text);
-    if (input.notify === undefined) return makeResult('not_configured', slot, inbox, text);
+    if (text === null) return makeResult('skipped_empty', slot, inbox, null, current.state.last_sent_slot);
+    if (input.dry_run === true) return makeResult('dry_run', slot, inbox, text, current.state.last_sent_slot);
+    if (input.notify === undefined) return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
+    const alreadySent = current.state.pending_slot?.slot === slot
+      ? current.state.pending_slot.sent_channels
+      : [];
     const delivery = await input.notify(input.env ?? process.env, {
       repository: notifyEventRepositoryName(inbox.repository),
-      kind: 'owner.digest',
-      data: {
-        slot,
-        repository: inbox.repository,
-        parents: [...inbox.parents],
-        item_count: inbox.items.length,
-      },
+      kind: OWNER_DIGEST_EVENT_KIND,
+      data: buildOwnerDigestWebhookData(slot, inbox, text),
       text,
+      ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
     });
-    if (delivery !== 'sent') return makeResult(delivery, slot, inbox, text);
+    if (delivery.status === 'not_configured') {
+      return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
+    }
+    if (delivery.status === 'failed') {
+      const mergedSucceeded = [...new Set<NotifyChannel>([...alreadySent, ...delivery.succeeded_channels])];
+      if (mergedSucceeded.length > 0 && (
+        current.state.pending_slot?.slot !== slot
+        || mergedSucceeded.length > alreadySent.length
+      )) {
+        locked?.assertOwned();
+        writeOwnerDigestStateAtomically(statePath, recordOwnerDigestPartialState(current.state, slot, mergedSucceeded));
+      }
+      return makeResult('failed', slot, inbox, text, current.state.last_sent_slot);
+    }
     locked?.assertOwned();
     const next = recordOwnerDigestSentState(slot, effectiveNow);
     writeOwnerDigestStateAtomically(statePath, next);
@@ -305,6 +349,10 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
   if (input.dry_run === true) {
     return evaluate(null);
   }
+  const precheck = readOwnerDigestStateAtPath(statePath);
+  if (dueDigestSlot(effectiveNow, times, precheck.state.last_sent_slot) === null) {
+    return makeResult('skipped_not_due', null, null, null, precheck.state.last_sent_slot);
+  }
   const lock = acquireExclusiveDirectoryLock(commonDir, OWNER_DIGEST_LOCK_RELATIVE_PATH);
   try {
     lock.assertOwned();
@@ -312,6 +360,252 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
   } finally {
     lock.release();
   }
+}
+
+export interface ScheduledOwnerDigestRunnerInput extends Omit<OwnerDigestRunInput, 'at' | 'real_now' | 'dry_run'> {
+  /** Backoff (ms) before retrying a failed or unconfigured slot inside the resident loop (default 5 min). */
+  readonly retry_backoff_ms?: number;
+  /** Optional observer for tests or logging. */
+  readonly on_result?: (result: OwnerDigestResultV1) => void;
+}
+
+/**
+ * Resident-loop owner digest runner for `rh board advisor-timer --watch` (#3819).
+ * Checks due local digest slots (`09:00`, `18:00` by default) on every cycle with zero GitHub calls
+ * outside due windows, records empty slots in memory only (keeping `owner-digest-state.json` untouched),
+ * and retries failed/partial deliveries on a bounded backoff without repeating succeeded channels.
+ */
+export function createScheduledOwnerDigestRunner(
+  input: ScheduledOwnerDigestRunnerInput,
+): (at: Date) => Promise<OwnerDigestResultV1 | null> {
+  const times = parseDigestTimes(input.times ?? DEFAULT_OWNER_DIGEST_TIMES);
+  const retryBackoffMs = Math.max(0, input.retry_backoff_ms ?? OWNER_DIGEST_RETRY_BACKOFF_MS);
+  let emptyCheckedSlot: string | null = null;
+  let retrySlot: string | null = null;
+  let retryAfterMs = 0;
+
+  return async (at: Date): Promise<OwnerDigestResultV1 | null> => {
+    const candidateSlot = dueDigestSlot(at, times, null);
+    if (candidateSlot === null) return null;
+    if (candidateSlot === emptyCheckedSlot) return null;
+    if (candidateSlot === retrySlot && at.getTime() < retryAfterMs) return null;
+    const result = await runOwnerInboxDigest({
+      ...input,
+      times,
+      at,
+      real_now: () => at,
+      dry_run: false,
+    });
+    if (result.outcome === 'sent') {
+      emptyCheckedSlot = null;
+      retrySlot = null;
+      retryAfterMs = 0;
+    } else if (result.outcome === 'skipped_empty') {
+      emptyCheckedSlot = result.slot;
+      retrySlot = null;
+      retryAfterMs = 0;
+    } else if (result.outcome === 'failed' || result.outcome === 'not_configured') {
+      retrySlot = result.slot;
+      retryAfterMs = at.getTime() + retryBackoffMs;
+    }
+    input.on_result?.(result);
+    return result;
+  };
+}
+
+export interface BlockedTurnBoardClassifyPorts {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly gh_bin?: string;
+  readonly timeout_ms?: number;
+  readonly gh_runner?: (args: readonly string[]) => GhCallResult;
+  readonly resolve_repo_root?: (facts: { readonly cwd: string | null; readonly repository: string | null }) => string | null;
+  readonly read_comments?: (repoRoot: string, number: number) => BoardCommentPageV1;
+  readonly read_pr?: (repoRoot: string, prNumber: number) => {
+    readonly head_sha: string | null;
+    readonly files: readonly string[] | null;
+    readonly labels: readonly string[];
+  } | null;
+  readonly read_issue_labels?: (repoRoot: string, issueNumber: number) => readonly string[];
+}
+
+function positiveInteger(raw: string | undefined): number | null {
+  if (raw === undefined || !/^[1-9][0-9]*$/u.test(raw.trim())) return null;
+  const parsed = Number(raw.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+const registeredRepoIdCache = new Map<string, string | null>();
+
+function resolveRepoRootForBlockedTerminal(
+  facts: { readonly cwd: string | null; readonly repository: string | null },
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (facts.cwd !== null && existsSync(facts.cwd)) {
+    try {
+      if (statSync(facts.cwd).isDirectory()) return facts.cwd;
+    } catch { /* fall through to registered repos */ }
+  }
+  if (facts.repository === null) return null;
+  const repos = readRegisteredRepoHarnessRepos({ env });
+  for (const repo of repos) {
+    if (basename(repo.path) === facts.repository) return repo.path;
+  }
+  if (/^[1-9][0-9]*$/u.test(facts.repository)) {
+    for (const repo of repos) {
+      let repoId = registeredRepoIdCache.get(repo.path);
+      if (repoId === undefined) {
+        try {
+          const resolved = readLocalRepositoryId(
+            { repo_root: repo.path, timeout_ms: BLOCKED_CLASSIFY_TIMEOUT_MS },
+            url => githubRemoteRepository(url) !== null,
+          );
+          repoId = resolved === null ? null : String(resolved);
+        } catch {
+          repoId = null;
+        }
+        registeredRepoIdCache.set(repo.path, repoId);
+      }
+      if (repoId === facts.repository) return repo.path;
+    }
+  }
+  return null;
+}
+
+function extractLabelNames(rawLabels: unknown): string[] {
+  if (!Array.isArray(rawLabels)) return [];
+  const names: string[] = [];
+  for (const entry of rawLabels) {
+    if (typeof entry === 'string') names.push(entry);
+    else if (isRecord(entry) && typeof entry.name === 'string') names.push(entry.name);
+  }
+  return names;
+}
+
+function defaultReadPullRequestMetadata(
+  repoRoot: string,
+  prNumber: number,
+  ports: BlockedTurnBoardClassifyPorts,
+): { readonly head_sha: string | null; readonly files: readonly string[] | null; readonly labels: readonly string[] } | null {
+  const ghInput = { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner };
+  const pr = readGhJson(ghInput, ['api', '--hostname', 'github.com', `repos/{owner}/{repo}/pulls/${prNumber}`]);
+  if (!isRecord(pr)) return null;
+  const head = isRecord(pr.head) && typeof pr.head.sha === 'string' ? pr.head.sha : null;
+  const labels = extractLabelNames(pr.labels);
+  const changedFilesCount = typeof pr.changed_files === 'number' ? pr.changed_files : null;
+  const filePages = readGhJson(ghInput, ['api', '--hostname', 'github.com', '--paginate', '--slurp', `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=100`]);
+  let files: string[] | null = null;
+  if (Array.isArray(filePages) && filePages.every(Array.isArray)) {
+    const paths = new Set<string>();
+    const entries = filePages.flat();
+    for (const entry of entries) {
+      if (!isRecord(entry)) continue;
+      if (typeof entry.filename === 'string' && entry.filename !== '') paths.add(entry.filename);
+      if (typeof entry.previous_filename === 'string' && entry.previous_filename !== '') paths.add(entry.previous_filename);
+    }
+    if (changedFilesCount === null || entries.length >= changedFilesCount) {
+      files = [...paths];
+    }
+  }
+  return { head_sha: head, files, labels };
+}
+
+function defaultReadIssueLabels(
+  repoRoot: string,
+  issueNumber: number,
+  ports: BlockedTurnBoardClassifyPorts,
+): readonly string[] {
+  const ghInput = { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner };
+  const issue = readGhJson(ghInput, ['api', '--hostname', 'github.com', `repos/{owner}/{repo}/issues/${issueNumber}`]);
+  return isRecord(issue) ? extractLabelNames(issue.labels) : [];
+}
+
+/**
+ * Board-derived park / I1-I2 classifier for `agent.blocked` turns in `rh herdr notify relay` (#3819).
+ * Reads real GitHub park holds, `touches:credentials` labels, and PR changed paths from the terminal's
+ * `repo-harness.pr`, `repo-harness.issue`, `repo-harness.parent`, or numeric `repo-harness.task` labels.
+ * Fails closed to `null` (Bot webhook only) when no board item is bound or GitHub cannot be read.
+ */
+export function classifyBlockedTurnFromBoard(
+  facts: {
+    readonly terminal: string;
+    readonly cwd: string | null;
+    readonly repository: string | null;
+    readonly task: string | undefined;
+    readonly labels: Readonly<Record<string, string | undefined>>;
+    readonly blocked_kind: string | null;
+  },
+  ports: BlockedTurnBoardClassifyPorts = {},
+): BlockedBoardContextV1 | null {
+  const prNumber = positiveInteger(facts.labels['repo-harness.pr']);
+  const issueNumber = positiveInteger(facts.labels['repo-harness.issue']) ?? positiveInteger(facts.task);
+  const parentNumber = positiveInteger(facts.labels['repo-harness.parent']);
+  if (prNumber === null && issueNumber === null && parentNumber === null) return null;
+
+  const env = ports.env ?? process.env;
+  const repoRoot = ports.resolve_repo_root
+    ? ports.resolve_repo_root({ cwd: facts.cwd, repository: facts.repository })
+    : resolveRepoRootForBlockedTerminal({ cwd: facts.cwd, repository: facts.repository }, env);
+  if (repoRoot === null) return null;
+
+  const readComments = (number: number): BoardCommentPageV1 | null => {
+    try {
+      return ports.read_comments
+        ? ports.read_comments(repoRoot, number)
+        : readIssueComments(
+            { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner },
+            '{owner}/{repo}',
+            number,
+          );
+    } catch {
+      return null;
+    }
+  };
+
+  let prHold = null;
+  let prFiles: readonly string[] | null | undefined = undefined;
+  let prLabels: readonly string[] | undefined = undefined;
+  if (prNumber !== null) {
+    let meta: { readonly head_sha: string | null; readonly files: readonly string[] | null; readonly labels: readonly string[] } | null = null;
+    try {
+      meta = ports.read_pr ? ports.read_pr(repoRoot, prNumber) : defaultReadPullRequestMetadata(repoRoot, prNumber, ports);
+    } catch {
+      meta = null;
+    }
+    if (meta !== null) {
+      prFiles = meta.files;
+      prLabels = meta.labels;
+    }
+    const prComments = readComments(prNumber);
+    if (prComments !== null) prHold = readMergeHold(prComments, false, meta?.head_sha ?? null);
+  }
+
+  let issueHold = null;
+  let issueLabels: readonly string[] | undefined = undefined;
+  if (issueNumber !== null) {
+    const issueComments = readComments(issueNumber);
+    if (issueComments !== null) issueHold = readMergeHold(issueComments, false);
+    try {
+      issueLabels = ports.read_issue_labels ? ports.read_issue_labels(repoRoot, issueNumber) : defaultReadIssueLabels(repoRoot, issueNumber, ports);
+    } catch {
+      issueLabels = undefined;
+    }
+  }
+
+  let parentHold = null;
+  if (parentNumber !== null) {
+    const parentComments = readComments(parentNumber);
+    if (parentComments !== null) parentHold = readMergeHold(parentComments, true);
+  }
+
+  return classifyBoardBlockedContext({
+    pr_hold: prHold,
+    pr_files: prFiles,
+    pr_labels: prLabels,
+    issue_hold: issueHold,
+    issue_labels: issueLabels,
+    parent_hold: parentHold,
+    issue_number: issueNumber,
+  });
 }
 
 export function formatOwnerDigestResultText(result: OwnerDigestResultV1): string {

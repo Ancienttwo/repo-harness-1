@@ -24,6 +24,14 @@ export interface MergeHoldCommentFieldsV1 {
   readonly park?: AutopilotParkCategory | null;
   /** The stop decision, or the one-line owner decision needed when parked. */
   readonly reason: string;
+  /** Optional one-line recommendation for owner inbox projection. */
+  readonly recommendation?: string | null;
+  /** Optional default action (allowed only on `owner_question` parks). */
+  readonly default_action?: string | null;
+  /** Optional explicit ISO-8601 deadline (allowed only on `owner_question` parks). */
+  readonly deadline?: string | null;
+  /** Optional relative duration (`24h`, `7d`, etc.; allowed only on `owner_question` parks). */
+  readonly after?: string | null;
 }
 
 /** The fields of one `merge hold released` comment. `rh board post release` renders them. */
@@ -54,13 +62,17 @@ function uniqueField(lines: readonly string[], name: string): { readonly present
   return { present: true, value: trimmed === '' ? null : trimmed };
 }
 
-/** One `merge hold` comment: the header, optional `Issues:`, optional park lines, then the reason. */
+/** One `merge hold` comment: the header, optional `Issues:`, optional park lines, the reason, and optional owner inbox metadata. */
 export function renderMergeHoldComment(fields: MergeHoldCommentFieldsV1): string {
   return [
     MERGE_HOLD_HEADER,
     ...(fields.issues === null ? [] : [`Issues: ${fields.issues.map(issue => `#${issue}`).join(' ')}`]),
     ...(fields.park != null ? [`Category: ${fields.park}`, 'Non-blocking: true'] : []),
     `Reason: ${fields.reason}`,
+    ...(fields.recommendation != null ? [`Recommendation: ${fields.recommendation}`] : []),
+    ...(fields.default_action != null ? [`Default: ${fields.default_action}`] : []),
+    ...(fields.deadline != null ? [`Deadline: ${fields.deadline}`] : []),
+    ...(fields.after != null ? [`After: ${fields.after}`] : []),
   ].join('\n');
 }
 

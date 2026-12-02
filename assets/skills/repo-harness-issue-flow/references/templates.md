@@ -207,23 +207,25 @@ template only. Do not wrap the posted comment in a fence: its first line is
 the header. A fence that the template itself requires in the body, such as
 the plan block's JSON, stays.
 
-Seven kinds have a command that writes them: `plan`, `advisor-plan`,
+Eight kinds have a command that writes them: `plan`, `advisor-plan`,
 `decision`, `merge hold`, `merge hold released`, `acceptance disposition`,
-and `boundary question`. Post them with `rh board post` and keep the
-templates below as the field reference:
+`boundary question`, and `release set go`. Post them with `rh board post` and
+keep the templates below as the field reference:
 
 ```bash
-rh board post <plan|advisor-plan|decision|hold|release|disposition|question> --target <issue-or-pr-number> --fields-file <path> [--dry-run] [--json]
+rh board post <plan|advisor-plan|decision|hold|release|disposition|question|release-set-go> --target <issue-or-pr-number> --fields-file <path> [--dry-run] [--json]
 ```
 
 `--fields-file` holds one JSON object. Its keys are the field names of the
 matching template, in lower snake case (`coordinator`, `baseline`,
 `supersedes`, `summary`, `bundle_audit`, `merge_strategy`, `source_verified`,
-`issues`, `park`, `category`, `reason`, `record`, `subject`, `findings`, `re`,
+`issues`, `park`, `category`, `reason`, `recommendation`, `default`, `deadline`,
+`after`, `record`, `subject`, `findings`, `re`,
 `decision`, `why`, `applies_to`, `to`, `claim`, `blocker`, `evidence`,
 `options`, `holding`); `plan` and `advisor-plan` also take `block`, the
 matching JSON block object. `assertBoardPostSeat` restricts
-`REPO_HARNESS_SEAT=advisor` to `advisor-plan`, `decision`, and `hold` only when
+`REPO_HARNESS_SEAT=advisor` to `advisor-plan`, `decision`, `hold`, and
+`release-set-go` only when
 `REPO_HARNESS_SEAT_TOOLS` includes `gh`; `plan`, `release`, `disposition`,
 `question`, or any `rh board post` from `advisor` without `gh`, fails closed
 with `board_write_seat_refused`. The command
@@ -586,14 +588,33 @@ Reason: <the stop decision, and who made it>
 
 2. **Non-blocking auto-pilot park on one PR or issue** (`park`:
    `high_security_uncertain`, `deployment_request`, or `owner_question`, plus
-   `reason`; or CLI shorthand `--park <category> --reason "<text>"`; never sets
-   `Issues:`):
+   `reason`, optional `recommendation`, and on `owner_question` only optional
+   `default` plus `deadline` or `after`; or CLI shorthand
+   `--park <category> --reason "<text>" [--recommendation "<text>"] [--default "<text>"] [--deadline <iso> | --after <duration>]`;
+   never sets `Issues:`):
 
 ```text
 repo-harness merge hold
-Category: high_security_uncertain
+Category: owner_question
 Non-blocking: true
-Reason: <the stop decision, and who made it>
+Reason: <the one-line decision needed>
+Recommendation: <optional recommended choice>
+Default: <optional default action; owner_question only>
+Deadline: <optional ISO-8601 UTC timestamp; or After: <duration>; owner_question only>
+```
+
+### release set go (on the parent, an open issue, or an open PR)
+
+Post with `rh board post release-set-go --target <n> --reason "<text>" [--recommendation "<text>"] [--deadline <iso> | --after <duration>]`
+(or `--fields-file`). Never carries a `Default:` action. Closed only by a
+strictly newer write-access `repo-harness decision` whose `Re:` names its
+comment URL.
+
+```text
+repo-harness release set go
+Reason: <the release-set GO question for the owner>
+Recommendation: <optional recommendation>
+Deadline: <optional ISO-8601 UTC timestamp; or After: <duration>>
 ```
 
 `Issues:` is for the parent only; without it, the hold covers every item of the

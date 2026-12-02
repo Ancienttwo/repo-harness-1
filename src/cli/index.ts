@@ -570,15 +570,32 @@ export function buildProgram(): Command {
   program.addCommand(buildRunCommand());
   program.addCommand(buildVerifyCommand());
   program.addCommand(buildStateCommand());
-  program.addCommand(buildPublicationCommand());
+  const peerRuntimeNotify = pluginSelected(recordedSelection, 'peer-runtime')
+    ? async (
+        env: NodeJS.ProcessEnv,
+        event: {
+          readonly repository: string | null;
+          readonly kind: string;
+          readonly data: Record<string, unknown>;
+          readonly text: string;
+          readonly skip_channels?: readonly ('webhook' | 'slack' | 'discord' | 'telegram')[];
+        },
+      ) => (await import('../effects/terminal/notify-relay')).postNotifyEventDetailed(env, event)
+    : undefined;
+  program.addCommand(buildPublicationCommand(peerRuntimeNotify));
   program.addCommand(buildAutopilotCommand());
   program.addCommand(buildOwnerCommand({
     host: boardHostPorts(),
-    notify: pluginSelected(recordedSelection, 'peer-runtime')
-      ? async (env, event) => (await import('../effects/terminal/notify-relay')).postNotifyEvent(env, event)
-      : undefined,
+    notify: peerRuntimeNotify,
   }));
-  program.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts({ startTimeoutMs: ADVISOR_TIMER_START_TIMEOUT_MS })));
+  program.addCommand(buildBoardCommand(
+    boardHostPorts(),
+    attentionHostPorts(),
+    advisorTimerHostPorts({ startTimeoutMs: ADVISOR_TIMER_START_TIMEOUT_MS }),
+    undefined,
+    undefined,
+    peerRuntimeNotify,
+  ));
   program.addCommand(buildFleetCommand());
   program.addCommand(buildBotsCommand());
   const operator = buildOperatorCommand(loadReviewRunner);

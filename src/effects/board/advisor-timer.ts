@@ -735,12 +735,27 @@ export interface AdvisorTimerCycleInput {
   readonly refresh_ms?: number;
   readonly now?: () => Date;
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Optional scheduled owner-inbox digest hook (`09:00` / `18:00` local slots; non-fatal on transient errors). */
+  readonly run_owner_digest?: (now: Date) => Promise<unknown> | unknown;
   /** Optional `hcEvents` subscriber for tests; defaults to `hcEvents` when `sleep` is omitted. */
   readonly subscribeEvents?: AdvisorTimerEventSubscriber;
   /** Reconnect delay (ms) after an `hcEvents` stream closes or errors. */
   readonly reconnect_ms?: number;
   /** Optional abort signal that tears down any persistent `hcEvents` hub for this ticker. */
   readonly signal?: AbortSignal;
+}
+
+async function runScheduledOwnerDigest(input: AdvisorTimerCycleInput, at: Date): Promise<void> {
+  if (input.run_owner_digest === undefined) return;
+  try {
+    await input.run_owner_digest(at);
+  } catch (error) {
+    process.stderr.write(`${JSON.stringify({
+      ok: false,
+      warning: 'owner_digest_failed',
+      message: error instanceof Error ? error.message : String(error),
+    })}\n`);
+  }
 }
 
 /**
@@ -773,6 +788,7 @@ export async function runAdvisorTimerCycle(input: AdvisorTimerCycleInput): Promi
     }
     throw new AdvisorTimerError(result.detail ?? 'advisor timer repository label does not match checkout repository');
   }
+  await runScheduledOwnerDigest(input, started);
   const completedMs = now().getTime();
   const refreshAt = completedMs + refreshMs;
   const dueAt = result.next_due_ms !== null && result.next_due_ms > 0

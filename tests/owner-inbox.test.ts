@@ -2,13 +2,19 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Command } from 'commander';
+import { assertBotEvent } from '../assets/herdr/github-events/bot-event.mjs';
 import { buildOwnerCommand, type OwnerCommandPorts } from '../src/cli/commands/autopilot';
+import { buildBoardCommand } from '../src/cli/commands/board';
+import { buildPublicationCommand } from '../src/cli/commands/publication';
 import { buildProgram } from '../src/cli/index';
+import type { AttentionHostPortsV1 } from '../src/core/board/attention-delivery';
 import { BOARD_PROTOCOL, type BoardHostPortsV1, type BoardItemV1, type BoardPullRequestV1, type BoardV1 } from '../src/core/board/board';
 import { readMergeHold } from '../src/core/board/merge';
 import {
+  ATTENTION_FINDING_EVENT_KIND,
   DECISION_HEADER,
   DEFAULT_OWNER_DIGEST_TIMES,
+  MERGE_OUTCOME_UNKNOWN_EVENT_KIND,
   OWNER_INBOX_KIND,
   OWNER_INBOX_PROTOCOL,
   OwnerInboxError,
@@ -16,20 +22,30 @@ import {
   dueDigestSlot,
   formatOwnerInboxDigest,
   parseDigestTimes,
+  parseIsoDeadline,
   parseOwnerInboxCommentFields,
   projectOwnerInbox,
   shouldNotifyHumanChannel,
+  splitHumanChannelText,
   type OwnerInboxV1,
 } from '../src/core/board/owner-inbox';
 import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL, type BoardParentsV1 } from '../src/core/board/parents';
 import type { BoardCommentPageV1, BoardCommentV1 } from '../src/core/board/source';
+import { runAdvisorTimerCycle } from '../src/effects/board/advisor-timer';
+import { runAttentionWindow } from '../src/effects/board/attention-watch';
+import * as boardMergeModule from '../src/effects/board/merge';
+import * as pubMergeModule from '../src/effects/publication/merge-executor';
 import {
+  classifyBlockedTurnFromBoard,
   collectOwnerInbox,
+  createScheduledOwnerDigestRunner,
   ownerDigestStatePath,
   readOwnerDigestState,
   runOwnerInboxDigest,
   type OwnerDigestNotify,
+  type OwnerNotifyDeliveryV1,
 } from '../src/effects/board/owner-inbox';
+import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../src/effects/terminal/herdr-core';
 import { commitAll, initGitRepo, tmpWorkspace } from './helpers/repo-fixture';
 
 const REPO = 'aimpact-inc/repo-harness';
@@ -362,13 +378,20 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(() => parseDigestTimes('25:00,18:00')).toThrow(OwnerInboxError);
   });
 
-  test('empty inbox sends nothing and writes no digest state; non-empty digest sends once per due slot', async () => {
+  test('empty inbox sends nothing and writes no digest state; non-empty digest sends once per due slot with actionable webhook data', async () => {
     const repoRoot = createTempGitRepo();
     const stateFile = ownerDigestStatePath(repoRoot);
-    const sentEvents: Array<{ readonly kind: string; readonly repository: string | null; readonly text: string; readonly data: Record<string, unknown> }> = [];
+    const sentEvents: Array<{
+      readonly kind: string;
+      readonly repository: string | null;
+      readonly text: string;
+      readonly data: Record<string, unknown>;
+      readonly skip_channels?: readonly string[];
+    }> = [];
+    const okDelivery: OwnerNotifyDeliveryV1 = { status: 'sent', succeeded_channels: ['webhook', 'slack'], failed_channels: [] };
     const notify: OwnerDigestNotify = async (_env, event) => {
       sentEvents.push(event);
-      return 'sent';
+      return okDelivery;
     };
     const morning = new Date(2026, 11, 3, 9, 5, 0);
     const evening = new Date(2026, 11, 3, 18, 5, 0);
@@ -386,6 +409,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       at: morning,
+      real_now: () => morning,
       notify,
       collect_inbox: () => emptyInbox,
     });
@@ -404,7 +428,7 @@ describe('owner digest scheduling and empty suppression', () => {
         question: 'Approve v0.39.0 release.',
         recommendation: 'Publish v0.39.0.',
         default_action: null,
-        deadline: null,
+        deadline: '2026-12-05T12:00:00.000Z',
         url: `https://github.com/${REPO}/pull/201#issuecomment-2001`,
         created_at: '2026-12-03T00:00:00.000Z',
       }],
@@ -414,6 +438,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       at: morning,
+      real_now: () => morning,
       dry_run: true,
       notify,
       collect_inbox: () => nonEmptyInbox,
@@ -427,6 +452,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       at: morning,
+      real_now: () => morning,
       notify,
       collect_inbox: () => nonEmptyInbox,
     });
@@ -435,13 +461,28 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(sentEvents).toHaveLength(1);
     expect(sentEvents[0]!.kind).toBe('owner.digest');
     expect(sentEvents[0]!.repository).toBe('repo-harness');
+    expect(sentEvents[0]!.data.text).toContain('Approve v0.39.0 release.');
+    expect(sentEvents[0]!.data.items).toEqual([{
+      parent: 3800,
+      target_kind: 'pull_request',
+      target_number: 201,
+      category: 'deployment_request',
+      question: 'Approve v0.39.0 release.',
+      recommendation: 'Publish v0.39.0.',
+      default_action: null,
+      deadline: '2026-12-05T12:00:00.000Z',
+      url: `https://github.com/${REPO}/pull/201#issuecomment-2001`,
+      created_at: '2026-12-03T00:00:00.000Z',
+    }]);
     expect(readOwnerDigestState(repoRoot).state.last_sent_slot).toBe('2026-12-03@09:00');
 
     // Same slot does not double-send.
+    const midday = new Date(2026, 11, 3, 12, 0, 0);
     const repeatSameSlot = await runOwnerInboxDigest({
       repo_root: repoRoot,
       host: unusedHost,
-      at: new Date(2026, 11, 3, 12, 0, 0),
+      at: midday,
+      real_now: () => midday,
       notify,
       collect_inbox: () => nonEmptyInbox,
     });
@@ -453,6 +494,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       at: evening,
+      real_now: () => evening,
       notify,
       collect_inbox: () => nonEmptyInbox,
     });
@@ -468,6 +510,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       at: evening,
+      real_now: () => evening,
       notify,
       collect_inbox: () => nonEmptyInbox,
     })).rejects.toThrow(OwnerInboxError);
@@ -477,6 +520,7 @@ describe('owner digest scheduling and empty suppression', () => {
     const localMorningIso = new Date(2026, 11, 3, 8, 35, 0).toISOString();
     const cliDryRun = await runOwnerCli(['owner', 'digest', '--times', '08:30,20:15', '--now', localMorningIso, '--dry-run', '--json'], {
       cwd: () => repoRoot,
+      now: () => morning,
       host: unusedHost,
       notify,
       collectInbox: () => nonEmptyInbox,
@@ -485,36 +529,487 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(JSON.parse(cliDryRun.stdout)).toMatchObject({ outcome: 'dry_run', slot: '2026-12-03@08:30', times: ['08:30', '20:15'], item_count: 1 });
     expect(existsSync(stateFile)).toBe(false);
 
+    // Live future local date --now is refused before mutating state; --dry-run allows previewing future dates.
+    const tomorrowIso = new Date(2026, 11, 4, 9, 5, 0).toISOString();
+    const cliFutureLive = await runOwnerCli(['owner', 'digest', '--now', tomorrowIso, '--json'], {
+      cwd: () => repoRoot,
+      now: () => morning,
+      host: unusedHost,
+      notify,
+      collectInbox: () => nonEmptyInbox,
+    });
+    expect(cliFutureLive.exitCode).toBe(2);
+    expect(JSON.parse(cliFutureLive.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
+    expect(sentEvents).toHaveLength(2);
+    expect(existsSync(stateFile)).toBe(false);
+
+    const cliFutureDry = await runOwnerCli(['owner', 'digest', '--now', tomorrowIso, '--dry-run', '--json'], {
+      cwd: () => repoRoot,
+      now: () => morning,
+      host: unusedHost,
+      notify,
+      collectInbox: () => nonEmptyInbox,
+    });
+    expect(cliFutureDry.exitCode, cliFutureDry.stderr).toBe(0);
+    expect(JSON.parse(cliFutureDry.stdout)).toMatchObject({ outcome: 'dry_run', slot: '2026-12-04@09:00' });
+    expect(existsSync(stateFile)).toBe(false);
+
     const cliInvalid = await runOwnerCli(['owner', 'digest', '--times', '99:00'], { cwd: () => repoRoot, host: unusedHost });
     expect(cliInvalid.exitCode).toBe(2);
     expect(JSON.parse(cliInvalid.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
   });
+
+  test('partial channel failure persists succeeded channels without advancing last_sent_slot and skips them on retry', async () => {
+    const repoRoot = createTempGitRepo();
+    const stateFile = ownerDigestStatePath(repoRoot);
+    const morning = new Date(2026, 11, 3, 9, 10, 0);
+    const inbox: OwnerInboxV1 = {
+      protocol: OWNER_INBOX_PROTOCOL,
+      kind: OWNER_INBOX_KIND,
+      observed_at: morning.toISOString(),
+      repository: REPO,
+      parents: [3800],
+      items: [{
+        parent: 3800,
+        target_kind: 'issue',
+        target_number: 101,
+        category: 'owner_question',
+        question: 'Keep digest retry state?',
+        recommendation: 'Yes.',
+        default_action: null,
+        deadline: null,
+        url: `https://github.com/${REPO}/issues/101#issuecomment-1001`,
+        created_at: '2026-12-03T00:00:00.000Z',
+      }],
+    };
+    const seenSkips: Array<readonly string[] | undefined> = [];
+    let attempt = 0;
+    const notify: OwnerDigestNotify = async (_env, event) => {
+      seenSkips.push(event.skip_channels);
+      attempt += 1;
+      if (attempt === 1) {
+        return { status: 'failed', succeeded_channels: ['webhook', 'slack'], failed_channels: ['telegram'] };
+      }
+      return { status: 'sent', succeeded_channels: ['telegram'], failed_channels: [] };
+    };
+
+    const first = await runOwnerInboxDigest({
+      repo_root: repoRoot,
+      host: unusedHost,
+      at: morning,
+      real_now: () => morning,
+      notify,
+      collect_inbox: () => inbox,
+    });
+    expect(first.outcome).toBe('failed');
+    expect(first.last_sent_slot).toBeNull();
+    expect(readOwnerDigestState(repoRoot).state).toEqual({
+      protocol: 1,
+      last_sent_slot: null,
+      last_sent_at: null,
+      pending_slot: { slot: '2026-12-03@09:00', sent_channels: ['webhook', 'slack'] },
+    });
+
+    const retry = await runOwnerInboxDigest({
+      repo_root: repoRoot,
+      host: unusedHost,
+      at: new Date(2026, 11, 3, 9, 15, 0),
+      real_now: () => morning,
+      notify,
+      collect_inbox: () => inbox,
+    });
+    expect(retry.outcome).toBe('sent');
+    expect(retry.last_sent_slot).toBe('2026-12-03@09:00');
+    expect(seenSkips).toEqual([undefined, ['webhook', 'slack']]);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual({
+      protocol: 1,
+      last_sent_slot: '2026-12-03@09:00',
+      last_sent_at: new Date(2026, 11, 3, 9, 15, 0).toISOString(),
+    });
+  });
+
+  test('resident advisor-timer cycle runs scheduled owner digests at 09:00 and 18:00 without polling non-due or empty slots', async () => {
+    const repoRoot = createTempGitRepo();
+    const logPath = join(repoRoot, 'advisor-timer.jsonl');
+    let inboxReads = 0;
+    const sentSlots: string[] = [];
+    let hasItems = false;
+    const makeInbox = (at: Date): OwnerInboxV1 => {
+      inboxReads += 1;
+      return {
+        protocol: OWNER_INBOX_PROTOCOL,
+        kind: OWNER_INBOX_KIND,
+        observed_at: at.toISOString(),
+        repository: REPO,
+        parents: [3800],
+        items: hasItems ? [{
+          parent: 3800,
+          target_kind: 'parent',
+          target_number: 3800,
+          category: 'release_set_go',
+          question: 'Approve v0.39.0 release set.',
+          recommendation: 'Ship v0.39.0.',
+          default_action: null,
+          deadline: null,
+          url: `https://github.com/${REPO}/issues/3800#issuecomment-5001`,
+          created_at: at.toISOString(),
+        }] : [],
+      };
+    };
+    const runOwnerDigest = createScheduledOwnerDigestRunner({
+      repo_root: repoRoot,
+      host: unusedHost,
+      collect_inbox: () => makeInbox(currentNow),
+      notify: async (_env, event) => {
+        sentSlots.push(String(event.data.slot));
+        return { status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] };
+      },
+    });
+    let currentNow = new Date(2026, 11, 3, 8, 30, 0);
+    const noopTick = async () => ({ outcome: 'skipped' as const, terminal: null, reason: 'not_due', detail: null, next_due_ms: 60_000 });
+    const runCycle = () => runAdvisorTimerCycle({
+      repository_id: 1,
+      tick: noopTick,
+      log_path: logPath,
+      now: () => currentNow,
+      sleep: async () => {},
+      run_owner_digest: runOwnerDigest,
+    });
+
+    // Before 09:00: zero inbox reads, zero sends.
+    await runCycle();
+    expect(inboxReads).toBe(0);
+    expect(sentSlots).toEqual([]);
+
+    // At 09:00 with empty inbox: reads once, sends nothing, writes no state, does not re-poll on 09:01.
+    currentNow = new Date(2026, 11, 3, 9, 0, 0);
+    await runCycle();
+    currentNow = new Date(2026, 11, 3, 9, 1, 0);
+    await runCycle();
+    expect(inboxReads).toBe(1);
+    expect(sentSlots).toEqual([]);
+    expect(existsSync(ownerDigestStatePath(repoRoot))).toBe(false);
+
+    // At 18:00 with open item: sends once and stamps state; 18:01 skips without reading inbox.
+    hasItems = true;
+    currentNow = new Date(2026, 11, 3, 18, 0, 0);
+    await runCycle();
+    currentNow = new Date(2026, 11, 3, 18, 1, 0);
+    await runCycle();
+    expect(inboxReads).toBe(2);
+    expect(sentSlots).toEqual(['2026-12-03@18:00']);
+    expect(readOwnerDigestState(repoRoot).state.last_sent_slot).toBe('2026-12-03@18:00');
+  });
+
+  test('collectOwnerInbox reads release-set GO records on open child issues and open PRs without a merge hold', () => {
+    const observedAt = '2026-12-03T01:00:00.000Z';
+    const childComments = page([
+      comment(105, 5001, '2026-12-02T14:00:00.000Z', `${RELEASE_SET_GO_HEADER}\nReason: Ship issue #105 in v0.39.0.`),
+    ]);
+    const prComments = page([
+      comment(205, 5002, '2026-12-02T15:00:00.000Z', `${RELEASE_SET_GO_HEADER}\nReason: Ship PR #205 in v0.39.0.\nRecommendation: Include PR #205.`, 'OWNER', 'pull'),
+    ]);
+    const board = makeBoard({
+      parent: 3800,
+      observedAt,
+      parentComments: page([]),
+      items: [makeItem(105, page([]))], // merge_hold.status === 'none'
+      pullRequests: [makePr(205, page([]))], // merge_hold.status === 'none'
+    });
+    const commentsByNumber = new Map<number, BoardCommentPageV1>([
+      [3800, page([])],
+      [105, childComments],
+      [205, prComments],
+    ]);
+    const inbox = collectOwnerInbox({
+      repo_root: createTempGitRepo(),
+      host: unusedHost,
+      now: () => new Date(observedAt),
+      collect_parents: () => ({
+        protocol: BOARD_PARENTS_PROTOCOL,
+        kind: BOARD_PARENTS_KIND,
+        observed_at: observedAt,
+        repository: REPO,
+        parents: [{ number: 3800, title: 'Parent #3800', url: `https://github.com/${REPO}/issues/3800`, updated_at: observedAt, sub_issues: { total: 1, completed: 0 } }],
+      }),
+      collect_board: () => board,
+      read_comments: (_repo, number) => commentsByNumber.get(number) ?? page([]),
+    });
+    expect(inbox.items.map(item => [item.target_kind, item.target_number, item.category, item.question])).toEqual([
+      ['issue', 105, 'release_set_go', 'Ship issue #105 in v0.39.0.'],
+      ['pull_request', 205, 'release_set_go', 'Ship PR #205 in v0.39.0.'],
+    ]);
+  });
 });
 
-describe('human-channel immediate push gating', () => {
-  test('allows immediate push only for new P0, new P1 on I1/I2, merge_outcome_unknown, and owner-park/I1-I2 agent.blocked', () => {
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P0', is_new: true })).toBe(true);
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P0', is_new: false })).toBe(false);
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P1', is_new: true, touches_i1_or_i2: true })).toBe(true);
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P1', is_new: true, touches_i1_or_i2: false })).toBe(false);
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P2', is_new: true })).toBe(false);
-    expect(shouldNotifyHumanChannel({ kind: 'attention_finding', priority: 'P3', is_new: true })).toBe(false);
-    expect(shouldNotifyHumanChannel({ kind: 'merge_outcome_unknown' })).toBe(true);
+describe('human-channel immediate push gating and urgent producers', () => {
+  test('allows immediate push only for new P0, new P1 on I1/I2, merge.outcome_unknown, and owner-park/I1-I2 agent.blocked', () => {
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P0', is_new: true })).toBe(true);
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P0', is_new: false })).toBe(false);
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P1', is_new: true, touches_i1_or_i2: true })).toBe(true);
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P1', is_new: true, touches_i1_or_i2: false })).toBe(false);
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P2', is_new: true })).toBe(false);
+    expect(shouldNotifyHumanChannel({ kind: ATTENTION_FINDING_EVENT_KIND, priority: 'P3', is_new: true })).toBe(false);
+    expect(shouldNotifyHumanChannel({ kind: MERGE_OUTCOME_UNKNOWN_EVENT_KIND })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'permission' })).toBe(false);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'question' })).toBe(false);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: null })).toBe(false);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'high_security_uncertain' })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'deployment_request' })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'owner_question' })).toBe(true);
+    expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'permission', owner_park_category: 'owner_question' })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'i1' })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'permission', touches_i1_or_i2: true })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'owner.digest', item_count: 0 })).toBe(false);
     expect(shouldNotifyHumanChannel({ kind: 'owner.digest', item_count: 1 })).toBe(true);
   });
+
+  test('attention watcher notifies on new P0 and new I1/I2 P1 once while suppressing P2 and non-I1/I2 P1', async () => {
+    const dir = tmpWorkspace('rh-owner-attention-');
+    cleanupPaths.push(dir);
+    const logPath = join(dir, 'attention-1-3800.jsonl');
+    const observedAt = '2026-12-03T10:00:00.000Z';
+    const stuckSinceMs = Date.parse('2026-12-03T09:40:00.000Z');
+    const board: BoardV1 = {
+      ...makeBoard({
+        parent: 3800,
+        observedAt,
+        parentComments: page([]),
+        items: [{
+          ...makeItem(301, page([])),
+          labels: ['tier:medium', 'touches:credentials'],
+          tier: 'medium',
+          pull_requests: [401],
+        }],
+        pullRequests: [{
+          ...makePr(401, page([])),
+          closes: [301],
+          files: ['src/core/security/secret-guard.ts'],
+          tier: 'high',
+        }],
+      }),
+      execution: {
+        status: 'observed',
+        terminals: [{
+          address: 't9',
+          name: 'rh-w-301',
+          agent: 'codex',
+          state: 'live',
+          status: 'blocked',
+          status_kind: 'permission',
+          status_msg: null,
+          status_ms: stuckSinceMs,
+          turn: 1,
+          where: 'repo / #301',
+          branch: 'feat/301',
+          seat_status: 'observed',
+          seat: 'worker',
+          issue: 301,
+          pr: 401,
+        }],
+      },
+    };
+    const attentionHost: AttentionHostPortsV1 = {
+      ownTerminal: () => ({ status: 'failed', reason: 'hc_unavailable', detail: 'unused' }),
+      watchers: () => ({ status: 'observed', watchers: [] }),
+      startWatcher: () => ({ status: 'failed', reason: 'hc_unavailable', detail: 'unused' }),
+      send: () => ({ status: 'sent' }),
+      state: () => ({ status: 'observed', ended: false, state: 'blocked' }),
+      wait: () => ({ status: 'observed', ended: false, reason: 'timeout', state: 'blocked' }),
+    };
+    const notified: Array<{ readonly kind: string; readonly repository: string | null; readonly data: Record<string, unknown>; readonly text: string }> = [];
+    const notify: OwnerDigestNotify = async (_env, event) => {
+      notified.push(event);
+      return { status: 'sent', succeeded_channels: ['webhook', 'slack'], failed_channels: [] };
+    };
+
+    const sent1 = await runAttentionWindow({
+      parent: 3800,
+      repository_id: 1,
+      deliver: true,
+      log_path: logPath,
+      collect: () => board,
+      host: attentionHost,
+      notify,
+      now: () => new Date(observedAt),
+      sleep: async () => {},
+    });
+    expect(notified.map(event => [event.kind, event.data.rule, event.data.priority, event.data.touches_i1_or_i2])).toEqual([
+      [ATTENTION_FINDING_EVENT_KIND, 'A3', 'P0', true],
+      [ATTENTION_FINDING_EVENT_KIND, 'R5', 'P1', true],
+    ]);
+    for (const event of notified) {
+      expect(() => assertBotEvent({
+        protocol: 'repo-harness.bot-event/v1',
+        source: 'herdr',
+        repository: event.repository,
+        kind: event.kind,
+        ts: observedAt,
+        data: event.data,
+      })).not.toThrow();
+    }
+
+    // Second window with the same open findings does not re-notify.
+    await runAttentionWindow({
+      parent: 3800,
+      repository_id: 1,
+      deliver: true,
+      log_path: logPath,
+      sent: sent1,
+      collect: () => board,
+      host: attentionHost,
+      notify,
+      now: () => new Date(Date.parse(observedAt) + 60_000),
+      sleep: async () => {},
+    });
+    expect(notified).toHaveLength(2);
+  });
+
+  test('board merge and publication merge exit 5 emit valid dotted merge.outcome_unknown notify events', async () => {
+    const events: Array<{ readonly kind: string; readonly repository: string | null; readonly data: Record<string, unknown>; readonly text: string }> = [];
+    const notify: OwnerDigestNotify = async (_env, event) => {
+      events.push(event);
+      return { status: 'sent', succeeded_channels: ['webhook', 'slack'], failed_channels: [] };
+    };
+    const boardMergeSpy = spyOn(boardMergeModule, 'runBoardMerge').mockReturnValue({
+      repository: REPO,
+      decisions: [{ pr: 401, eligible: true }],
+      target: 401,
+      merge: { ok: false, exit_code: 5, error: 'merge_outcome_unknown', message: 'readback timed out' },
+      exit_code: 5,
+    });
+    const pubMergeSpy = spyOn(pubMergeModule, 'executePublicationMerge').mockReturnValue({
+      exit_code: 5,
+      document: { ok: false, exit_code: 5, error: 'merge_outcome_unknown', message: 'provider ambiguous' },
+    });
+    const outSpy = spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const prevExit = process.exitCode;
+    try {
+      const boardProgram = new Command().name('rh');
+      boardProgram.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts(), undefined, undefined, notify));
+      process.exitCode = 0;
+      await boardProgram.parseAsync(['board', '--parent', '3800', 'merge', '--pr', '401'], { from: 'user' });
+      expect(process.exitCode).toBe(5);
+
+      const pubProgram = new Command().name('rh');
+      pubProgram.addCommand(buildPublicationCommand(notify));
+      process.exitCode = 0;
+      await pubProgram.parseAsync([
+        'publication', 'merge',
+        '--repository', REPO, '--repository-id', '1', '--pr', '401', '--head', SHA, '--base', SHA, '--json',
+      ], { from: 'user' });
+      expect(process.exitCode).toBe(5);
+
+      expect(events.map(event => [event.kind, event.repository, event.data.pr])).toEqual([
+        [MERGE_OUTCOME_UNKNOWN_EVENT_KIND, 'repo-harness', 401],
+        [MERGE_OUTCOME_UNKNOWN_EVENT_KIND, 'repo-harness', 401],
+      ]);
+      for (const event of events) {
+        expect(() => assertBotEvent({
+          protocol: 'repo-harness.bot-event/v1',
+          source: 'herdr',
+          repository: event.repository,
+          kind: event.kind,
+          ts: '2026-12-03T10:00:00.000Z',
+          data: event.data,
+        })).not.toThrow();
+      }
+    } finally {
+      process.exitCode = prevExit;
+      outSpy.mockRestore();
+      boardMergeSpy.mockRestore();
+      pubMergeSpy.mockRestore();
+    }
+  });
+
+  test('classifyBlockedTurnFromBoard derives active park and I1/I2 context from board state and returns null for routine worker turns', () => {
+    const repoRoot = createTempGitRepo();
+    const parkComment = comment(501, 7001, '2026-12-03T01:00:00.000Z', 'repo-harness merge hold\nCategory: owner_question\nNon-blocking: true\nReason: Choose default.');
+    const parked = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't7',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: '501',
+        labels: { 'repo-harness.issue': '501' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([parkComment]),
+        read_issue_labels: () => ['tier:medium'],
+      },
+    );
+    expect(parked).toEqual({ owner_park_category: 'owner_question', touches_i1_or_i2: false });
+
+    const i1Pr = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't8',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '601' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([]),
+        read_pr: () => ({ head_sha: SHA, files: ['src/core/security/guard.ts'], labels: [] }),
+      },
+    );
+    expect(i1Pr).toEqual({ owner_park_category: 'high_security_uncertain', touches_i1_or_i2: true });
+
+    const routine = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't9',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: '502',
+        labels: { 'repo-harness.issue': '502' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([]),
+        read_issue_labels: () => ['tier:low'],
+      },
+    );
+    expect(routine).toBeNull();
+  });
+
+  test('splitHumanChannelText preserves every item URL and footer inside channel limits', () => {
+    const inbox: OwnerInboxV1 = {
+      protocol: OWNER_INBOX_PROTOCOL,
+      kind: OWNER_INBOX_KIND,
+      observed_at: '2026-12-03T09:00:00.000Z',
+      repository: REPO,
+      parents: [3800],
+      items: Array.from({ length: 18 }, (_, index) => ({
+        parent: 3800,
+        target_kind: 'issue' as const,
+        target_number: 100 + index,
+        category: 'owner_question' as const,
+        question: `Confirm owner decision #${index + 1} with context ${'x'.repeat(80)}.`,
+        recommendation: `Adopt option A for item #${index + 1}.`,
+        default_action: `Keep default for item #${index + 1}.`,
+        deadline: '2026-12-05T12:00:00.000Z',
+        url: `https://github.com/${REPO}/issues/${100 + index}#issuecomment-${9000 + index}`,
+        created_at: '2026-12-03T00:00:00.000Z',
+      })),
+    };
+    const digest = formatOwnerInboxDigest(inbox)!;
+    expect(digest.length).toBeGreaterThan(4096);
+    const discordChunks = splitHumanChannelText(digest, 2000);
+    expect(discordChunks.length).toBeGreaterThan(2);
+    expect(discordChunks.every(chunk => chunk.length > 0 && chunk.length <= 2000)).toBe(true);
+    const joined = discordChunks.join('\n');
+    expect(joined).toContain(`https://github.com/${REPO}/issues/117#issuecomment-9017`);
+    expect(joined).toContain('A GitHub comment or notify reply never starts an action.');
+  });
 });
 
-describe('negative authority invariant: GitHub comment answer starts no action', () => {
-  test('a GitHub comment answering an inbox park or release-set GO leaves both open and triggers zero mutations', () => {
+describe('negative authority invariant and deadline overflow safety', () => {
+  test('a GitHub comment answering an inbox park or release-set GO leaves both open and out-of-range deadlines stay null', () => {
     const observedAt = '2026-12-03T02:00:00.000Z';
     const parentComments = page([
       comment(3810, 4001, '2026-12-02T12:00:00.000Z', [
@@ -542,7 +1037,10 @@ describe('negative authority invariant: GitHub comment answer starts no action',
       ['deployment_request', `https://github.com/${REPO}/issues/3810#issuecomment-4001`],
       ['release_set_go', `https://github.com/${REPO}/issues/3810#issuecomment-4002`],
     ]);
-    // Verify invalid relative/absolute deadlines fail closed to null rather than synthesizing values.
+    // Invalid or overflowing relative/absolute deadlines fail closed to null rather than throwing RangeError.
     expect(parseOwnerInboxCommentFields('Reason: Decide\nDeadline: tomorrow\nAfter: 24h', '2026-12-02T12:00:00.000Z').deadline).toBeNull();
+    expect(parseOwnerInboxCommentFields('Reason: Decide\nAfter: 999999999999w', '2026-12-02T12:00:00.000Z').deadline).toBeNull();
+    expect(parseOwnerInboxCommentFields('Reason: Decide\nAfter: 14285714w', '2026-12-02T12:00:00.000Z').deadline).toBeNull();
+    expect(parseIsoDeadline('9999-99-99')).toBeNull();
   });
 });
