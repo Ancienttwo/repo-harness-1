@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'fs';
-import { basename } from 'path';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, realpathSync, writeFileSync } from 'fs';
+import { basename, relative } from 'path';
 import { isWaitingShellForeground } from '../../core/board/pi-seat-startup';
 import {
   RESET_SEATS, seatExitCommand, seatNoResetMessage, seatResetCommand, SEAT_RESET_RETRIES, handoffIdentity, seatResetClaimPath,
@@ -7,6 +7,7 @@ import {
   type InteractiveResetHost, type SeatLaunchModel, type SeatResetAction, type SeatResetIdentity,
 } from '../../core/board/seat-reset';
 import { seatHostId, type SeatRuntime } from '../../core/board/seats-settings';
+import { acquireExclusiveDirectoryLock, ExclusiveLockContentionError } from '../locking/exclusive-directory-lock';
 import { HerdrCoreError, RH_LABEL, hcGet, hcKeys, hcList, hcSend, hcWait, type HcLabels, type HcTerminal, type HcWaitResult, type HerdrCoreOptions } from '../terminal/herdr-core';
 import { readNotifyConfig } from '../terminal/notify-read';
 import {
@@ -25,7 +26,8 @@ export type SeatResetOutcome = 'nothing_sent' | 'rewrite_requested' | 'no_reset'
 export type SeatResetCode = 'handoff_path_invalid' | 'handoff_missing' | 'request_missing' | 'handoff_stale' | 'handoff_sha256_mismatch'
   | 'handoff_sections_missing' | 'already_claimed' | 'claim_failed' | 'caller_unknown' | 'requester_not_found' | 'requester_busy' | 'message_not_sent'
   | 'hc_failed' | 'requester_status_untracked' | 'requester_exited' | 'resume_not_sent' | 'request_invalid' | 'request_closed' | 'request_released'
-  | 'seat_reset_runtime_unsupported' | 'seat_reset_destination_unavailable' | 'seat_reset_runtime_changed' | 'seat_reset_session_unconfirmed';
+  | 'seat_reset_runtime_unsupported' | 'seat_reset_destination_unavailable' | 'seat_reset_runtime_changed' | 'seat_reset_session_unconfirmed'
+  | 'no_reset_log_failed';
 
 const RESET_FOREGROUNDS: Readonly<Record<InteractiveResetHost, string>> = { claude: 'claude', pi: 'pi', antigravity: 'agy' };
 
@@ -102,6 +104,8 @@ export interface SeatResetOptions extends HerdrCoreOptions {
   readonly timeouts?: SeatResetTimeouts;
   /** Posts one notice. Only the peer-runtime plugin supplies it; without it every failure records `not_configured`. */
   readonly notify?: SeatResetNotify;
+  /** Request timestamp supplied by the peer when declining a specific handoff. */
+  readonly expectedRequestedAt?: string;
 }
 
 type PreparedRelaunch = { readonly runtime: SeatRuntime; readonly host: InteractiveResetHost; readonly script: string } | { readonly problem: string };
@@ -124,9 +128,9 @@ const NOTICE_SETTLE_MS = 5_000;
  * out only after the new-session signal. A missing signal after `/clear` or `/new` types it again. A missing answer to
  * the prompt sends it again. After 3 retries in total the requester starts again from its seat argv in the same
  * terminal. Antigravity and a reset that changes the model or effort relaunch directly. A runtime change relaunches
- * only with destination startup evidence.
+ * only with destination startup evidence. A null digest records a release under the same request claim.
  */
-export async function runSeatReset(path: string, sha256: string, options: SeatResetOptions): Promise<SeatResetResult> {
+export async function runSeatReset(path: string, sha256: string | null, options: SeatResetOptions): Promise<SeatResetResult> {
   const identity = handoffIdentity(path);
   if (identity === null) throw new SeatResetError('handoff_path_invalid', 'nothing_sent', `${path} is not the handoff path of the orchestrator or advisor seat.`);
   const run = new SeatResetRun(identity, path, options);
@@ -194,43 +198,53 @@ class SeatResetRun {
     await Promise.race([Promise.allSettled(this.notices), new Promise(resolve => setTimeout(resolve, NOTICE_SETTLE_MS).unref())]);
   }
 
-  async reset(sha256: string): Promise<Omit<SeatResetResult, 'logErrors'>> {
-    mkdirSync(seatResetDirectory(this.identity), { recursive: true, mode: 0o700 });
-    let claimed: string | null = null;
+  private loadRequest(operation: 'reset' | 'release'): SeatRequest {
+    const request = readRequest(this.identity);
+    if (request !== null) return request;
+    const path = seatResetRequestPath(this.identity);
+    if (!existsSync(path)) throw this.refuse('request_missing', 'nothing_sent', `${path} is missing: the Stop hook did not ask for this reset.`);
+    // An old or damaged request cannot be acted on. The next Stop may write a valid request.
+    this.findRequester();
+    if (operation === 'release') throw this.refuse('request_invalid', 'nothing_sent', `${path} has no valid time or action.`);
+    throw this.release('request_invalid', `${path} has no valid time or action, so nothing was typed`);
+  }
+
+  async reset(sha256: string | null): Promise<Omit<SeatResetResult, 'logErrors'>> {
+    if (sha256 !== null) mkdirSync(seatResetDirectory(this.identity), { recursive: true, mode: 0o700 });
     try {
-      const requestPath = seatResetRequestPath(this.identity);
-      this.request = readRequest(this.identity);
-      if (this.request === null && !existsSync(requestPath)) {
-        throw this.refuse('request_missing', 'nothing_sent', `${requestPath} is missing: the Stop hook did not ask for this reset.`);
-      }
-      if (this.request === null) {
-        // An old request with a removed or missing action, or a damaged one: no action is invented. The Stop hook does
-        // not count it as open, so the next crossing writes a fresh request.
-        this.findRequester();
-        throw this.release('request_invalid', `${requestPath} has no valid time or action, so nothing was typed`);
-      }
-      // A claimed request gets no message at all, not even REWRITE or NO-RESET.
+      this.request = this.loadRequest(sha256 === null ? 'release' : 'reset');
       const claim = seatResetClaimPath(this.identity, this.request.requestedAt);
-      if (existsSync(claim)) throw this.alreadyClaimed();
+      if (sha256 !== null && existsSync(claim)) throw this.alreadyClaimed();
       this.findRequester();
-      this.requireResettableRequester(this.trackedRequester());
-      this.prompt = seatResumePrompt(this.identity, this.caller);
-      this.claim(claim);
-      claimed = claim;
-      this.checkHandoff(sha256);
-      const turn = this.wait();
-      return await this.resetAndResume(turn, sha256);
+      if (sha256 !== null) this.requireResettableRequester(this.trackedRequester());
+      const active = this.claim(`${claim}.active`);
+      try {
+        active.assertOwned();
+        if (sha256 === null) return this.recordRelease();
+        if (existsSync(claim)) throw this.alreadyClaimed();
+        this.prompt = seatResumePrompt(this.identity, this.caller);
+        this.checkHandoff(sha256);
+        const turn = this.wait();
+        return await this.resetAndResume(turn, sha256);
+      } finally {
+        active.release();
+      }
     } catch (error) {
       if (error instanceof SeatResetError) throw error;
       if (!this.attemptedKeys) throw this.refuse('hc_failed', 'nothing_sent', `Reset failed before the first typed command: ${sentence(error)}.`);
       throw this.refuse('resume_not_sent', 'uncertain', `${this.requester} may have been reset: ${sentence(error)}. Send the resume prompt by hand: ${this.prompt}`);
-    } finally {
-      if (claimed !== null && !this.attemptedKeys) {
-        try { unlinkSync(claimed); } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.logErrors.push(`Remove the unused claim ${claimed} before retrying: ${sentence(error)}`);
-        }
-      }
     }
+  }
+
+  private recordRelease(): Omit<SeatResetResult, 'logErrors'> {
+    const { expectedRequestedAt } = this.options;
+    if (expectedRequestedAt !== undefined && expectedRequestedAt !== this.request!.requestedAt) {
+      throw this.refuse('request_closed', 'nothing_sent', `The reset request of ${expectedRequestedAt} is no longer current.`);
+    }
+    this.requireOpenRequest(readSeatSession(this.identity), 'release');
+    this.record('no_reset', 'peer_declined');
+    if (this.logErrors.length > 0) throw new SeatResetError('no_reset_log_failed', 'nothing_sent', 'Could not record NO-RESET for the open request.');
+    return { requester: this.requester, seat: this.identity.seat, relaunched: false };
   }
 
   private get keyOutcome(): 'nothing_sent' | 'uncertain' {
@@ -238,19 +252,28 @@ class SeatResetRun {
   }
 
   private type(line: string): void {
-    // hc may fail after delivering part of the line. Keep the claim once a key command has been attempted.
-    this.attemptedKeys = true;
+    // hc can report failure after delivering keys. Keep a fence for later reset runs before the first send.
+    if (!this.attemptedKeys) {
+      const path = seatResetClaimPath(this.identity, this.request!.requestedAt);
+      try {
+        closeSync(openSync(path, 'wx', 0o600));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw this.alreadyClaimed();
+        throw this.refuse('claim_failed', 'nothing_sent', `${path} could not be created: ${sentence(error)}.`);
+      }
+      this.attemptedKeys = true;
+    }
     typeLine(this.requester, line, this.options);
   }
 
-  private requireOpenRequest(session = readSeatSession(this.identity)): void {
+  private requireOpenRequest(session = readSeatSession(this.identity), operation: 'reset' | 'release' = 'reset'): void {
     const request = this.request!;
     const status = seatResetRequestState(this.identity, request, session);
     if (status.state === 'open') return;
     if (status.state === 'released') {
-      throw this.refuse('request_released', this.keyOutcome, `The peer already sent NO-RESET for the request of ${request.requestedAt}.`);
+      throw this.refuse('request_released', this.keyOutcome, `The peer already released the request of ${request.requestedAt} with NO-RESET.`);
     }
-    if (status.reason === 'session_started') {
+    if (status.reason === 'session_started' && operation === 'reset') {
       // A recovery relaunch can use the segment created by this run's earlier keys.
       if (this.attemptedKeys) return;
       throw this.release('request_closed', `a session segment started after the reset request of ${request.requestedAt}, so nothing was typed`);
@@ -262,13 +285,13 @@ class SeatResetRun {
     return this.refuse('already_claimed', 'nothing_sent', `The reset request of ${this.request!.requestedAt} is already claimed by an earlier run.`);
   }
 
-  /** The exclusive create is the claim: a concurrent run gets EEXIST. Any other failure types nothing. */
-  private claim(path: string): void {
+  /** A reset and a decline of the same request share this lock until the operation finishes. */
+  private claim(path: string) {
     try {
-      closeSync(openSync(path, 'wx', 0o600));
+      return acquireExclusiveDirectoryLock(realpathSync('/tmp'), relative('/tmp', path), { waitTimeoutMs: 1, reclaimStaleOwner: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw this.alreadyClaimed();
-      throw this.refuse('claim_failed', 'nothing_sent', `${path} could not be created: ${sentence(error)}.`);
+      if (error instanceof ExclusiveLockContentionError) throw this.alreadyClaimed();
+      throw this.refuse('claim_failed', 'nothing_sent', `${path} could not be claimed: ${sentence(error)}.`);
     }
   }
 
