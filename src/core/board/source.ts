@@ -14,7 +14,9 @@ import { GITHUB_NAME_PATTERN, GITHUB_OWNER_PATTERN } from './github-repository';
 import { commentId, field, type BoardCommentPageV1, type BoardCommentV1 } from './protocol-comments';
 import {
   blockedBy,
+  blockedByEntries,
   comments,
+  connectionNodes,
   count,
   fail,
   int,
@@ -332,6 +334,9 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
 
 export interface BoardStandaloneIssueCandidateV1 extends BoardIssueReadV1 {
   readonly blocked_by: readonly BoardIssueDependencyV1[];
+  readonly labels_truncated: boolean;
+  readonly blocked_by_truncated: boolean;
+  readonly timeline_truncated: boolean;
 }
 
 export interface BoardStandaloneOpenIssuesPageV1 {
@@ -368,7 +373,8 @@ export function decodeStandaloneOpenIssuesPage(data: unknown, expectedRepository
     }
     const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
     if (count(summary.total, `${label}.subIssuesSummary.total`) > 0) return;
-    for (const item of nodes(node.timelineItems, `${label}.timelineItems`, 'hasPreviousPage')) {
+    const timelineConn = connectionNodes(node.timelineItems, `${label}.timelineItems`, 'hasPreviousPage', true);
+    for (const item of timelineConn.items) {
       if (item === null) continue;
       const source = (item as Json).source as Json | undefined;
       if (source == null) continue;
@@ -379,9 +385,21 @@ export function decodeStandaloneOpenIssuesPage(data: unknown, expectedRepository
       const prRepo = str(obj(pr.repository, `${label}.pullRequest.repository`).nameWithOwner, `${label}.pullRequest.repository.nameWithOwner`);
       if (prRepo.toLowerCase() === repository.toLowerCase()) openPrBodies.push(str(pr.body, `${label}.pullRequest.body`));
     }
+    const labelsConn = connectionNodes(node.labels, `${label}.labels`, 'hasNextPage', true);
+    const blockedByConn = connectionNodes(node.blockedBy, `${label}.blockedBy`, 'hasNextPage', true);
+    const milestone = node.milestone === null ? null : str(obj(node.milestone, `${label}.milestone`).title, `${label}.milestone.title`);
     candidates.push(Object.freeze({
-      ...issue(node, label),
-      blocked_by: blockedBy(node.blockedBy, `${label}.blockedBy`, repository),
+      number: int(node.number, `${label}.number`),
+      title: str(node.title, `${label}.title`),
+      url: str(node.url, `${label}.url`),
+      state: issueState(node.state, `${label}.state`),
+      labels: Object.freeze(labelsConn.items.map((rawLabel, labelIndex) => str(obj(rawLabel, `${label}.labels[${labelIndex}]`).name, `${label}.labels[${labelIndex}].name`))),
+      milestone,
+      comments: comments(node.comments, `${label}.comments`),
+      blocked_by: blockedByEntries(blockedByConn.items, `${label}.blockedBy`, repository),
+      labels_truncated: labelsConn.truncated,
+      blocked_by_truncated: blockedByConn.truncated,
+      timeline_truncated: timelineConn.truncated,
     }));
   });
   return Object.freeze({

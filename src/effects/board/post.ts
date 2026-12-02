@@ -1,12 +1,21 @@
 import { AutopilotError, type AutopilotParkedItemV1 } from '../../core/board/autopilot';
+import { validateAdvisorPlan } from '../../core/board/autopilot-tick-delivery';
 import { readParkedItem } from '../../core/board/merge';
 import { isRecord } from '../../core/evidence/is-record';
 import {
-  checkPlanSupersedes, checkPostBody, decodePostFields, renderPostBody, type BoardPostFieldsV1,
+  BoardPostFieldsError, checkPlanSupersedes, checkPostBody, decodePostFields, renderPostBody, type BoardPostFieldsV1,
 } from '../../core/board/post';
 import { withSeatLine } from '../../core/board/seat-line';
 import { BoardSourceError, type BoardCommentPageV1 } from '../../core/board/source';
 import { BoardCollectError, readGhJson, readIssueComments, runGhText, type GhInput } from './collect';
+
+export interface AdvisorPlanPostContextV1 {
+  readonly open_issues: readonly number[];
+  readonly dispatchable_issues?: readonly number[];
+  readonly dispatchable_count?: number;
+  readonly busy: number;
+  readonly target: number;
+}
 
 /** The writes and reads of one post. Each is a process boundary, so the command and its tests take them in. */
 export interface BoardPostPorts {
@@ -16,6 +25,8 @@ export interface BoardPostPorts {
   readonly is_pull_request: (target: number) => boolean;
   /** Posts an issue or pull request comment and returns its URL. */
   readonly comment: (target: number, body: string) => string;
+  /** Optional observed ready/blocked/capacity context enforced when posting `advisor-plan`. */
+  readonly advisor_plan_context?: (target: number) => AdvisorPlanPostContextV1 | null;
 }
 
 export interface BoardPostInput {
@@ -92,6 +103,24 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
     throw new BoardCollectError(`board post ${post.kind}: #${input.target} is not a pull request; an acceptance disposition goes on a pull request`);
   }
   if (post.kind === 'plan') checkPlanSupersedes(post.fields, ports.comments(input.target));
+  if (post.kind === 'advisor-plan') {
+    const context = ports.advisor_plan_context?.(input.target) ?? null;
+    const validation = validateAdvisorPlan({
+      ready_to_dispatch: post.fields.block.ready_to_dispatch,
+      blocked: post.fields.block.blocked,
+      needs_owner: post.fields.block.needs_owner,
+      ...(context === null
+        ? { busy: 0, target: 0 }
+        : {
+          open_issues: context.open_issues,
+          ...(context.dispatchable_issues === undefined ? {} : { dispatchable_issues: context.dispatchable_issues }),
+          ...(context.dispatchable_count === undefined ? {} : { dispatchable_count: context.dispatchable_count }),
+          busy: context.busy,
+          target: context.target,
+        }),
+    });
+    if (!validation.ok) throw new BoardPostFieldsError('block', validation.detail);
+  }
   // The same `Seat:` trace that `board dispatch` writes. The parser checks the posted text, not a variant of it.
   const body = withSeatLine(renderPostBody(post), env);
   checkPostBody(post, body);
