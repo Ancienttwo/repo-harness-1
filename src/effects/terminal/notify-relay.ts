@@ -3,6 +3,8 @@
 // done turn to the Bot webhook and the selected human channels.
 
 import { hostname } from 'node:os';
+import { isAutopilotParkCategory } from '../../core/board/autopilot';
+import { shouldNotifyHumanChannel } from '../../core/board/owner-inbox';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
@@ -45,31 +47,72 @@ const label = (labels: HcLabels, key: string, pattern: RegExp): string | undefin
   return value !== undefined && pattern.test(value) ? value : undefined;
 };
 
-function targets(config: NotifyConfig, state: 'blocked' | 'done', envelope: unknown, text: string): Target[] {
+function targets(
+  config: NotifyConfig,
+  state: 'blocked' | 'done',
+  envelope: unknown,
+  text: string,
+  includeHumanChannels = true,
+): Target[] {
   const all: (Target | null)[] = [
     { channel: 'webhook', url: config.WEBHOOK_URL!, body: envelope,
       headers: { authorization: `Bearer ${config.WEBHOOK_KEY}`, 'x-webhook-key': config.WEBHOOK_KEY } },
-    config.SLACK_WEBHOOK_URL ? { channel: 'slack', url: config.SLACK_WEBHOOK_URL,
+    includeHumanChannels && config.SLACK_WEBHOOK_URL ? { channel: 'slack', url: config.SLACK_WEBHOOK_URL,
       body: { text: text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') } } : null,
-    config.DISCORD_WEBHOOK_URL ? { channel: 'discord', url: config.DISCORD_WEBHOOK_URL,
+    includeHumanChannels && config.DISCORD_WEBHOOK_URL ? { channel: 'discord', url: config.DISCORD_WEBHOOK_URL,
       body: { content: text.slice(0, 2000), allowed_mentions: { parse: [] } } } : null,
-    config.TELEGRAM_BOT_TOKEN && config.TELEGRAM_CHAT_ID ? { channel: 'telegram', url: `https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`,
-      body: { chat_id: config.TELEGRAM_CHAT_ID, text: text.slice(0, 4096) } } : null,
+    includeHumanChannels && config.TELEGRAM_BOT_TOKEN && config.TELEGRAM_CHAT_ID
+      ? { channel: 'telegram', url: `https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`,
+        body: { chat_id: config.TELEGRAM_CHAT_ID, text: text.slice(0, 4096) } } : null,
   ];
   return all.filter((target): target is Target => target !== null
     && (state === 'blocked' || config[`${CHANNEL_NAMES[target.channel]}_NOTIFY_DONE` as typeof NOTIFY_DONE_KEYS[number]] === '1'));
 }
 
+function postEventAllowsHumanChannels(event: { readonly kind: string; readonly data: Record<string, unknown> }): boolean {
+  if (event.kind === 'agent.blocked') {
+    return shouldNotifyHumanChannel({
+      kind: 'agent.blocked',
+      blocked_kind: typeof event.data.blocked_kind === 'string' ? event.data.blocked_kind : null,
+      owner_park_category: isAutopilotParkCategory(event.data.owner_park_category) ? event.data.owner_park_category : null,
+      touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
+    });
+  }
+  if (event.kind === 'owner.digest') {
+    return shouldNotifyHumanChannel({
+      kind: 'owner.digest',
+      item_count: typeof event.data.item_count === 'number' ? event.data.item_count : 0,
+    });
+  }
+  if (event.kind === 'merge_outcome_unknown') {
+    return shouldNotifyHumanChannel({ kind: 'merge_outcome_unknown' });
+  }
+  if (event.kind === 'attention.finding') {
+    const priority = event.data.priority;
+    if (priority === 'P0' || priority === 'P1' || priority === 'P2' || priority === 'P3') {
+      return shouldNotifyHumanChannel({
+        kind: 'attention_finding',
+        priority,
+        is_new: event.data.is_new === true,
+        touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
+      });
+    }
+  }
+  return true;
+}
+
 /**
- * One bot event outside the relay (#1972), on every channel, as for a blocked turn. It waits for no reader:
- * each post has the 5 s timeout, and a failure is a result, never a throw.
+ * One bot event outside the relay (#1972), on every selected channel. Bot `webhook` always receives it;
+ * human channels (`Slack`, `Discord`, `Telegram`) follow `shouldNotifyHumanChannel` for gated kinds.
+ * Each post has the 5 s timeout, and a failure is a result, never a throw.
  */
 export async function postNotifyEvent(env: NodeJS.ProcessEnv, event: { readonly repository: string | null; readonly kind: string; readonly data: Record<string, unknown>; readonly text: string }, send: typeof fetch = fetch): Promise<'sent' | 'failed' | 'not_configured'> {
   let config;
   try { config = readNotifyConfig(env); } catch { return 'failed'; }
   if (config === null) return 'not_configured';
   const envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: event.data });
-  const results = await Promise.all(targets(config, 'blocked', envelope, event.text).map(async (target) => {
+  const includeHumanChannels = postEventAllowsHumanChannels(event);
+  const results = await Promise.all(targets(config, 'blocked', envelope, event.text, includeHumanChannels).map(async (target) => {
     try {
       const response = await send(target.url, {
         method: 'POST', headers: { 'content-type': 'application/json', ...target.headers },
@@ -138,8 +181,11 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
     const done = sent.get(address) ?? new Set<string>();
     sent.set(address, done);
     const results: Partial<Record<NotifyChannel, RelayAttemptV1>> = {};
+    const includeHumanChannels = state === 'done'
+      ? true
+      : shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: facts.kind, labels: facts.labels });
     // Channels are independent: one failure or exception never skips or hides another channel.
-    await Promise.all(targets(config, state, envelope, text).map(async target => {
+    await Promise.all(targets(config, state, envelope, text, includeHumanChannels).map(async target => {
       const key = `${turn}:${state}:${target.channel}`;
       if (done.has(key)) return;
       let ok = false;
