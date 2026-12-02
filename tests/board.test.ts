@@ -951,6 +951,26 @@ test.each([
   expect(decisions.find(entry => entry.pr === 1491)).toMatchObject(result === 'eligible' ? { eligible: true } : { eligible: false, reason: result });
 });
 
+test('parked dependency of an earlier unit lets an independent PR merge', () => {
+  const edit = {
+    order: [1477, 1479, 1475],
+    parent: (data: Json) => {
+      issueNode(data, 1477).comments.nodes.push(comment(PARK, '2026-11-02T21:00:00Z'));
+      issueNode(data, 1479).blockedBy.nodes.push({ number: 1477, state: 'OPEN' });
+    },
+    pulls: (data: Json) => {
+      secondPass(data);
+      data.repository.pr1494.isDraft = false;
+    },
+  };
+  const result = runBoardMerge({ ...replayInput(mergeReplay(edit, AUTOPILOT_ON)), pr: 1491, dry_run: true });
+  expect(result.decisions.find(entry => entry.pr === 1491)).toMatchObject({ eligible: true });
+  expect(result.target).toBe(1491);
+  expect(result.decisions.find(entry => entry.pr === 1494)).toMatchObject({
+    eligible: false, reason: 'merge_order', detail: 'blocked by parked issue #1477',
+  });
+});
+
 test('auto-pilot requires two distinct current-head claims for a Medium merge', () => {
   expect(mergeReason()).toBe('eligible');
   expect(mergeReason({}, AUTOPILOT_ON)).toBe('not_accepted');
@@ -1034,6 +1054,33 @@ test('round 1 planned PR waits for a park reached through an external blocker', 
   const result = runBoardMerge({ ...input, gh_runner, pr: 1491, dry_run: true });
   expect(seen).toEqual(['Ancienttwo/repo-harness#1500', 'Other/project#1501']);
   expect(result.decisions.find(entry => entry.pr === 1491)).toMatchObject({ reason: 'merge_order', detail: expect.stringContaining('Other/project#1501') });
+});
+
+test('an external blocker with a regular hold and a park keeps the earlier unit in merge order', () => {
+  const repository = { nameWithOwner: 'Ancienttwo/repo-harness' };
+  const edge = { number: 1500, state: 'OPEN', repository };
+  const input = replayInput(mergeReplay({
+    order: [1479, 1475],
+    parent: data => { issueNode(data, 1479).blockedBy.nodes.push(edge); },
+    pulls: secondPass,
+  }, AUTOPILOT_ON));
+  const gh_runner: BoardCollectInput['gh_runner'] = args => {
+    if (!args.some(arg => arg.startsWith('query=query ExternalBlocker'))) return input.gh_runner!(args);
+    expect(args).toContain('number=1500');
+    const issue = {
+      ...edge,
+      comments: { pageInfo: { hasPreviousPage: false }, nodes: [
+        comment(renderMergeHoldComment({ issues: null, reason: 'Wait for a decision' }), '2026-11-02T20:59:00Z'),
+        comment(PARK, '2026-11-02T21:00:00Z'),
+      ] },
+      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+    };
+    return { status: 0, stdout: JSON.stringify({ data: { repository: { issue } } }) };
+  };
+  const result = runBoardMerge({ ...input, gh_runner, pr: 1491, dry_run: true });
+  expect(result.decisions.find(entry => entry.pr === 1491)).toMatchObject({
+    eligible: false, reason: 'merge_order', detail: 'earlier in merge_order and not closed: #1479',
+  });
 });
 
 test('round 1 completes truncated holds for both merge order and attention', () => {
