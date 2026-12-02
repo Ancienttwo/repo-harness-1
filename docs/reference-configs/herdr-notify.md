@@ -168,7 +168,8 @@ The pane name is `<prefix>-<role>[-<item>][-<qualifier>]`: at most 32 characters
 
 The notify relay sends herdr-core agent events to a Bot and selected human channels.
 The Bot routine webhook is required. Human channels are optional.
-The default event is `blocked`. Each channel can also receive `done`.
+The Bot webhook receives every `blocked` turn (and `done` when `WEBHOOK_NOTIFY_DONE=1`).
+Human channels (Slack, Discord, Telegram) receive immediate pushes only for new P0 findings, new P1 findings on I1/I2, `merge_outcome_unknown`, `seat.reset_failed`, and `agent.blocked` turns tied to an owner park (`high_security_uncertain`, `deployment_request`, `owner_question`) or an I1/I2 block. Routine worker `agent.blocked` permission prompts go to the Bot webhook only. Each channel can still opt into `done`.
 
 ## Install
 
@@ -309,6 +310,9 @@ A terminal that gets the label after it starts is followed from that point.
 The relay sends on each hc `turn` event whose state is `blocked` or `done`. hc raises a turn when the program's OSC 7501 status leaves `working`.
 A terminal without 7501 reports has no turns and sends nothing.
 Missing Bot config stops delivery for the event.
+For `agent.blocked`, the Bot webhook always receives the event; Slack, Discord, and Telegram receive it only when the block carries an owner-park category (`high_security_uncertain`, `deployment_request`, `owner_question`) or an I1/I2 security block, never for routine worker permission prompts.
+
+Non-urgent owner decisions batch into the read-only owner inbox (`rh owner inbox --json`) and send on two configurable local digest times (default `09:00,18:00`) via `rh owner digest --times <HH:MM,HH:MM> --now <iso> --dry-run --json`. Digest send state lives in `<git-common-dir>/repo-harness/owner-digest-state.json`; an empty inbox sends nothing. A GitHub comment or notify reply never starts an action; answer inbox items in one local message in the orchestrator or advisor pane.
 
 Each request has a five-second timeout. Redirects stop delivery.
 Channels are independent: a failure or an exception in one channel does not stop or hide another channel.

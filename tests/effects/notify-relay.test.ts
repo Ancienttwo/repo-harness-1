@@ -51,15 +51,30 @@ const labels = { 'repo-harness.notify': 'on', 'repo-harness.task': '1479', 'repo
 const snapshot = (...terminals: HcTerminal[]): HcStreamItem => ({ type: 'snapshot', seq: 0, terminals });
 
 describe('notify relay', () => {
-  test('a blocked turn reaches the Bot and every human channel with native bodies and is recorded per channel', async () => {
+  test('a worker permission blocked turn hits the Bot webhook only and is suppressed on human channels', async () => {
     const f = relayFixture();
     try {
       await f.feed(snapshot(terminal('t7', labels, { state: 'blocked', app: 'codex', kind: 'permission' })), turn('t7', 'blocked'));
-      expect(f.calls.map(call => call.url)).toEqual(['https://bot.example/routine', SLACK, DISCORD, `https://api.telegram.org/bot${TOKEN}/sendMessage`]);
+      expect(f.calls.map(call => call.url)).toEqual(['https://bot.example/routine']);
       expect(f.calls[0]!.init.headers).toMatchObject({ authorization: `Bearer ${KEY}`, 'x-webhook-key': KEY });
       expect(assertBotEvent(f.calls[0]!.body)).toEqual({ protocol: 'repo-harness.bot-event/v1', source: 'herdr', repository: 'repo-harness',
         kind: 'agent.blocked', ts: '2026-11-03T08:00:00.000Z',
         data: { host: 'mac', terminal: 't7', name: 'agent-t7', agent: 'codex', blocked_kind: 'permission', task: '1479', request_id: 'r-7' } });
+      const at = '2026-11-03T08:00:00.000Z';
+      expect(f.record()).toEqual({ protocol: 1, kind: 'notify_relay_deliveries', last: { at, result: 'succeeded' },
+        channels: { webhook: { at, result: 'succeeded' }, slack: null, discord: null, telegram: null } });
+    } finally { f.cleanup(); }
+  });
+
+  test('an owner-park or I1/I2 blocked turn reaches the Bot and every human channel with native bodies and is recorded per channel', async () => {
+    const f = relayFixture();
+    try {
+      await f.feed(snapshot(terminal('t7', labels, { state: 'blocked', app: 'codex', kind: 'high_security_uncertain' })), turn('t7', 'blocked'));
+      expect(f.calls.map(call => call.url)).toEqual(['https://bot.example/routine', SLACK, DISCORD, `https://api.telegram.org/bot${TOKEN}/sendMessage`]);
+      expect(f.calls[0]!.init.headers).toMatchObject({ authorization: `Bearer ${KEY}`, 'x-webhook-key': KEY });
+      expect(assertBotEvent(f.calls[0]!.body)).toEqual({ protocol: 'repo-harness.bot-event/v1', source: 'herdr', repository: 'repo-harness',
+        kind: 'agent.blocked', ts: '2026-11-03T08:00:00.000Z',
+        data: { host: 'mac', terminal: 't7', name: 'agent-t7', agent: 'codex', blocked_kind: 'high_security_uncertain', task: '1479', request_id: 'r-7' } });
       expect(f.calls[1]!.body.text).toBe('hc blocked: codex @ agent-t7\nterminal t7 · mac\nrepo repo-harness · task 1479 · request r-7');
       expect(f.calls[2]!.body.allowed_mentions).toEqual({ parse: [] });
       expect(f.calls[3]!.body.chat_id).toBe('-42');
@@ -68,9 +83,9 @@ describe('notify relay', () => {
       expect(f.record()).toEqual({ protocol: 1, kind: 'notify_relay_deliveries', last: { at, result: 'succeeded' },
         channels: { webhook: { at, result: 'succeeded' }, slack: { at, result: 'succeeded' }, discord: { at, result: 'succeeded' }, telegram: { at, result: 'succeeded' } } });
       expect(statSync(notifyDeliveriesPath(f.env)).mode & 0o777).toBe(0o600);
-      // The next hc turn is sent at once; a turn is sent once per channel, however late it repeats.
+      // The next hc turn (an I2 block) is sent at once; a turn is sent once per channel, however late it repeats.
       f.tick(1_000);
-      await f.feed(turn('t7', 'working', 2), turn('t7', 'blocked', 2));
+      await f.feed(event('t7', 'status', { status: { state: 'blocked', app: 'codex', kind: 'i2' } }, 2), turn('t7', 'working', 2), turn('t7', 'blocked', 2));
       expect(f.calls).toHaveLength(8);
       expect(f.calls.filter(call => call.url.includes('bot.example')).map(call => call.body.kind)).toEqual(['agent.blocked', 'agent.blocked']);
       f.tick(120_000);
@@ -102,7 +117,7 @@ describe('notify relay', () => {
       return new Response('{"ok":true}', { status: 200 });
     });
     try {
-      await f.feed(snapshot(terminal('t7', labels)), turn('t7', 'blocked'));
+      await f.feed(snapshot(terminal('t7', labels, { state: 'blocked', app: 'codex', kind: 'owner_question' })), turn('t7', 'blocked'));
       expect(f.calls).toHaveLength(4);
       const at = '2026-11-03T08:00:00.000Z';
       expect(f.record()).toMatchObject({ last: { at, result: 'failed' }, channels: {
@@ -120,7 +135,7 @@ describe('notify relay', () => {
   test('Slack escapes broadcast and user mentions in every message field', async () => {
     const f = relayFixture();
     try {
-      await f.feed(snapshot({ ...terminal('t7', labels, { state: 'blocked', app: '<!channel>' }), name: '<!everyone> <@U123|user> & text' }), turn('t7', 'blocked'));
+      await f.feed(snapshot({ ...terminal('t7', labels, { state: 'blocked', app: '<!channel>', kind: 'high_security_uncertain' }), name: '<!everyone> <@U123|user> & text' }), turn('t7', 'blocked'));
       const slack = String(f.calls[1]!.body.text);
       for (const token of ['!channel', '!everyone', '@U123|user']) expect(slack).toContain(`&lt;${token}&gt;`);
       expect(slack).toContain('&amp; text');
@@ -139,7 +154,7 @@ describe('notify relay', () => {
       // A Herdr.app pane that gains the notify label later arrives as a labels event with its record.
       await f.feed(event('t9', 'labels', { labels, record: { ...terminal('t9', {}), name: 'late', status: { state: 'working', app: 'claude' } } }),
         event('t9', 'status', { status: { state: 'blocked', app: 'claude', kind: 'question' } }), turn('t9', 'blocked'));
-      expect(f.calls[4]!.body).toMatchObject({ repository: 'repo-harness', data: { terminal: 't9', name: 'late', agent: 'claude', blocked_kind: 'question', task: '1479', request_id: 'r-7' } });
+      expect(f.calls[1]!.body).toMatchObject({ repository: 'repo-harness', data: { terminal: 't9', name: 'late', agent: 'claude', blocked_kind: 'question', task: '1479', request_id: 'r-7' } });
     } finally { f.cleanup(); }
   });
 
@@ -158,7 +173,7 @@ describe('notify relay', () => {
   test('a missing config or Bot webhook sends nothing, and no payload, log line or record holds a config value', async () => {
     const f = relayFixture(`SLACK_WEBHOOK_URL='${SLACK}'\n`);
     try {
-      await f.feed(snapshot(terminal('t7', labels)), turn('t7', 'blocked'));
+      await f.feed(snapshot(terminal('t7', labels, { state: 'blocked', app: 'codex', kind: 'deployment_request' })), turn('t7', 'blocked'));
       expect(f.calls).toHaveLength(0);
       rmSync(notifyConfigPath(f.env));
       await f.feed(turn('t7', 'blocked'));

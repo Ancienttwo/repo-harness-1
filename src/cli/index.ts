@@ -34,7 +34,7 @@ import { buildRunCommand } from './commands/run';
 import { buildVerifyCommand } from './commands/verify';
 import { buildStateCommand } from './commands/state';
 import { buildPublicationCommand } from './commands/publication';
-import { buildAutopilotCommand } from './commands/autopilot';
+import { buildAutopilotCommand, buildOwnerCommand } from './commands/autopilot';
 import { buildBoardCommand } from './commands/board';
 import { ADVISOR_TIMER_START_TIMEOUT_MS, advisorTimerDoctorCheck } from '../effects/board/advisor-timer';
 import { attentionWatchDoctorCheck } from '../effects/board/attention-watch';
@@ -572,6 +572,12 @@ export function buildProgram(): Command {
   program.addCommand(buildStateCommand());
   program.addCommand(buildPublicationCommand());
   program.addCommand(buildAutopilotCommand());
+  program.addCommand(buildOwnerCommand({
+    host: boardHostPorts(),
+    notify: pluginSelected(recordedSelection, 'peer-runtime')
+      ? async (env, event) => (await import('../effects/terminal/notify-relay')).postNotifyEvent(env, event)
+      : undefined,
+  }));
   program.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts({ startTimeoutMs: ADVISOR_TIMER_START_TIMEOUT_MS })));
   program.addCommand(buildFleetCommand());
   program.addCommand(buildBotsCommand());
