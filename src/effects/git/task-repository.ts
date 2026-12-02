@@ -1,8 +1,7 @@
 import { realpathSync } from 'fs';
-import { resolve } from 'path';
+import { join } from 'path';
 import { configuredGitBinary } from './common-directory';
-import { resolveRepoIdentity, resolveWorktreeId } from './repository-identity';
-import { gitExecFileSync } from './runner';
+import { canonicalGitPath, revParseValue, revParseValues } from './repository-identity';
 import { readWorktreeTopology } from './worktree-topology';
 
 export interface TaskRepository {
@@ -12,13 +11,19 @@ export interface TaskRepository {
 }
 /** Git, not a directory-name convention or the invoking cwd, owns identity. */
 export function taskRepository(cwd: string, gitBin = configuredGitBinary()): TaskRepository {
-  const execution_root = resolveWorktreeId(cwd, gitBin);
-  const repository_id = resolveRepoIdentity(execution_root, gitBin);
+  const [topRaw, commonRaw, gitDirRaw] = revParseValues(cwd, ['--show-toplevel', '--git-common-dir', '--git-dir'], gitBin);
+  const execution_root = canonicalGitPath(cwd, topRaw!, 'Git worktree top level', false);
+  const repository_id = canonicalGitPath(cwd, commonRaw!, 'Git common directory');
+  const git_dir = canonicalGitPath(cwd, gitDirRaw!, 'Git directory');
+  if (git_dir === repository_id && repository_id === join(execution_root, '.git')) {
+    return { repository_id, primary_root: execution_root, execution_root };
+  }
   const roots = readWorktreeTopology(execution_root, gitBin).worktrees.flatMap(entry => {
     try {
       const path = realpathSync(entry.path);
-      const raw = gitExecFileSync(['rev-parse', '--git-dir'], { cwd: path, gitBin, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      return realpathSync(resolve(path, raw)) === repository_id ? [path] : [];
+      if (path === execution_root) return git_dir === repository_id ? [path] : [];
+      const raw = revParseValue(path, '--git-dir', gitBin);
+      return canonicalGitPath(path, raw, 'Git directory') === repository_id ? [path] : [];
     } catch { return []; } // Prunable/unavailable Git entries cannot become authority.
   });
   if (roots.length !== 1) throw new Error('task_agent_primary_root_unavailable');

@@ -28,6 +28,7 @@
  */
 import { sha256Hex } from '../../core/evidence/sha256';
 import { realpathSync } from 'fs';
+import { isAbsolute, resolve } from 'path';
 import { configuredGitBinary, resolveGitCommonDirectory } from './common-directory';
 import { gitExecFileSync } from './runner';
 
@@ -36,23 +37,67 @@ export interface RepositoryIdentity {
   readonly worktreeId: string;
 }
 
+function stripTrailingNewline(value: string): string {
+  return value.replace(/\r?\n$/u, '');
+}
+
+/** Resolve one Git path value against `cwd` (physical path when relative) and canonicalize symlinks. */
+export function canonicalGitPath(cwd: string, value: string, label: string, allowRelative = true): string {
+  if (!value.trim()) throw new Error(`${label} is empty for ${cwd}`);
+  if (!allowRelative && !isAbsolute(value)) {
+    throw new Error(`${label} is not absolute for ${cwd}`);
+  }
+  return realpathSync(isAbsolute(value) ? value : resolve(realpathSync(cwd), value));
+}
+
+export function revParseValue(cwd: string, flag: string, gitBin = configuredGitBinary()): string {
+  return stripTrailingNewline(gitExecFileSync(['rev-parse', flag], {
+    cwd,
+    gitBin,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+}
+
+/**
+ * Run `git rev-parse` with `args` in one spawn when possible.
+ * If the combined output contains more lines than requested flags (for example a checkout path
+ * containing an embedded newline), query each flag individually so newlines stay intact.
+ */
+export function revParseValues(cwd: string, args: readonly string[], gitBin = configuredGitBinary()): string[] {
+  const output = gitExecFileSync(['rev-parse', ...args], {
+    cwd,
+    gitBin,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (output.length === 0) {
+    throw new Error(`Unexpected git rev-parse output for ${cwd}: expected ${args.length} lines, got 0`);
+  }
+  const stripped = stripTrailingNewline(output);
+  if (args.length === 1) return [stripped];
+  const lines = stripped.split(/\r?\n/u);
+  if (lines.length < args.length) {
+    throw new Error(`Unexpected git rev-parse output for ${cwd}: expected ${args.length} lines, got ${lines.length}`);
+  }
+  if (lines.length === args.length) return lines;
+  return args.map((flag) => revParseValue(cwd, flag, gitBin));
+}
+
 export function resolveRepoIdentity(cwd: string, gitBin = configuredGitBinary()): string {
   return resolveGitCommonDirectory(cwd, gitBin);
 }
 
 export function resolveWorktreeId(cwd: string, gitBin = configuredGitBinary()): string {
-  const topLevel = gitExecFileSync(['rev-parse', '--show-toplevel'], {
-    cwd,
-    gitBin,
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim();
-  if (!topLevel) throw new Error(`Git worktree top level is empty for ${cwd}`);
-  return realpathSync(topLevel);
+  return canonicalGitPath(cwd, revParseValue(cwd, '--show-toplevel', gitBin), 'Git worktree top level', false);
 }
 
 export function resolveRepositoryIdentity(cwd: string, gitBin = configuredGitBinary()): RepositoryIdentity {
-  return { repositoryId: resolveRepoIdentity(cwd, gitBin), worktreeId: resolveWorktreeId(cwd, gitBin) };
+  const [commonRaw, topLevelRaw] = revParseValues(cwd, ['--git-common-dir', '--show-toplevel'], gitBin);
+  return {
+    repositoryId: canonicalGitPath(cwd, commonRaw!, 'Git common directory'),
+    worktreeId: canonicalGitPath(cwd, topLevelRaw!, 'Git worktree top level', false),
+  };
 }
 
 export function worktreeTrashPrefix(repositoryId: string): string {
