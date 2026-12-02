@@ -954,10 +954,83 @@ describe('human-channel immediate push gating and urgent producers', () => {
       {
         resolve_repo_root: () => repoRoot,
         read_comments: () => page([]),
-        read_pr: () => ({ head_sha: SHA, files: ['src/core/security/guard.ts'], labels: [] }),
+        read_pr: () => ({ head_sha: SHA, files: ['src/effects/evidence/secret-env.ts'], labels: [] }),
       },
     );
-    expect(i1Pr).toEqual({ owner_park_category: 'high_security_uncertain', touches_i1_or_i2: true });
+    expect(i1Pr).toEqual({ owner_park_category: null, touches_i1_or_i2: true });
+
+    const credLabeledIssue = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't8b',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: '503',
+        labels: { 'repo-harness.issue': '503' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([]),
+        read_issue_labels: () => ['touches:credentials'],
+      },
+    );
+    expect(credLabeledIssue).toEqual({ owner_park_category: null, touches_i1_or_i2: true });
+
+    // Open PR touching deploy/sql/schema.sql with no active board park stays Bot-only (null).
+    const unparkedDeployPr = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't8c',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '602' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([]),
+        read_pr: () => ({ head_sha: SHA, files: ['deploy/sql/schema.sql'], labels: [] }),
+      },
+    );
+    expect(unparkedDeployPr).toBeNull();
+
+    // Active deployment_request board park escalates to human channels.
+    const deployParkComment = comment(602, 7002, '2026-12-03T01:00:00.000Z', 'repo-harness merge hold\nCategory: deployment_request\nNon-blocking: true\nReason: Approve production SQL migration.', 'OWNER', 'pull');
+    const parkedDeployPr = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't8d',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '602' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([deployParkComment]),
+        read_pr: () => ({ head_sha: SHA, files: ['deploy/sql/schema.sql'], labels: [] }),
+      },
+    );
+    expect(parkedDeployPr).toEqual({ owner_park_category: 'deployment_request', touches_i1_or_i2: false });
+
+    // After a valid exact-head release on deploy/sql/schema.sql, routine permission turns return null again.
+    const deployReleaseComment = comment(602, 7003, '2026-12-03T02:00:00.000Z', `repo-harness merge hold released\nCategory: deployment_request\nSubject: ${SHA}\nReason: Owner approved SQL migration.`, 'OWNER', 'pull');
+    const releasedDeployPr = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't8e',
+        cwd: repoRoot,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '602' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => repoRoot,
+        read_comments: () => page([deployParkComment, deployReleaseComment]),
+        read_pr: () => ({ head_sha: SHA, files: ['deploy/sql/schema.sql'], labels: [] }),
+      },
+    );
+    expect(releasedDeployPr).toBeNull();
 
     const routine = classifyBlockedTurnFromBoard(
       {
@@ -977,7 +1050,7 @@ describe('human-channel immediate push gating and urgent producers', () => {
     expect(routine).toBeNull();
   });
 
-  test('splitHumanChannelText preserves every item URL and footer inside channel limits', () => {
+  test('splitHumanChannelText preserves every item URL, footer, and surrogate-pair unicode boundary inside channel limits', () => {
     const inbox: OwnerInboxV1 = {
       protocol: OWNER_INBOX_PROTOCOL,
       kind: OWNER_INBOX_KIND,
@@ -1005,6 +1078,14 @@ describe('human-channel immediate push gating and urgent producers', () => {
     const joined = discordChunks.join('\n');
     expect(joined).toContain(`https://github.com/${REPO}/issues/117#issuecomment-9017`);
     expect(joined).toContain('A GitHub comment or notify reply never starts an action.');
+
+    // Surrogate-pair emoji straddling the exact maxChars boundary must never be torn into unpaired surrogates.
+    const emojiBoundary = `${'a'.repeat(9)}🚀${'b'.repeat(5)}`;
+    const unicodeChunks = splitHumanChannelText(emojiBoundary, 10);
+    expect(unicodeChunks).toEqual(['a'.repeat(9), `🚀${'b'.repeat(5)}`]);
+    expect(unicodeChunks.every(chunk => chunk.length <= 10)).toBe(true);
+    for (const chunk of unicodeChunks) expect(() => encodeURIComponent(chunk)).not.toThrow();
+    expect(unicodeChunks.join('')).toBe(emojiBoundary);
   });
 });
 

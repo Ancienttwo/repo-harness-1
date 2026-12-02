@@ -739,8 +739,15 @@ function splitLongLine(line: string, maxChars: number): string[] {
   while (rest.length > maxChars) {
     let splitAt = rest.lastIndexOf(' ', maxChars);
     if (splitAt <= 0 || rest.slice(0, splitAt).trim().length === 0) splitAt = maxChars;
+    if (splitAt > 1 && splitAt < rest.length) {
+      const prev = rest.charCodeAt(splitAt - 1);
+      const next = rest.charCodeAt(splitAt);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        splitAt -= 1;
+      }
+    }
     const head = rest.slice(0, splitAt).trimEnd();
-    parts.push(head.length > 0 ? head : rest.slice(0, maxChars));
+    parts.push(head.length > 0 ? head : rest.slice(0, splitAt));
     rest = rest.slice(splitAt).trimStart();
   }
   if (rest.length > 0) parts.push(rest);
@@ -978,8 +985,9 @@ export function buildMergeOutcomeUnknownNotifyEvent(input: {
 
 /**
  * Pure board-derived classification for an `agent.blocked` turn.
- * Combines active PR/issue/parent park holds, `touches:credentials` labels, `AUTOPILOT_OWNER_PARK_PATHS`,
- * and `REVIEW_HIGH_LIST` I1/I2 (`secrets`/`deletion`) signals so human-channel escalation uses real board state.
+ * Keeps `owner_park_category` restricted to active PR/issue/parent board park holds, while deriving
+ * `touches_i1_or_i2` from `touches:credentials` labels, `high_security_uncertain` parks,
+ * `AUTOPILOT_OWNER_PARK_PATHS.high_security_uncertain`, and `REVIEW_HIGH_LIST` I1/I2 (`secrets`/`deletion`) signals.
  */
 export function classifyBoardBlockedContext(input: {
   readonly pr_hold?: BoardMergeHoldV1 | null;
@@ -996,14 +1004,10 @@ export function classifyBoardBlockedContext(input: {
     ...holdParkCategories(input.parent_hold, input.issue_number),
   ]);
   const touchesCredentials = hasCredentialLabel(input.pr_labels) || hasCredentialLabel(input.issue_labels);
-  if (input.pr_files !== undefined || touchesCredentials) {
-    for (const park of autopilotParkRequirements(input.pr_files ?? [], touchesCredentials)) {
-      categories.add(park.category);
-    }
-  }
   const touchesI1OrI2 = touchesCredentials
     || categories.has('high_security_uncertain')
-    || filesTouchI1OrI2(input.pr_files);
+    || filesTouchI1OrI2(input.pr_files)
+    || (input.pr_files !== undefined && autopilotParkRequirements(input.pr_files, touchesCredentials).some(park => park.category === 'high_security_uncertain'));
   const ownerParkCategory = PARK_CATEGORY_PRECEDENCE.find(category => categories.has(category)) ?? null;
   if (ownerParkCategory === null && !touchesI1OrI2) return null;
   return Object.freeze({
