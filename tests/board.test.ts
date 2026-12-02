@@ -2131,7 +2131,7 @@ test('parent list: one paginated issue read and one hc list give the open parent
   // open parent, because the recorded seat terminals name it.
   const pages = JSON.parse(fixture('open-issues.graphql.json'));
   const repository = pages[0].data.repository;
-  repository.issues.nodes.push({ number: 1474, title: 'herdr-core 迁移：退役 classic herdr CLI（G37）', url: 'https://github.com/Ancienttwo/repo-harness/issues/1474', updatedAt: '2026-11-02T23:00:00Z', subIssuesSummary: { total: 9, completed: 2 } });
+  repository.issues.nodes.push({ number: 1474, title: 'herdr-core 迁移：退役 classic herdr CLI（G37）', url: 'https://github.com/Ancienttwo/repo-harness/issues/1474', createdAt: '2026-11-02T22:00:00Z', updatedAt: '2026-11-02T23:00:00Z', subIssuesSummary: { total: 9, completed: 2 } });
   const calls: (readonly string[])[] = [];
   const answer = (value: unknown) => (args: readonly string[]): GhAnswer => { calls.push(args); return { status: 0, stdout: JSON.stringify(value) }; };
   const list = replayParents(answer(pages));
@@ -2144,7 +2144,17 @@ test('parent list: one paginated issue read and one hc list give the open parent
     gh_runner: (args) => { withRepoCalls.push(args); return { status: 0, stdout: JSON.stringify(pages) }; },
     host: boardHostPorts({ env: { PATH: '/bin:/usr/bin', FIXTURES } }),
   });
-  expect(withRepo).toEqual({ repository_id: repository.databaseId, parents: list });
+  expect(withRepo.repository_id).toBe(repository.databaseId);
+  expect(withRepo.parents).toEqual(list);
+  expect(withRepo.open_issues).toHaveLength(repository.issues.nodes.length);
+  expect(withRepo.open_issues?.find(issue => issue.number === 1474)).toEqual({
+    number: 1474,
+    title: 'herdr-core 迁移：退役 classic herdr CLI（G37）',
+    url: 'https://github.com/Ancienttwo/repo-harness/issues/1474',
+    created_at: '2026-11-02T22:00:00Z',
+    updated_at: '2026-11-02T23:00:00Z',
+    sub_issues: { total: 9, completed: 2 },
+  });
   expect(withRepoCalls).toHaveLength(1);
   expect('repository_id' in list).toBe(false);
   // The operator-web fixture is this list.

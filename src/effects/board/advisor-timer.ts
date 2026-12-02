@@ -6,8 +6,10 @@ import type { AdvisorTimerHostPortsV1 } from '../../core/board/attention-deliver
 import {
   ADVISOR_EARLY_TICK_INTERVAL_MS,
   AUTOPILOT_BUSY_RETRY_MS,
+  advisorTickCadenceMinutes,
   autopilotQuotaProblem,
   isAutopilotEnabled,
+  lastAdvisorTickAtMs,
   nextAdvisorTickAtMs,
   planAdvisorTimerTick,
   type AdvisorParentsAuthorityV1,
@@ -16,19 +18,30 @@ import {
 import {
   ADVISOR_STALL_THRESHOLD,
   classifyAdvisorTimerSeatEvent,
+  classifyBotIssueEvent,
+  diffOpenIssuesSinceTick,
   formatAdvisorStallNotice,
   formatCapacityReadyNotice,
   isAdvisorStallSkipReason,
   isOrchestratorSettled,
+  isStandaloneIssueReadyAfterIntake,
   resolveLiveOrchestratorSeat,
   type AdvisorTimerWakeKind,
 } from '../../core/board/autopilot-tick-delivery';
-import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
+import { bodyLinks, type BoardHostPortsV1, type BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { busyRepositoryWorkerCount } from '../../core/board/desk';
 import { DispatchError, planDispatch } from '../../core/board/dispatch';
+import { readParkedItem } from '../../core/board/merge';
 import type { BoardParentV1 } from '../../core/board/parents';
 import { seatAccountQuotas } from '../../core/board/seat-routing';
-import { BoardSourceError } from '../../core/board/source';
+import { isWorkerSeat, type SeatId } from '../../core/board/seats-settings';
+import {
+  BOARD_PAGE,
+  BoardSourceError,
+  decodeStandaloneOpenIssuesPage,
+  type BoardOpenIssueSummaryV1,
+  type BoardStandaloneIssueCandidateV1,
+} from '../../core/board/source';
 import type { BoardParentsReadWithRepositoryV1 } from './parents';
 import { resolveGitCommonDirectory } from '../git/common-directory';
 import {
@@ -61,7 +74,8 @@ import {
 import { AttentionWatchError, startAttentionWatch } from './attention-watch';
 import { sleepFor } from './attention-window';
 import type { AutopilotStateReadV1 } from './autopilot-store';
-import { BoardCollectError, readIssueComments, readParent } from './collect';
+import { BoardCollectError, readGhJson, readIssueComments, readParent } from './collect';
+import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS } from './collect-github';
 
 /**
  * Resident per-repository advisor dispatch-plan timer (#3762, #3794). Runs in its own hc terminal with
@@ -87,11 +101,43 @@ export const AUTOPILOT_STATE_REFRESH_MS = 30_000;
 export const ADVISOR_TIMER_START_TIMEOUT_MS = 5_000;
 /** Initial reconnect delay after an `hc events` stream closes or errors before falling back to interval polling. */
 export const ADVISOR_TIMER_EVENT_RECONNECT_MS = 1_000;
+/** Fallback poll interval for detecting created/updated open issues when no `repo-harness.bot-event/v1` issue worker arrives. */
+export const ISSUE_CHANGE_POLL_MS = 15 * 60_000;
+const STANDALONE_OPEN_PAGE_SIZE = 50;
+const STANDALONE_OPEN_PAGE_CAP = 10;
+
+const OPEN_STANDALONE_ISSUES_QUERY = `query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issues(states: OPEN, first: ${STANDALONE_OPEN_PAGE_SIZE}, after: $after, orderBy: { field: CREATED_AT, direction: ASC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ${ISSUE_FIELDS}
+        parent { number }
+        subIssuesSummary { total }
+        ${COMMENTS}
+        ${BLOCKED_BY}
+        timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: ${BOARD_PAGE.timeline}) {
+          pageInfo { hasPreviousPage }
+          nodes { ... on CrossReferencedEvent { source {
+            __typename
+            ... on PullRequest { state body repository { nameWithOwner } }
+          } } }
+        }
+      }
+    }
+  }
+}`;
 
 const CLI_ENTRY = fileURLToPath(new URL('../../cli/index.ts', import.meta.url));
 const verifiedWatchHosts = new WeakSet<object>();
 
 export type AdvisorTimerEventSubscriber = (labels: HcLabels, onItem: (item: HcStreamItem) => void) => HcEventStream;
+export type AdvisorTimerIssueEventSubscription = { close(): void; readonly done?: Promise<void> };
+export type AdvisorTimerIssueEventSubscriber = (
+  repositoryId: number,
+  onEvent: (event: unknown) => void,
+) => AdvisorTimerIssueEventSubscription;
 
 export function advisorTimerLogPath(repositoryId: number, env: NodeJS.ProcessEnv = process.env): string {
   return join(repoHarnessHome(env), 'board', `advisor-timer-${repositoryId}.jsonl`);
@@ -123,6 +169,12 @@ export interface AdvisorTimerPortsV1 extends AttentionQuotaPorts {
     readonly repository: string;
     readonly terminals: readonly BoardSeatTerminalReadV1[];
   }) => readonly (readonly number[])[] | Promise<readonly (readonly number[])[]>;
+  /** Optional effect seam for tests; defaults in verified `--watch` hosts to checking open non-parent standalone issues ready for dispatch after intake. */
+  readonly readReadyStandaloneIssues?: (input: {
+    readonly repository: string;
+    readonly open_issues: readonly BoardOpenIssueSummaryV1[];
+    readonly terminals: readonly BoardSeatTerminalReadV1[];
+  }) => readonly number[] | Promise<readonly number[]>;
   /** Optional effect seam for tests; defaults in verified `--watch` hosts to `hcGet(address).labels['herdr.space']`. */
   readonly readOrchestratorSpace?: (address: string) => string | null;
   /** Optional effect seam for tests; defaults in verified `--watch` hosts to `startAttentionWatch`. */
@@ -141,6 +193,7 @@ type AdvisorTimerParentsAuthorityV1 =
       readonly repository: string;
       readonly parents: readonly number[];
       readonly parent_details: readonly BoardParentV1[];
+      readonly open_issues: readonly BoardOpenIssueSummaryV1[];
     }
   | { readonly status: 'unavailable'; readonly reason: string };
 
@@ -153,6 +206,7 @@ function readAdvisorParentsAuthority(readParents: AdvisorTimerPortsV1['readParen
       repository: read.parents.repository,
       parents: read.parents.parents.map(parent => parent.number),
       parent_details: read.parents.parents,
+      open_issues: read.open_issues ?? [],
     };
   } catch (error) {
     return { status: 'unavailable', reason: (error instanceof Error ? error.message : String(error)).slice(0, 300) };
@@ -182,6 +236,8 @@ export function advisorTimerTicker(input: {
 }): (now: Date, wake?: AdvisorTimerWakeKind | null) => Promise<AdvisorTimerTickResultV1> {
   let deferred: { readonly scheduleKey: string; readonly retryAtMs: number; readonly reason: string } | null = null;
   let lastSentAtMs: number | null = null;
+  let lastIssuePollAtMs: number | null = null;
+  let pendingIssueChange = false;
   let previousBusy: number | null = null;
   let earlyTickAtMs: number | null = null;
   let pendingCapacityPulse = false;
@@ -233,12 +289,80 @@ export function advisorTimerTicker(input: {
     }
     : undefined);
 
+  const readReadyStandaloneIssues = input.ports.readReadyStandaloneIssues ?? (liveWatchHost
+    ? async (args: {
+      readonly repository: string;
+      readonly open_issues: readonly BoardOpenIssueSummaryV1[];
+      readonly terminals: readonly BoardSeatTerminalReadV1[];
+    }) => {
+      if (args.open_issues.every(issue => issue.sub_issues.total > 0)) return [];
+      const quota = await readAutopilotQuotaAuthority(input.ports.readQuota);
+      if (quota.status !== 'observed') return [];
+      const { seats, overrides } = input.ports.readSeats();
+      const accountQuotas = seatAccountQuotas(quota.report.accounts, seats.routing);
+      const [owner, name] = args.repository.split('/') as [string, string];
+      const candidates: BoardStandaloneIssueCandidateV1[] = [];
+      const openPrLinked = new Set<number>();
+      const cursors = new Set<string>();
+      let after: string | null = null;
+      for (let page = 0; page < STANDALONE_OPEN_PAGE_CAP; page += 1) {
+        const response = readGhJson({ repo_root: input.repo_root }, [
+          'api', 'graphql', '--hostname', 'github.com',
+          '-f', `query=${OPEN_STANDALONE_ISSUES_QUERY}`,
+          '-f', `owner=${owner}`,
+          '-f', `name=${name}`,
+          ...(after === null ? [] : ['-f', `after=${after}`]),
+        ]) as { data?: unknown; errors?: unknown } | null;
+        if (response === null || typeof response !== 'object' || response.errors !== undefined) {
+          throw new BoardSourceError('GitHub GraphQL returned errors for the standalone open issue read');
+        }
+        const decoded = decodeStandaloneOpenIssuesPage(response.data, args.repository);
+        candidates.push(...decoded.candidates);
+        for (const body of decoded.open_pr_bodies) {
+          const { closes, refs } = bodyLinks(decoded.repository, body);
+          for (const issueNumber of [...closes, ...refs]) openPrLinked.add(issueNumber);
+        }
+        if (!decoded.has_next_page) break;
+        if (decoded.end_cursor === null || cursors.has(decoded.end_cursor)) {
+          throw new BoardSourceError('the standalone open issue cursor is empty or repeats');
+        }
+        cursors.add(decoded.end_cursor);
+        after = decoded.end_cursor;
+      }
+      const liveIssues = new Set(args.terminals
+        .filter(terminal => terminal.state === 'live' && terminal.labels.seat !== undefined && isWorkerSeat(terminal.labels.seat as SeatId))
+        .map(terminal => terminal.labels.issue));
+      const ready: number[] = [];
+      for (const candidate of candidates) {
+        const thread = candidate.comments.truncated
+          ? readIssueComments({ repo_root: input.repo_root }, args.repository, candidate.number)
+          : candidate.comments;
+        const parked = readParkedItem('issue', candidate.number, thread) !== null;
+        if (isStandaloneIssueReadyAfterIntake({
+          number: candidate.number,
+          labels: candidate.labels,
+          blocked_by: candidate.blocked_by,
+          comments: thread,
+          has_open_pr: openPrLinked.has(candidate.number),
+          has_live_worker: liveIssues.has(String(candidate.number)),
+          parked,
+          seats,
+          quota: accountQuotas,
+          overrides,
+        })) {
+          ready.push(candidate.number);
+        }
+      }
+      return ready.sort((left, right) => left - right);
+    }
+    : undefined);
+
   const emitCapacityReadyIfEligible = async (
     state: AutopilotStateV1,
     terminals: readonly BoardSeatTerminalReadV1[],
     observedParents?: AdvisorTimerParentsAuthorityV1,
   ): Promise<void> => {
-    if (!pendingCapacityPulse || readReadyUnits === undefined) return;
+    if (!pendingCapacityPulse || (readReadyUnits === undefined && readReadyStandaloneIssues === undefined)) return;
     const busy = busyRepositoryWorkerCount(terminals);
     if (busy >= state.target_parallel_workers) {
       pendingCapacityPulse = false;
@@ -251,7 +375,21 @@ export function advisorTimerTicker(input: {
       pendingCapacityPulse = false;
       return;
     }
-    for (const parent of activeOpenParents(parents.parent_details, terminals)) {
+    const activeParents = activeOpenParents(parents.parent_details, terminals);
+    let standaloneIssues: readonly number[] = [];
+    if (readReadyStandaloneIssues !== undefined) {
+      try {
+        standaloneIssues = await readReadyStandaloneIssues({
+          repository: parents.repository,
+          open_issues: parents.open_issues,
+          terminals,
+        });
+      } catch (error) {
+        if (!(error instanceof DispatchError || error instanceof BoardCollectError || error instanceof BoardSourceError)) throw error;
+      }
+    }
+    for (const parent of activeParents) {
+      if (readReadyUnits === undefined) break;
       let units: readonly (readonly number[])[];
       try {
         units = await readReadyUnits({ parent: parent.number, repository: parents.repository, terminals });
@@ -266,6 +404,20 @@ export function advisorTimerTicker(input: {
         busy,
         target: state.target_parallel_workers,
         ready_units: units.length,
+        ...(standaloneIssues.length > 0 ? { standalone_issues: standaloneIssues } : {}),
+      });
+      const sent = input.host.send(orchestrator.address, text);
+      if (sent.status === 'sent' || sent.status === 'unknown') pendingCapacityPulse = false;
+      return;
+    }
+    if (standaloneIssues.length > 0) {
+      const text = formatCapacityReadyNotice({
+        repository_id: input.repository_id,
+        parent: activeParents[0]?.number ?? null,
+        busy,
+        target: state.target_parallel_workers,
+        ready_units: 0,
+        standalone_issues: standaloneIssues,
       });
       const sent = input.host.send(orchestrator.address, text);
       if (sent.status === 'sent' || sent.status === 'unknown') pendingCapacityPulse = false;
@@ -380,6 +532,10 @@ export function advisorTimerTicker(input: {
       if (wake === 'advisor_ready' && deferred !== null && isAdvisorStallSkipReason(deferred.reason)) {
         deferred = null;
       }
+      const lastDeliveredMs = lastAdvisorTickAtMs(state, lastSentAtMs);
+      if (wake === 'issue_changed' && lastDeliveredMs !== null) {
+        pendingIssueChange = true;
+      }
       const enabled = isAutopilotEnabled(state);
       const regularDueAtMs = nextAdvisorTickAtMs(state, lastSentAtMs);
       let earlyDueAtMs: number | null = null;
@@ -398,13 +554,52 @@ export function advisorTimerTicker(input: {
           await emitCapacityReadyIfEligible(state, observed.terminals.terminals);
         }
       }
-      const dueAtMs = earlyDueAtMs ?? regularDueAtMs;
-      const tickKind = earlyDueAtMs === null ? 'regular' : 'early';
+      let dueAtMs = earlyDueAtMs ?? regularDueAtMs;
+      let tickKind: 'early' | 'regular' = earlyDueAtMs === null ? 'regular' : 'early';
+      const cadenceMsForKey = advisorTickCadenceMinutes(state) * 60_000;
+      const baseScheduleKey = `${tickKind}:${enabled}:${cadenceMsForKey}:${state.last_advisor_tick_at ?? ''}:${lastSentAtMs ?? ''}`;
+      const earlyCheckKey = `early:${enabled}:${cadenceMsForKey}:${state.last_advisor_tick_at ?? ''}:${lastSentAtMs ?? ''}`;
+      const isEarlyDeferredNow = deferred !== null && deferred.scheduleKey === earlyCheckKey && nowMs < deferred.retryAtMs;
+      const isDeferredNow = deferred !== null
+        && (deferred.scheduleKey === baseScheduleKey || isEarlyDeferredNow)
+        && nowMs < deferred.retryAtMs;
+      let preReadParents: AdvisorTimerParentsAuthorityV1 | null = null;
+      if (isDeferredNow && (pendingIssueChange || isEarlyDeferredNow) && nowMs < regularDueAtMs) {
+        tickKind = 'early';
+      } else if (!isDeferredNow && lastDeliveredMs !== null && nowMs < dueAtMs) {
+        const pollAnchorMs = lastIssuePollAtMs ?? lastDeliveredMs;
+        if (pendingIssueChange || nowMs >= pollAnchorMs + ISSUE_CHANGE_POLL_MS) {
+          preReadParents = readAdvisorParentsAuthority(input.ports.readParents);
+          lastIssuePollAtMs = nowMs;
+          if (preReadParents.status === 'observed') {
+            if (preReadParents.repository_id !== input.repository_id) {
+              return {
+                outcome: 'error',
+                terminal: null,
+                reason: 'repository_mismatch',
+                detail: `advisor timer repository label ${input.repository_id} does not match checkout repository ${preReadParents.repository_id} (${preReadParents.repository})`,
+                next_due_ms: null,
+              };
+            }
+            const issueDiff = diffOpenIssuesSinceTick(preReadParents.open_issues, lastDeliveredMs);
+            if (issueDiff.new_issues.length > 0 || issueDiff.changed_issues.length > 0) {
+              pendingIssueChange = true;
+              dueAtMs = nowMs;
+              tickKind = 'early';
+            } else {
+              pendingIssueChange = false;
+            }
+          } else if (pendingIssueChange) {
+            dueAtMs = nowMs;
+            tickKind = 'early';
+          }
+        }
+      }
       const schedule = checkAdvisorTimerSchedule(state, nowMs, deferred, dueAtMs, lastSentAtMs, tickKind);
       if (!schedule.ready) {
         if (schedule.clearDeferred) deferred = null;
         // Observe worker-slot drops for capacity-ready even when a regular tick is deferred (e.g. advisor busy/in reset).
-        if (enabled && readReadyUnits !== undefined && nowMs >= regularDueAtMs) {
+        if (enabled && (readReadyUnits !== undefined || readReadyStandaloneIssues !== undefined) && nowMs >= regularDueAtMs) {
           preReadTerminals = readTerminals();
           if (preReadTerminals.status === 'observed') {
             const busy = busyRepositoryWorkerCount(preReadTerminals.terminals);
@@ -412,14 +607,20 @@ export function advisorTimerTicker(input: {
             previousBusy = busy;
             if (busy >= state.target_parallel_workers) pendingCapacityPulse = false;
             else if (dropped) pendingCapacityPulse = true;
-            await emitCapacityReadyIfEligible(state, preReadTerminals.terminals);
+            await emitCapacityReadyIfEligible(state, preReadTerminals.terminals, preReadParents ?? undefined);
           }
         }
         // Reconcile active attention-watch processes on startup even if the first cycle is not due.
         if (reconcileAttentionWatch !== undefined && !reconciledOnStartup) {
-          const startupParents = readAdvisorParentsAuthority(input.ports.readParents);
+          const startupParents = preReadParents ?? readAdvisorParentsAuthority(input.ports.readParents);
           if (startupParents.status === 'observed' && startupParents.repository_id === input.repository_id) {
             reconcileActiveWatchers(startupParents.parent_details, preReadTerminals ?? readTerminals());
+          }
+        }
+        if (deferred === null && lastDeliveredMs !== null && schedule.result.next_due_ms !== null) {
+          const nextIssuePollMs = Math.max(1, (lastIssuePollAtMs ?? lastDeliveredMs) + ISSUE_CHANGE_POLL_MS - nowMs);
+          if (nextIssuePollMs < schedule.result.next_due_ms) {
+            return { ...schedule.result, next_due_ms: nextIssuePollMs };
           }
         }
         return schedule.result;
@@ -429,7 +630,7 @@ export function advisorTimerTicker(input: {
       const retryLimitMs = tickKind === 'early' ? regularDueAtMs - nowMs : Infinity;
       const deferMs = Math.min(AUTOPILOT_BUSY_RETRY_MS, cadenceMs, retryLimitMs);
 
-      const parents = readAdvisorParentsAuthority(input.ports.readParents);
+      const parents = preReadParents ?? readAdvisorParentsAuthority(input.ports.readParents);
       if (parents.status === 'unavailable') {
         deferred = { scheduleKey, retryAtMs: nowMs + deferMs, reason: 'board_unavailable' };
         return { outcome: 'skipped', terminal: null, reason: 'board_unavailable', detail: parents.reason, next_due_ms: deferMs };
@@ -443,10 +644,14 @@ export function advisorTimerTicker(input: {
           next_due_ms: null,
         };
       }
+      lastIssuePollAtMs = nowMs;
+      const issueDiff = diffOpenIssuesSinceTick(parents.open_issues, lastDeliveredMs);
       const parentsAuthority: AdvisorParentsAuthorityV1 = {
         status: 'observed',
         repository: parents.repository,
         parents: parents.parents,
+        ...(issueDiff.new_issues.length > 0 ? { new_issues: issueDiff.new_issues } : {}),
+        ...(issueDiff.changed_issues.length > 0 ? { changed_issues: issueDiff.changed_issues } : {}),
       };
 
       const quota = await readAutopilotQuotaAuthority(input.ports.readQuota);
@@ -472,7 +677,7 @@ export function advisorTimerTicker(input: {
           pendingCapacityPulse = true;
         }
         await emitCapacityReadyIfEligible(state, terminals.terminals, parents);
-        if (tickKind === 'early' && busy >= state.target_parallel_workers) {
+        if (tickKind === 'early' && !pendingIssueChange && busy >= state.target_parallel_workers) {
           earlyTickAtMs = null;
           return { outcome: 'skipped', terminal: null, reason: 'not_due', detail: null, next_due_ms: regularDueAtMs - nowMs };
         }
@@ -518,8 +723,14 @@ export function advisorTimerTicker(input: {
       lock.assertOwned();
       const delivered = deliverAutopilotTick(input.host, input.ports.recordTick, plan, now, deferMs, () => {
         lastSentAtMs = nowMs;
+        lastIssuePollAtMs = nowMs;
+        pendingIssueChange = false;
         earlyTickAtMs = null;
       });
+      if (delivered.outcome === 'sent' || delivered.outcome === 'unknown') {
+        lastIssuePollAtMs = nowMs;
+        pendingIssueChange = false;
+      }
       if (delivered.outcome === 'send_failed') deferred = { scheduleKey, retryAtMs: nowMs + deferMs, reason: delivered.reason ?? 'send_failed' };
       return delivered;
     } catch (error) {
@@ -540,8 +751,9 @@ export function advisorTimerTicker(input: {
 }
 
 const WAKE_PRIORITY: Readonly<Record<AdvisorTimerWakeKind, number>> = {
-  advisor_ready: 4,
-  worker_changed: 3,
+  advisor_ready: 5,
+  worker_changed: 4,
+  issue_changed: 3,
   orchestrator_ready: 2,
   missed: 1,
 };
@@ -584,14 +796,19 @@ interface AdvisorTimerWakeHub {
 
 function createAdvisorTimerWakeHub(
   repositoryId: number,
-  subscribe: AdvisorTimerEventSubscriber,
+  subscribe: AdvisorTimerEventSubscriber | null,
   reconnectMs: number,
   signal?: AbortSignal,
+  issueEvents?: {
+    readonly subscribe: AdvisorTimerIssueEventSubscriber;
+    readonly repository?: string;
+  },
 ): AdvisorTimerWakeHub {
   const initialReconnectMs = Math.max(10, reconnectMs);
   let closed = false;
   let connectedOnce = false;
   let stream: HcEventStream | null = null;
+  let issueSubscription: AdvisorTimerIssueEventSubscription | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let nextReconnectMs = initialReconnectMs;
   let snapshotSeq = -1;
@@ -648,7 +865,7 @@ function createAdvisorTimerWakeHub(
   };
 
   const scheduleReconnect = (): void => {
-    if (closed || reconnectTimer !== null) return;
+    if (closed || subscribe === null || reconnectTimer !== null) return;
     const delay = nextReconnectMs;
     nextReconnectMs = Math.min(nextReconnectMs * 2, AUTOPILOT_STATE_REFRESH_MS);
     reconnectTimer = setTimeout(() => {
@@ -659,7 +876,7 @@ function createAdvisorTimerWakeHub(
   };
 
   const connect = (): void => {
-    if (closed || stream !== null) return;
+    if (closed || subscribe === null || stream !== null) return;
     let next: HcEventStream;
     try {
       next = subscribe({ [RH_LABEL.repository]: String(repositoryId) }, handleItem);
@@ -677,6 +894,21 @@ function createAdvisorTimerWakeHub(
     next.done.then(onEnd, onEnd);
   };
 
+  const connectIssueEvents = (): void => {
+    if (closed || issueEvents === undefined || issueSubscription !== null) return;
+    const next = issueEvents.subscribe(repositoryId, (event) => {
+      if (closed) return;
+      const wake = classifyBotIssueEvent(event, issueEvents.repository);
+      if (wake !== null) triggerWake(wake);
+    });
+    issueSubscription = next;
+    const onEnd = () => {
+      if (issueSubscription !== next) return;
+      issueSubscription = null;
+    };
+    next.done?.then(onEnd, onEnd);
+  };
+
   const close = (): void => {
     if (closed) return;
     closed = true;
@@ -687,6 +919,9 @@ function createAdvisorTimerWakeHub(
     const current = stream;
     stream = null;
     current?.close();
+    const currentIssue = issueSubscription;
+    issueSubscription = null;
+    currentIssue?.close();
     if (waiter !== null) {
       const wake = waiter;
       waiter = null;
@@ -700,6 +935,7 @@ function createAdvisorTimerWakeHub(
   }
 
   connect();
+  connectIssueEvents();
 
   return {
     consumeNextWake(): AdvisorTimerWakeKind | null {
@@ -709,7 +945,7 @@ function createAdvisorTimerWakeHub(
     },
     waitOrTimeout(ms: number): Promise<void> {
       if (closed || nextWake !== null) return Promise.resolve();
-      if (stream === null && reconnectTimer === null) connect();
+      if (subscribe !== null && stream === null && reconnectTimer === null) connect();
       return new Promise<void>(resolve => {
         const timer = setTimeout(() => {
           waiter = null;
@@ -730,6 +966,8 @@ const cycleWakeHubs = new WeakMap<Function, AdvisorTimerWakeHub>();
 
 export interface AdvisorTimerCycleInput {
   readonly repository_id: number;
+  /** Optional `owner/name` repository filter for `subscribeIssueEvents` tests. */
+  readonly repository?: string;
   readonly tick: (now: Date, wake?: AdvisorTimerWakeKind | null) => AdvisorTimerTickResultV1 | Promise<AdvisorTimerTickResultV1>;
   readonly log_path: string;
   readonly refresh_ms?: number;
@@ -737,6 +975,8 @@ export interface AdvisorTimerCycleInput {
   readonly sleep?: (ms: number) => Promise<void>;
   /** Optional `hcEvents` subscriber for tests; defaults to `hcEvents` when `sleep` is omitted. */
   readonly subscribeEvents?: AdvisorTimerEventSubscriber;
+  /** Optional `repo-harness.bot-event/v1` issue event subscriber for `<1s` open-issue change wakes (#3833). */
+  readonly subscribeIssueEvents?: AdvisorTimerIssueEventSubscriber;
   /** Reconnect delay (ms) after an `hcEvents` stream closes or errors. */
   readonly reconnect_ms?: number;
   /** Optional abort signal that tears down any persistent `hcEvents` hub for this ticker. */
@@ -751,7 +991,7 @@ export interface AdvisorTimerCycleInput {
 export async function runAdvisorTimerCycle(input: AdvisorTimerCycleInput): Promise<AdvisorTimerTickResultV1> {
   const now = input.now ?? (() => new Date());
   const refreshMs = Math.max(1, input.refresh_ms ?? AUTOPILOT_STATE_REFRESH_MS);
-  const useEventHub = input.subscribeEvents !== undefined || input.sleep === undefined;
+  const useEventHub = input.subscribeEvents !== undefined || input.subscribeIssueEvents !== undefined || input.sleep === undefined;
   let hub = useEventHub ? cycleWakeHubs.get(input.tick) : undefined;
   const wake = hub?.consumeNextWake() ?? null;
   const started = now();
@@ -784,12 +1024,19 @@ export async function runAdvisorTimerCycle(input: AdvisorTimerCycleInput): Promi
   const waitMs = Math.max(1, wakeAt - completedMs);
   if (useEventHub) {
     if (hub === undefined) {
-      const subscribe = input.subscribeEvents ?? ((labels, onItem) => hcEvents(labels, onItem));
+      const subscribe: AdvisorTimerEventSubscriber | null = input.subscribeEvents !== undefined
+        ? input.subscribeEvents
+        : input.sleep === undefined && input.subscribeIssueEvents === undefined
+          ? ((labels, onItem) => hcEvents(labels, onItem))
+          : null;
       hub = createAdvisorTimerWakeHub(
         input.repository_id,
         subscribe,
         input.reconnect_ms ?? ADVISOR_TIMER_EVENT_RECONNECT_MS,
         input.signal,
+        input.subscribeIssueEvents !== undefined
+          ? { subscribe: input.subscribeIssueEvents, repository: input.repository }
+          : undefined,
       );
       cycleWakeHubs.set(input.tick, hub);
     }
