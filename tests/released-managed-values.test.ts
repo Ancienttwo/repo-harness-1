@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import {
   buildReleasedManagedValues,
@@ -269,6 +269,114 @@ describe("released managed values", () => {
       });
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects untagged repo-harness.sh installer execution and handles merge direction plus CRLF normalization (#3830)", async () => {
+    const outer = tmpWorkspace("released-managed-values-merge");
+    const repoRoot = join(outer, "repo");
+    const sentinel = join(outer, "executed-installer-sentinel");
+    const writeFile = (path: string, text: string) => {
+      mkdirSync(join(repoRoot, path, ".."), { recursive: true });
+      writeFileSync(join(repoRoot, path), text);
+    };
+    const baseBashLib = [
+      "pi_factor_factory_gitignore_entries() { printf '%s\\n' .claude/.factor-cache/; }",
+      "pi_default_runtime_block() { printf '%s\\n%s\\n%s\\n' '# BEGIN: x' \"$1\" '# END: x'; }",
+      "pi_ensure_task_sync() {",
+      '  pkg.scripts["check:brain"] = "repo-harness brain check";',
+      "}",
+      "",
+    ].join("\n");
+    const freeBashLib = "pi_install_factor_factory() {\n  return 0\n}\n";
+    const stopHook = { hooks: { Stop: [{ hooks: [{ type: "command", command: "repo-harness-hook Stop --route default" }] }] } };
+    const featHook = {
+      hooks: {
+        ...stopHook.hooks,
+        PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "repo-harness-hook PostToolUse --route feat" }] }],
+      },
+    };
+    const standardPlanSource = readFileSync(join(REPO_ROOT, "src/effects/adoption/standard-plan.ts"), "utf8");
+    const packageScriptsText = (extra?: Record<string, string>) => {
+      const entries = Object.entries({ "check:brain": "repo-harness brain check", ...extra })
+        .map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)},`)
+        .join("\n");
+      return `export const MANAGED_PACKAGE_SCRIPTS: Readonly<Record<string, string>> = {\n${entries}\n};\n`;
+    };
+    try {
+      mkdirSync(repoRoot, { recursive: true });
+      initGitRepo(repoRoot);
+      writeFile("scripts/lib/project-init-lib.sh", baseBashLib);
+      commitAll(repoRoot, "v0.1.2");
+      expect(run("git", ["tag", "v0.1.2"], repoRoot).status).toBe(0);
+
+      writeFile("scripts/lib/project-init-lib.sh", freeBashLib);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.4" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.4" }));
+      writeFile("src/effects/adoption/standard-plan.ts", standardPlanSource);
+      writeFile("src/core/adoption/package-scripts.ts", packageScriptsText());
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(stopHook));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.4]\n\n- Base.\n");
+      commitAll(repoRoot, "v0.38.4");
+      expect(run("git", ["tag", "v0.38.4"], repoRoot).status).toBe(0);
+      const base0384 = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
+
+      // (1) P1 untagged-legacy-installer-execution: untagged candidate scripts/repo-harness.sh fails closed without executing.
+      expect(run("git", ["checkout", "-b", "untrusted-installer", base0384], repoRoot).status).toBe(0);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.5" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.5" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5]\n\n- Prep.\n\n## [0.38.4]\n\n- Base.\n");
+      writeFile("scripts/repo-harness.sh", `#!/usr/bin/env bash\ntouch "${sentinel}"\n\nbuild_hooks_json() {\n  touch "${sentinel}"\n  echo "{}"\n}\n`);
+      commitAll(repoRoot, "untrusted installer");
+      await expect(buildReleasedManagedValues(repoRoot)).rejects.toThrow("untrusted scripts/repo-harness.sh build_hooks_json blob");
+      expect(existsSync(sentinel)).toBe(false);
+
+      // (2) P1 pending-ledger-merge-direction (a): prep branch runs git merge main after main updated package-scripts.ts.
+      expect(run("git", ["checkout", "-b", "prep-0.38.5", base0384], repoRoot).status).toBe(0);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.5" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.5" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5] - 2026-12-03\n\n- Prep.\n\n## [0.38.4]\n\n- Base.\n");
+      commitAll(repoRoot, "prepare 0.38.5");
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      writeFile("src/core/adoption/package-scripts.ts", packageScriptsText({ "check:prep-merge": "rh run prep-merge" }));
+      commitAll(repoRoot, "main updates MANAGED_PACKAGE_SCRIPTS");
+
+      expect(run("git", ["checkout", "prep-0.38.5"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "merge main into prep", "main"], repoRoot).status).toBe(0);
+      const mergedIntoPrep = await buildReleasedManagedValues(repoRoot);
+      expect(mergedIntoPrep.packageScripts["check:prep-merge"]).toContain("rh run prep-merge");
+
+      // (3) P2 release-section-normalization: CRLF + trailing blank lines in ## [0.38.5] do not treat a later commit as amending 0.38.5.
+      const prepSyncRendered = renderReleasedManagedValues(mergedIntoPrep);
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(featHook));
+      writeFile("docs/CHANGELOG.md", "# Changelog\r\n\r\n## [0.38.5] - 2026-12-03\r\n\r\n- Prep.\r\n\r\n\r\n## [0.38.4]\r\n\r\n- Base.\r\n");
+      commitAll(repoRoot, "crlf only changelog plus feat hook");
+      expect(renderReleasedManagedValues(await buildReleasedManagedValues(repoRoot))).toBe(prepSyncRendered);
+
+      // (4) P1 pending-ledger-merge-direction (b): feature branch created BEFORE prep modifies hooks and merges main AFTER prep landed on main.
+      expect(run("git", ["checkout", "-b", "feat-before-prep", base0384], repoRoot).status).toBe(0);
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(featHook));
+      commitAll(repoRoot, "feature changes hook before prep merges to main");
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.5" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.5" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5] - 2026-12-03\n\n- Main prep.\n\n## [0.38.4]\n\n- Base.\n");
+      commitAll(repoRoot, "prep 0.38.5 lands on main");
+      const mainPrepRendered = renderReleasedManagedValues(await buildReleasedManagedValues(repoRoot));
+
+      expect(run("git", ["checkout", "feat-before-prep"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "merge main with prep into feat", "main"], repoRoot).status).toBe(0);
+      const featMergedMain = await buildReleasedManagedValues(repoRoot);
+      expect(featMergedMain.hookRenderings.entries).not.toContainEqual({
+        event: "PostToolUse",
+        block: { matcher: "Edit" },
+        hook: { command: "repo-harness-hook PostToolUse --route feat", type: "command" },
+      });
+      expect(renderReleasedManagedValues(featMergedMain)).toBe(mainPrepRendered);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
     }
   });
 });

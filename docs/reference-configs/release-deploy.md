@@ -7,9 +7,10 @@
 This repo keeps deployment contract surfaces under `deploy/` and private runtime
 state under ignored `_ops/`.
 
-Release prep is one PR. Put the CHANGELOG section, the version bumps, the
-release checklist and the `bun scripts/check-released-managed-values.ts --write`
-update to `assets/released-managed-values.v1.json` in that PR. Amending an
+Release prep is one PR. Commit the CHANGELOG section, the version bumps and the
+release checklist first, then run `bun scripts/check-released-managed-values.ts --write`
+and commit `assets/released-managed-values.v1.json` in the same PR (because the
+script reads Git commits rather than the dirty working tree). Amending an
 unpublished release's notes or checklist needs no version-stamp reset or
 re-cut. The changelog check treats a `## [x.y.z]` heading on the base as
 released, even without a tag, except the newest heading while no `v<x.y.z>` tag
@@ -83,7 +84,7 @@ published: its publish step runs, and this is not the stop at the first failure.
    A `^{}` line that names `<sha>`: the tag is done; skip.
    Any other output: stop and report.
 5. GitHub Release: run `gh release view v<version> --json tagName,isDraft,isPrerelease`.
-   Not found: run `bash scripts/release-owner-steps.sh notes <version> > /tmp/repo-harness-wt-release-<version>.notes.md && gh release create v<version> --verify-tag --title "repo-harness <version>" --notes-file /tmp/repo-harness-wt-release-<version>.notes.md`.
+   Not found: run `bash scripts/release-owner-steps.sh notes <version> <sha> > /tmp/repo-harness-wt-release-<version>.notes.md && gh release create v<version> --verify-tag --title "repo-harness <version>" --notes-file /tmp/repo-harness-wt-release-<version>.notes.md`.
    Found: skip; step 6 checks it.
 6. `bash scripts/release-owner-steps.sh check tagged <version> <sha>`
 

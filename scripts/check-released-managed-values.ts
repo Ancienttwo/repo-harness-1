@@ -148,7 +148,7 @@ function manifestsAtVersion(repoRoot: string, ref: string, version: string, chec
 function changelogSection(repoRoot: string, ref: string, version: string): string | null {
   if (!gitFileExists(repoRoot, ref, 'docs/CHANGELOG.md')) return null;
   const heading = `## [${version}]`;
-  const lines = git(repoRoot, ['cat-file', 'blob', `${ref}:docs/CHANGELOG.md`]).toString('utf8').split(/\r?\n/);
+  const lines = git(repoRoot, ['cat-file', 'blob', `${ref}:docs/CHANGELOG.md`]).toString('utf8').replaceAll('\r', '').split('\n');
   const section: string[] = [];
   let found = false;
   for (const line of lines) {
@@ -160,11 +160,30 @@ function changelogSection(repoRoot: string, ref: string, version: string): strin
     if (found && /^## \[/.test(line)) break;
     if (found) section.push(line);
   }
+  while (section.length > 0 && section.at(-1) === '') section.pop();
   return section.length > 0 ? section.join('\n') : null;
 }
 
 function commitParents(repoRoot: string, sha: string): string[] {
   return git(repoRoot, ['rev-list', '--parents', '-n', '1', sha]).toString('utf8').trim().split(/\s+/).slice(1);
+}
+
+function isAncestor(repoRoot: string, ancestor: string, descendant: string): boolean {
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
+  if (res.error) throw new Error(`git merge-base failed: ${res.error.message}`);
+  return res.status === 0;
+}
+
+function resolveMainRefOutsideHead(repoRoot: string, headSha: string, curSha: string): string | null {
+  for (const ref of ['refs/remotes/origin/main', 'refs/heads/main']) {
+    const res = spawnSync('git', ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
+    if (res.error) throw new Error(`git rev-parse failed: ${res.error.message}`);
+    if (res.status !== 0) continue;
+    const shaStr = res.stdout.toString('utf8').trim();
+    if (!shaStr || shaStr === headSha || shaStr === curSha || isAncestor(repoRoot, curSha, shaStr)) continue;
+    return shaStr;
+  }
+  return null;
 }
 
 function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: string | null, version: string): boolean {
@@ -177,17 +196,36 @@ function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: st
 
 /**
  * Walks `--first-parent` from `HEAD` to resolve the release prep/merge commit (including PR merge trees
- * whose first parent lacks `<version>`) or same-version notes/checklist amendment without following
- * post-prep feature branches onto moving `HEAD`.
+ * whose first parent lacks `<version>` and prep-branch merges of `main`) or same-version notes/checklist
+ * amendment, while keeping feature branches that merge `main` pinned to `main`'s prep commit.
  */
 function findPreparedReleaseCommit(repoRoot: string, version: string): string {
   const hasConsoleManifest = gitFileExists(repoRoot, 'HEAD', 'packages/operator-web/package.json');
-  let cur: string | null = git(repoRoot, ['rev-parse', '--verify', 'HEAD']).toString('utf8').trim();
+  const headSha = git(repoRoot, ['rev-parse', '--verify', 'HEAD']).toString('utf8').trim();
+  let cur: string | null = headSha;
   let fallback: string | null = null;
   while (cur !== null && manifestsAtVersion(repoRoot, cur, version, hasConsoleManifest)) {
-    const firstParent: string | null = commitParents(repoRoot, cur)[0] ?? null;
-    const introducedHere = firstParent === null || !manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
+    const parents = commitParents(repoRoot, cur);
+    const firstParent: string | null = parents[0] ?? null;
     const section = changelogSection(repoRoot, cur, version);
+    if (parents.length >= 2 && firstParent !== null) {
+      const p1Has = manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
+      const otherWithVersion = parents.slice(1).find((parent) => manifestsAtVersion(repoRoot, parent, version, hasConsoleManifest)) ?? null;
+      if (p1Has && otherWithVersion === null) {
+        if (section !== null) return cur;
+        if (fallback === null) fallback = cur;
+        cur = firstParent;
+        continue;
+      }
+      if (!p1Has && otherWithVersion !== null) {
+        const mainRef = resolveMainRefOutsideHead(repoRoot, headSha, cur);
+        if (mainRef !== null && isAncestor(repoRoot, otherWithVersion, mainRef)) {
+          cur = otherWithVersion;
+          continue;
+        }
+      }
+    }
+    const introducedHere = firstParent === null || !manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
     const amendedNotesHere = section !== null && (firstParent === null || changelogSection(repoRoot, firstParent, version) !== section);
     const amendedChecklistHere = commitChangesVersionChecklist(repoRoot, cur, firstParent, version);
     if (introducedHere || amendedNotesHere || amendedChecklistHere) {
@@ -252,7 +290,7 @@ class TagTree {
   }
 }
 
-const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const sha = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 
 /** The source of a top-level function, from its declaration line to the first line that is exactly `}`. */
 function functionSource(source: string, name: string): string | null {
@@ -494,9 +532,21 @@ function templateHookRenderings(tree: TagTree): HookRendering[] {
   });
 }
 
+const LEGACY_INSTALLER_SHAS = new Set<string>([
+  'e293d26ce4ac0c3489ec17ce40ea0db763ecd68ef13daa3d1715bf0337144bf2',
+  '1e35952ab64f1beb71f9aa2e056da3d17f68041a34fb1357898c810e991c56e1',
+  'c0eb418c86bb02d7d071abc3c9b1d0cfa3d9b180bd70ddd4746b6b00615c26a4',
+  '64c60af849aa23091e7ee2e89745723ab0e3074d3fbd39cfadd1828a0c58df5a',
+  'c4362e1e268ce8ed2842967e0e84cddc53effd9834c707de8efca4b492894685',
+  'f667f3896bc6de2df2791a0aa4ed3980f8021ee4c46fe4f97245941ab4eead92',
+]);
+
 /** `build_hooks_json` of the tag's installer, run with HOME in the scratch copy; null when the tag has none. */
 async function installerHookRenderings(tree: TagTree, scratch: string): Promise<HookRendering[] | null> {
   if (!tree.has(INSTALLER) || !tree.read(INSTALLER).includes('\nbuild_hooks_json() {\n')) return null;
+  if (!LEGACY_INSTALLER_SHAS.has(sha(tree.readBytes(INSTALLER)))) {
+    throw new Error(`${tree.tag}: untrusted ${INSTALLER} build_hooks_json blob`);
+  }
   const dir = join(scratch, `hooks-${tree.tag}`);
   mkdirSync(join(dir, 'home'), { recursive: true });
   tree.materialize(dir, [INSTALLER]);

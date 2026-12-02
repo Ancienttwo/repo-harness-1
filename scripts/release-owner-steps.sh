@@ -24,7 +24,7 @@ export npm_config_userconfig="$NPM_SCRATCH/user-npmrc" npm_config_globalconfig="
 export npm_config_cache="$NPM_SCRATCH/cache" npm_config_logs_dir="$NPM_SCRATCH/logs"
 
 usage() {
-  echo "usage: $0 plan <version> | notes <version> | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version> [<sha>]" >&2
+  echo "usage: $0 plan <version> | notes <version> [<sha>] | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version> [<sha>]" >&2
   exit 2
 }
 
@@ -38,23 +38,32 @@ json_field() {
 }
 
 changelog_section() {
-  local version="$1" sha="$2" with_heading="${3:-0}"
+  local version="$1" sha="$2" with_heading="${3:-0}" normalize="${4:-0}"
   git cat-file -e "$sha:docs/CHANGELOG.md" 2>/dev/null || return 0
   # awk reads to the end: an early exit would end git show with SIGPIPE, which pipefail reports as a failure.
-  git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" -v with_heading="$with_heading" '
-    index($0, heading) == 1 {
-      found = 1
-      if (with_heading == 1) print
-      next
+  git show "$sha:docs/CHANGELOG.md" | awk -v heading="## [${version}]" -v with_heading="$with_heading" -v normalize="$normalize" '
+    {
+      if (normalize == 1) sub(/\r$/, "")
+      if (index($0, heading) == 1) {
+        found = 1
+        if (with_heading == 1) lines[++n] = $0
+        next
+      }
+      if (/^## \[/) found = 0
+      if (found) lines[++n] = $0
     }
-    /^## \[/ { found = 0 }
-    found { print }
+    END {
+      if (normalize == 1) {
+        while (n > 0 && lines[n] == "") n--
+      }
+      for (i = 1; i <= n; i++) print lines[i]
+    }
   '
 }
 
 has_release_notes() {
   local version="$1" sha="$2"
-  [[ -n "$(changelog_section "$version" "$sha" 1)" ]]
+  [[ -n "$(changelog_section "$version" "$sha" 1 1)" ]]
 }
 
 manifest_version_at() {
@@ -89,9 +98,9 @@ commit_changes_release_surface() {
   local version="$1" sha="$2" cur prev
   git rev-parse -q --verify "$sha^1" >/dev/null || return 0
   both_manifests_at_version "$version" "$sha^1" || return 0
-  cur="$(changelog_section "$version" "$sha" 1)"
+  cur="$(changelog_section "$version" "$sha" 1 1)"
   if [[ -n "$cur" ]]; then
-    prev="$(changelog_section "$version" "$sha^1" 1)"
+    prev="$(changelog_section "$version" "$sha^1" 1 1)"
     [[ "$cur" != "$prev" ]] && return 0
   fi
   commit_changes_version_checklist "$version" "$sha"
@@ -261,7 +270,7 @@ A step whose result shows it is done (npm shows the version, the tag is at ${sha
    Skip if ${console_name}@${version} and ${core_name}@${version} are already on npm. Resume if only ${console_name}@${version} is on npm after settle: bash scripts/release-owner-steps.sh guard ${version} ${sha} && npm publish --auth-type=web
 3. bash scripts/release-owner-steps.sh wait ${console_name} ${version} && bash scripts/release-owner-steps.sh wait ${core_name} ${version} && bash scripts/release-owner-steps.sh check published ${version}
 4. git tag -a v${version} ${sha} -m "${core_name} ${version}" && git push ${REMOTE} v${version}
-5. bash scripts/release-owner-steps.sh notes ${version} > ${worktree}.notes.md && gh release create v${version} --repo ${slug} --verify-tag --title "${core_name} ${version}" --notes-file ${worktree}.notes.md
+5. bash scripts/release-owner-steps.sh notes ${version} ${sha} > ${worktree}.notes.md && gh release create v${version} --repo ${slug} --verify-tag --title "${core_name} ${version}" --notes-file ${worktree}.notes.md
 6. bash scripts/release-owner-steps.sh check tagged ${version} ${sha}
 
 Post-release steps, a joint decision of the orchestrator and the advisor after step 6 passes:
@@ -281,21 +290,32 @@ check_published() {
   echo "[release-owner] OK: step 3. Both packages read back at ${version}; create the tag next."
 }
 
+resolve_expected_release_commit() {
+  local version="$1" expected_sha="$2" sha
+  verify_remote_main_fresh
+  sha="$(git rev-parse -q --verify "${expected_sha}^{commit}" || true)"
+  [[ -n "$sha" ]] || fail "expected release commit ${expected_sha} does not exist."
+  git merge-base --is-ancestor "$sha" "refs/remotes/$REMOTE/main" 2>/dev/null || fail "$sha is not on $REMOTE/main."
+  both_manifests_at_version "$version" "$sha" || fail "package.json and $CONSOLE_DIR/package.json at $sha are not both version ${version}."
+  echo "$sha"
+}
+
 check_tagged() {
   local version="$1" expected_sha="${2:-}" sha refs tag_commit slug release
   if [[ -n "$expected_sha" ]]; then
-    verify_remote_main_fresh
-    sha="$(git rev-parse -q --verify "${expected_sha}^{commit}" || true)"
-    [[ -n "$sha" ]] || fail "expected release commit ${expected_sha} does not exist."
-    git merge-base --is-ancestor "$sha" "refs/remotes/$REMOTE/main" 2>/dev/null || fail "$sha is not on $REMOTE/main."
-    both_manifests_at_version "$version" "$sha" || fail "package.json and $CONSOLE_DIR/package.json at $sha are not both version ${version}."
+    sha="$(resolve_expected_release_commit "$version" "$expected_sha")"
   else
     sha="$(release_commit "$version")"
   fi
   refs="$(remote_tag_refs "$version")"
   [[ -n "$refs" ]] || fail "tag v${version} is not on $REMOTE."
   tag_commit="$(peeled_tag_commit "$refs")"
-  [[ "$tag_commit" == "$sha" ]] || fail "tag v${version} is at $tag_commit, not at the release commit $sha."
+  if [[ "$tag_commit" != "$sha" ]]; then
+    if [[ -n "$expected_sha" ]]; then
+      fail "tag v${version} is at $tag_commit, not at the release commit $sha."
+    fi
+    fail "tag v${version} is at $tag_commit, not at the release commit $sha; pass the saved plan SHA: bash scripts/release-owner-steps.sh check tagged ${version} <sha>."
+  fi
   slug="$(repository_slug)"
   release="$(gh release view "v${version}" --repo "$slug" --json tagName,isDraft,isPrerelease)" || fail "GitHub Release v${version} is missing."
   [[ "$(json_field tagName <<<"$release")" == "v${version}" ]] || fail "GitHub Release v${version} names another tag."
@@ -307,8 +327,12 @@ check_tagged() {
 case "${1:-}" in
   plan) [[ $# -eq 2 ]] || usage; plan "$2" ;;
   notes)
-    [[ $# -eq 2 ]] || usage
-    sha="$(release_commit "$2")"
+    [[ $# -eq 2 || ( $# -eq 3 && -n "$3" ) ]] || usage
+    if [[ $# -eq 3 ]]; then
+      sha="$(resolve_expected_release_commit "$2" "$3")"
+    else
+      sha="$(release_commit "$2")"
+    fi
     release_notes "$2" "$sha"
     ;;
   guard) [[ $# -eq 3 ]] || usage; guard "$2" "$3" ;;
