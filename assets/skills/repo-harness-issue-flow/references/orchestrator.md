@@ -358,8 +358,10 @@ module is in the title so that a list view shows the write scopes.
   claim is on each issue of the bundle.
 - When a worker seat is free and a bundle skips only as `blocked`, use
   `rh board dispatch --issues <unit> --early-start` if the bundle can be
-  written and tested before the blocker merges. Log the decision in one
-  line on the parent issue. Use the dependency rule in §3.
+  written and tested before the blocker merges. Check active parks in
+  `rh autopilot status` first. Use early start only when the bundle and its
+  open blockers have no active park. Log the decision in one line on the
+  parent issue. Use the dependency rule in §3.
 - Each parallel worker gets its own worktree from a clean base.
 - Run `git fetch` in the main checkout before `rh worktrees start`. The
   helper bases the worktree on the upstream of the base branch and does not
@@ -391,21 +393,12 @@ module is in the title so that a list view shows the write scopes.
   batch-parent units without waiting for per-batch or per-PR owner
   approval. Unattended dispatch and merge cover batch-parent units only,
   never standalone issues. Attach a standalone issue to a batch parent
-  before unattended dispatch or merge. `rh board dispatch` reads holds from
-  the plan block and does not skip a parked unit automatically. Before
-  dispatch, check active parks (`rh autopilot status`) and do not dispatch
-  a parked unit or its open `blocked-by` dependents. Pass `--issues <unit>`
-  to `rh board dispatch` only for ready, non-parked multi-issue units (two
-  or more distinct issue numbers). Single-issue units use bulk
-  `rh board dispatch` with temporary plan holds on the parked units to
-  exclude them. Plan holds added only for dispatch are temporary because a
-  plan hold disables the auto-pilot park bypass in `merge_order`. Right
-  after dispatch, post a superseding plan (`rh board post plan`) that
-  removes only those temporary dispatch holds and keeps the typed park
-  comments in place. `rh board triage-apply` defaults an omitted
-  `max_parallel_writers` to 5, or `target_parallel_workers` (up to 8) while
-  auto-pilot is on for the same repository. Never create synthetic issues
-  to fill seats.
+  before unattended dispatch or merge. `rh board dispatch` skips a parked
+  unit (`parked`). Ordinary dispatch also skips its open `blocked-by`
+  dependents (`blocked`).
+  `rh board triage-apply` defaults an omitted `max_parallel_writers` to 5,
+  or `target_parallel_workers` (up to 8) while auto-pilot is on for the
+  same repository. Never create synthetic issues to fill seats.
 - Match the model to the issue. Give a weaker or over-defensive model the
   issues with the tightest boundaries and the clearest acceptance checks.
   Keep contract-design issues for a strong model. When the assigned model
@@ -678,8 +671,11 @@ host's PR events or check when the worker reports.
   (`AskUserQuestion`, `ask_user_question`, or `request_user_input`). A
   modal holds the pane in `blocked` and stops incoming `hc` notices from
   workers and the advisor. When one task waits on the owner, park only
-  that task, ask the owner in plain text (or through the advisor), and
-  end the turn so `hc` messages from other seats keep arriving. A seat
+  that task. Under auto-pilot, record the wait only as a typed park with
+  `rh board post hold --target <item> --park <category> --reason "<decision>"`.
+  Ask the owner in plain text (or through the advisor). Under auto-pilot,
+  run `rh board dispatch` and `rh board merge` for the other ready units
+  in the same turn. End the turn so `hc` messages keep arriving. A seat
   started by hand without seat identity (`REPO_HARNESS_SEAT=orchestrator`)
   is not covered by the launcher or hook guard; migrate it by relaunching
   with:
@@ -987,9 +983,9 @@ non-blocking parking rules.
   `<file>` is a JSON object that holds the release `reason` (for example
   `{"reason": "Owner approved"}`). Parked PRs silence attention rules A1,
   A14, A15, and A20, and appear in `rh autopilot status`.
-  `rh board dispatch` does not skip a parked unit automatically. Before
-  dispatch, check `rh autopilot status` and do not dispatch a parked unit
-  or its open `blocked-by` dependents (§7). In `merge_order`, a park blocks
+  `rh board dispatch` skips a parked unit (`parked`). Ordinary dispatch also
+  skips its open `blocked-by` dependents (`blocked`). Check active parks
+  before using `--early-start` (§7). In `merge_order`, a park blocks
   only its own item and items with an open `blocked-by` path or stacked-PR
   dependency on it. Ordinary non-park holds keep their place in
   `merge_order`. Worked dependency case: `merge_order` is `[A, C, B]`,
