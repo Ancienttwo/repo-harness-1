@@ -1,29 +1,42 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { evaluateBoardAttention, isA22TaskSeat } from '../../core/board/attention';
+import { advanceA22ProbeObservations, evaluateBoardAttention, isTaskSeat, type A22ProbeObservationV1 } from '../../core/board/attention';
 import {
-  ADVISOR_CAP_SPAN_MS, WINDOW_WITH_WORKERS_MS, attentionFindingKey, planAttentionDeliveries,
+  ADVISOR_CAP_SPAN_MS, attentionBaseFindingKey, attentionFindingKey, deliveryTiming, liveSeatTerminals, planAttentionDeliveries,
   type AttentionHostPortsV1, type AttentionSentEntryV1, type AttentionSentV1,
 } from '../../core/board/attention-delivery';
 import type { AutopilotQuotaAuthorityV1 } from '../../core/board/autopilot';
 import type { BoardHostPortsV1, BoardV1 } from '../../core/board/board';
 import { liveSeats } from '../../core/board/desk';
 import { SEAT_IDS, isReviewSeat, type SeatId } from '../../core/board/seats-settings';
+import { BoardSourceError } from '../../core/board/source';
 import { isBlockingSeverity, type ReviewSeverity } from '../../core/review/finding-severity';
 import { repoHarnessHome } from '../repo-harness-home';
 import { readAutopilotQuotaAuthority, seatQuotaResetLookup, type AttentionQuotaPorts } from './attention-autopilot';
-import { appendAttentionLog, deliverAttentionWindow, notifyReviewReceipts, reviewWindow, sleepFor, sleepThroughWindow } from './attention-window';
-import { BoardCollectError, boardAvailabilityFailure } from './collect';
+import {
+  appendAttentionLog,
+  deliverAttentionWindow,
+  notifyReviewReceipts,
+  reviewWindow,
+  sleepFor,
+  sleepThroughWindow,
+  waitForAttentionWindow,
+  type AttentionEventSubscriber,
+  type ReviewWindowNoticeV1,
+} from './attention-window';
+import { BoardCollectError, GhOutputLimitError } from './collect';
 import type { ReviewObserver } from './review';
 
 /**
- * The resident attention watcher (#1509). It runs in an hc terminal that
+ * The resident attention watcher (#1509, #3796). It runs in an hc terminal that
  * carries the service label and the repository and parent labels of its
  * board. Each window it reads the board once, runs the attention rules, sends
- * the findings to the seat terminals and appends every finding and every send
- * attempt to its log. A provider 5xx or a gh call that ends with no exit status
- * skips one window; other board read failures end the watcher, and doctor then
- * reports it stopped.
+ * the findings to the seat terminals, waits until the next hcEvents seat
+ * transition or window deadline, and appends every finding and send attempt
+ * to its log. Recoverable board read errors (`BoardCollectError` except
+ * `GhOutputLimitError`, and `BoardSourceError`) back off `1m -> 5m -> 15m`
+ * and emit one `[rh-attention] P1 watcher-collect-error` notice on the 3rd
+ * consecutive failure; `GhOutputLimitError` remains fatal.
  */
 export class AttentionWatchError extends Error {
   constructor(message: string) {
@@ -153,7 +166,7 @@ export function attentionQuotaWatcher(ports: AttentionQuotaPorts): (board: Board
   let latestObservation = -Infinity;
   return async board => {
     if (board.execution.status !== 'observed') return undefined;
-    const live = new Set(liveSeats(board.execution.terminals).filter(terminal => isA22TaskSeat(terminal.seat)).map(terminal => terminal.seat));
+    const live = new Set(liveSeats(board.execution.terminals).filter(terminal => isTaskSeat(terminal.seat)).map(terminal => terminal.seat));
     if (live.size === 0) {
       pending.clear();
       return undefined;
@@ -195,8 +208,85 @@ export function attentionQuotaWatcher(ports: AttentionQuotaPorts): (board: Board
   };
 }
 
+const MINUTE = 60_000;
+/** Exponential-step backoff schedule (`1m -> 5m -> 15m`) for consecutive recoverable board read failures (#3796). */
+export const WATCHER_COLLECT_BACKOFF_MS: readonly [number, number, number] = Object.freeze([1 * MINUTE, 5 * MINUTE, 15 * MINUTE]);
+/** Consecutive recoverable board read failure count that emits one `[rh-attention] P1 watcher-collect-error` notice. */
+export const WATCHER_COLLECT_ALERT_ATTEMPT = 3;
+
+const ATTENTION_LOG_NAME = /^attention-([1-9][0-9]*)-[1-9][0-9]*\.jsonl$/u;
+
+interface CollectFailureState {
+  readonly failures: number;
+  readonly notified: boolean;
+  readonly finding_logged: boolean;
+}
+const collectFailureStates = new Map<string, CollectFailureState>();
+
+interface A22WindowTracker {
+  readonly board: BoardV1;
+  readonly probes: ReadonlyMap<string, A22ProbeObservationV1>;
+}
+const a22ProbeTrackers = new Map<string, A22WindowTracker>();
+
+interface DeferredWindowCarry {
+  readonly started_ms: number;
+  readonly deadline_ms: number | null;
+  readonly pending_review_by_terminal: ReadonlyMap<string, readonly ReviewWindowNoticeV1[]>;
+  readonly suppressed_refusals_by_terminal: ReadonlyMap<string, ReadonlyMap<string, number>>;
+}
+const deferredWindowCarries = new Map<string, DeferredWindowCarry>();
+
+function repositoryIdFromLogPath(path: string): number | null {
+  const match = ATTENTION_LOG_NAME.exec(basename(path));
+  return match === null ? null : Number(match[1]);
+}
+
+/** True when a board collect/decode failure should back off instead of exiting the watcher. `GhOutputLimitError` stays fatal. */
+export function isRecoverableCollectError(error: unknown): error is BoardCollectError | BoardSourceError {
+  if (error instanceof GhOutputLimitError) return false;
+  return error instanceof BoardCollectError || error instanceof BoardSourceError;
+}
+
+interface CollectErrorStageTargets {
+  readonly orchestrators: readonly string[];
+  readonly advisors: readonly string[];
+}
+
+function resolveCollectErrorStageTargets(
+  input: AttentionWindowInput,
+  repositoryId: number | null,
+): CollectErrorStageTargets {
+  const readTerminals = input.seat_terminals
+    ?? (repositoryId !== null && input.host.seatTerminals !== undefined
+      ? () => input.host.seatTerminals!(String(repositoryId))
+      : undefined);
+  if (readTerminals !== undefined) {
+    const read = readTerminals();
+    if (read.status === 'observed') {
+      return {
+        orchestrators: read.terminals
+          .filter(terminal => terminal.state === 'live' && terminal.labels.seat === 'orchestrator')
+          .map(terminal => terminal.address),
+        advisors: read.terminals
+          .filter(terminal => terminal.state === 'live' && terminal.labels.seat === 'advisor')
+          .map(terminal => terminal.address),
+      };
+    }
+  }
+  if (input.previous != null) {
+    return {
+      orchestrators: liveSeatTerminals(input.previous, 'orchestrator').map(terminal => terminal.address),
+      advisors: liveSeatTerminals(input.previous, 'advisor').map(terminal => terminal.address),
+    };
+  }
+  return { orchestrators: [], advisors: [] };
+}
+
 export interface AttentionWindowInput {
   readonly parent: number;
+  /** Optional numeric GitHub repository id for `hcEvents` subscription; defaults to parsing `log_path`. */
+  readonly repository_id?: number;
   readonly deliver: boolean;
   /** The same code path as `board review --parent <n>`; set only when the watcher starts with `--review`, which needs `deliver`. */
   readonly review?: (observe: ReviewObserver) => Promise<unknown>;
@@ -210,8 +300,13 @@ export interface AttentionWindowInput {
   /** The board that the window before read; A22 compares with it. */
   readonly previous?: BoardV1 | null;
   readonly host: AttentionHostPortsV1;
+  /** Optional effect seam to look up live stage seats when `collect` fails 3 times before any prior board was read. */
+  readonly seat_terminals?: () => ReturnType<BoardHostPortsV1['seatTerminals']>;
   readonly now?: () => Date;
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Optional `hcEvents` subscriber for tests; defaults to `hcEvents` when `sleep` is omitted and `repository_id` is known. */
+  readonly subscribe_events?: AttentionEventSubscriber;
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -232,6 +327,7 @@ export interface AttentionWindowInput {
 export async function runAttentionWindow(input: AttentionWindowInput): Promise<AttentionSentV1> {
   const now = input.now ?? (() => new Date());
   const sleep = input.sleep ?? sleepFor;
+  const repositoryId = input.repository_id ?? repositoryIdFromLogPath(input.log_path);
   const prior = input.sent ?? new Map<string, ReadonlyMap<string, AttentionSentEntryV1>>();
   const started = now();
   const window = started.toISOString();
@@ -240,33 +336,211 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
   const reviewTick = readReviews === undefined ? undefined : () => notifyReviewReceipts(input, readReviews(), log);
   reviewTick?.();
   let board: BoardV1;
-  try { board = input.collect(); } catch (error) {
-    const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-    if (!boardAvailabilityFailure(error)) throw error;
+  try {
+    board = input.collect();
+    collectFailureStates.delete(input.log_path);
+  } catch (error) {
+    if (!isRecoverableCollectError(error)) throw error;
+    const message = error.message.slice(0, 300);
+    const prevFailure = collectFailureStates.get(input.log_path);
+    const failures = (prevFailure?.failures ?? 0) + 1;
+    const alreadyNotified = prevFailure?.notified ?? false;
+    let findingLogged = prevFailure?.finding_logged ?? false;
+    let notified = alreadyNotified;
+    const backoffMs = WATCHER_COLLECT_BACKOFF_MS[Math.min(failures - 1, WATCHER_COLLECT_BACKOFF_MS.length - 1)]!;
     process.stderr.write(`${JSON.stringify({ ok: false, error: error.name, message })}\n`);
     log({ kind: 'error', message });
-    await sleepThroughWindow(started.getTime() + WINDOW_WITH_WORKERS_MS, now, sleep, REVIEW_COLLECT_TICK_MS, reviewTick);
+    if (failures >= WATCHER_COLLECT_ALERT_ATTEMPT && !alreadyNotified) {
+      const notice = `[rh-attention] P1 watcher-collect-error #${input.parent}: ${failures} consecutive board read failures (${error.name}): ${message}`;
+      const targets = resolveCollectErrorStageTargets(input, repositoryId);
+      const fallbackRoute: 'orchestrator' | 'advisor' = targets.orchestrators.length > 0
+        ? 'orchestrator'
+        : targets.advisors.length > 0 ? 'advisor' : 'orchestrator';
+      if (!input.deliver) {
+        if (!findingLogged) {
+          log({ kind: 'finding', rule: 'watcher-collect-error', route: fallbackRoute, message: notice });
+          findingLogged = true;
+        }
+        notified = true;
+      } else {
+        const sendRecords: { readonly route: 'orchestrator' | 'advisor'; readonly terminal: string; readonly outcome: 'sent' | 'send_failed'; readonly detail: string | null }[] = [];
+        let deliveredRoute: 'orchestrator' | 'advisor' | null = null;
+        for (const terminal of targets.orchestrators) {
+          const result = input.host.send(terminal, notice);
+          sendRecords.push({
+            route: 'orchestrator',
+            terminal,
+            outcome: result.status === 'sent' ? 'sent' : 'send_failed',
+            detail: result.status === 'sent' ? null : result.detail,
+          });
+          if (result.status === 'sent') {
+            notified = true;
+            deliveredRoute = 'orchestrator';
+          }
+        }
+        if (!notified) {
+          for (const terminal of targets.advisors) {
+            const result = input.host.send(terminal, notice);
+            sendRecords.push({
+              route: 'advisor',
+              terminal,
+              outcome: result.status === 'sent' ? 'sent' : 'send_failed',
+              detail: result.status === 'sent' ? null : result.detail,
+            });
+            if (result.status === 'sent') {
+              notified = true;
+              deliveredRoute = 'advisor';
+            }
+          }
+        }
+        if (!findingLogged) {
+          log({ kind: 'finding', rule: 'watcher-collect-error', route: deliveredRoute ?? fallbackRoute, message: notice });
+          findingLogged = true;
+        }
+        for (const entry of sendRecords) {
+          log({
+            kind: 'send',
+            route: entry.route,
+            terminal: entry.terminal,
+            rules: ['watcher-collect-error'],
+            outcome: entry.outcome,
+            detail: entry.detail,
+          });
+        }
+      }
+    }
+    collectFailureStates.set(input.log_path, { failures, notified, finding_logged: findingLogged });
+    await sleepThroughWindow(now().getTime() + backoffMs, now, sleep, REVIEW_COLLECT_TICK_MS, reviewTick);
     return prior;
   }
   const quota = await input.observe_quota?.(board);
-  const attention = evaluateBoardAttention(board, input.previous ?? null, { seat_quota_resets_at: quota?.resets });
+  const previousObserved = input.previous != null && input.previous.seat_liveness.status === 'observed';
+  const tracker = previousObserved ? a22ProbeTrackers.get(input.log_path) : undefined;
+  const trackerMatchesPrevious = tracker !== undefined && input.previous != null
+    && (tracker.board === input.previous
+      || (tracker.board.observed_at === input.previous.observed_at && tracker.board.seat_liveness === input.previous.seat_liveness));
+  const priorA22 = previousObserved
+    ? (trackerMatchesPrevious ? tracker.probes : advanceA22ProbeObservations(new Map(), input.previous!))
+    : undefined;
+  const attention = evaluateBoardAttention(board, input.previous ?? null, {
+    seat_quota_resets_at: quota?.resets,
+    a22_probes: priorA22,
+  });
+  a22ProbeTrackers.set(input.log_path, {
+    board,
+    probes: advanceA22ProbeObservations(priorA22 ?? new Map(), board),
+  });
   const open = new Set(attention.findings.map(attentionFindingKey));
   // A slot that keeps no open key leaves the map: a watcher that runs for days keeps no empty slot for each terminal.
   const next = new Map<string, Map<string, AttentionSentEntryV1>>();
   for (const [slot, entries] of prior) {
-    const held = [...entries].filter(([key]) => open.has(key));
+    const held = [...entries].filter(([key]) => open.has(attentionBaseFindingKey(key)));
     if (held.length > 0) next.set(slot, new Map(held));
   }
   for (const finding of attention.findings) log({ kind: 'finding', rule: finding.rule, route: finding.route, message: finding.message });
-  const reviewLines = input.review === undefined ? [] : await reviewWindow(input.review, log);
-  const plan = planAttentionDeliveries(board, attention, advisorWakes(input.log_path, started), prior, started.getTime());
-  const end = Math.min(started.getTime() + plan.window_ms, quota?.wake_at_ms ?? Infinity);
+  const nowMs = started.getTime();
+  const rawCarry = deferredWindowCarries.get(input.log_path);
+  const carry = rawCarry !== undefined && nowMs >= rawCarry.started_ms ? rawCarry : undefined;
+  const newReviewNotices = input.review === undefined ? [] : await reviewWindow(input.review, log);
+  const liveOrchestrators = liveSeatTerminals(board, 'orchestrator');
+  const reviewNoticesByTerminal = new Map<string, readonly ReviewWindowNoticeV1[]>();
+  for (const terminal of liveOrchestrators) {
+    const address = terminal.address;
+    const suppressed = carry?.suppressed_refusals_by_terminal.get(address);
+    const carried = carry?.pending_review_by_terminal.get(address) ?? [];
+    const merged: ReviewWindowNoticeV1[] = [];
+    const seen = new Set<string>();
+    for (const notice of carried) {
+      if (seen.has(notice.text)) continue;
+      seen.add(notice.text);
+      merged.push(notice);
+    }
+    for (const notice of newReviewNotices) {
+      if (seen.has(notice.text)) continue;
+      if (notice.outcome === 'refused') {
+        const suppressUntil = suppressed?.get(notice.text);
+        if (suppressUntil !== undefined && nowMs < suppressUntil) continue;
+      }
+      seen.add(notice.text);
+      merged.push(notice);
+    }
+    if (merged.length > 0) reviewNoticesByTerminal.set(address, merged);
+  }
+  const plan = planAttentionDeliveries(board, attention, advisorWakes(input.log_path, started), prior, nowMs);
+  const pollingDeadlineMs = nowMs + plan.window_ms;
+  const naturalEnd = Math.min(pollingDeadlineMs, quota?.wake_at_ms ?? Infinity);
+  const hasDeferredWork = input.deliver && (
+    plan.deliveries.some(entry => entry.timing !== 'now')
+    || liveOrchestrators.some(terminal => (reviewNoticesByTerminal.get(terminal.address)?.length ?? 0) > 0 && deliveryTiming(terminal.status) !== 'now')
+  );
+  const end = hasDeferredWork && carry?.deadline_ms != null
+    ? Math.min(naturalEnd, carry.deadline_ms)
+    : naturalEnd;
   if (!input.deliver) {
-    await sleep(Math.max(0, end - now().getTime()));
+    deferredWindowCarries.delete(input.log_path);
+    await waitForAttentionWindow({
+      repositoryId,
+      end,
+      now,
+      sleep: input.sleep,
+      subscribeEvents: input.subscribe_events,
+      signal: input.signal,
+      reviewIntervalMs: REVIEW_COLLECT_TICK_MS,
+      tick: reviewTick,
+    });
     return next;
   }
-  await deliverAttentionWindow({ parent: input.parent, host: input.host, board, plan, next, now, sleep, end, reviewLines,
-    reviewIntervalMs: REVIEW_COLLECT_TICK_MS, reviewTick, log });
+  const deliveryResult = await deliverAttentionWindow({
+    parent: input.parent,
+    repositoryId,
+    host: input.host,
+    board,
+    plan,
+    next,
+    now,
+    sleep: input.sleep,
+    subscribeEvents: input.subscribe_events,
+    signal: input.signal,
+    end,
+    reviewNoticesByTerminal,
+    reviewIntervalMs: REVIEW_COLLECT_TICK_MS,
+    reviewTick,
+    log,
+  });
+  const keepSuppressed = deliveryResult.wake_reason === 'event'
+    || (deliveryResult.wake_reason === 'deadline' && end < pollingDeadlineMs);
+  if (keepSuppressed) {
+    const cutoffMs = deliveryResult.wake_reason === 'deadline' ? Math.max(nowMs, now().getTime()) : nowMs;
+    const nextSuppressed = new Map<string, Map<string, number>>();
+    if (carry !== undefined) {
+      for (const [address, entries] of carry.suppressed_refusals_by_terminal) {
+        const kept = new Map<string, number>();
+        for (const [text, untilMs] of entries) {
+          if (untilMs > cutoffMs) kept.set(text, untilMs);
+        }
+        if (kept.size > 0) nextSuppressed.set(address, kept);
+      }
+    }
+    for (const [address, texts] of deliveryResult.attempted_refusals_by_terminal) {
+      const existing = nextSuppressed.get(address) ?? new Map<string, number>();
+      for (const text of texts) {
+        if (!existing.has(text) && pollingDeadlineMs > cutoffMs) existing.set(text, pollingDeadlineMs);
+      }
+      if (existing.size > 0) nextSuppressed.set(address, existing);
+    }
+    if (deliveryResult.deferred_pending || deliveryResult.pending_review_by_terminal.size > 0 || nextSuppressed.size > 0) {
+      deferredWindowCarries.set(input.log_path, {
+        started_ms: carry?.started_ms ?? nowMs,
+        deadline_ms: deliveryResult.deferred_pending ? end : null,
+        pending_review_by_terminal: deliveryResult.pending_review_by_terminal,
+        suppressed_refusals_by_terminal: nextSuppressed,
+      });
+    } else {
+      deferredWindowCarries.delete(input.log_path);
+    }
+  } else {
+    deferredWindowCarries.delete(input.log_path);
+  }
   return next;
 }
 
