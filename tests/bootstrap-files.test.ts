@@ -453,6 +453,7 @@ describe("Bootstrap Script Contracts", () => {
       const amendedSha = git("rev-parse", "HEAD");
       writeFileSync(join(repo, "docs/CHANGELOG.md"), "# Changelog\r\n\r\n## [1.8.0](https://example.invalid/releases/v1.8.0) - 2026-11-13\r\n\r\nAmended 1.8.0.\r\n\r\n### Upgrade\r\n\r\nRun step 1.8.0 amended.\r\n\r\n### Changed\r\n\r\n- Amended.\r\n\r\n\r\n## [1.7.0]\r\n\r\nOld.\r\n");
       git("commit", "-qam", "crlf and trailing blank line normalization only");
+      const crlfSha = git("rev-parse", "HEAD");
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       const amendedPlan = run("plan", "1.8.0");
@@ -462,6 +463,8 @@ describe("Bootstrap Script Contracts", () => {
       expect(amendedPlan.stdout).toContain(`6. bash scripts/release-owner-steps.sh check tagged 1.8.0 ${amendedSha}`);
       expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
       expect(run("notes", "1.8.0", amendedSha).stdout).toContain("- Amended.");
+      expect(run("notes", "1.8.0", crlfSha).stdout).not.toContain("\r");
+      expect(run("notes", "1.8.0", crlfSha).stdout).toBe(run("notes", "1.8.0", amendedSha).stdout);
       expect(run("notes", "1.8.0", prep180).stdout).toContain("- Change.");
       expect(run("notes", "1.8.0", first).stderr).toContain(`package.json and packages/operator-web/package.json at ${first} are not both version 1.8.0`);
       git("tag", "-a", "v1.8.0", prep180, "-m", "v1.8.0 accidental stale tag");

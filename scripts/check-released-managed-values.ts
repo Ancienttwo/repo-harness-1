@@ -174,16 +174,17 @@ function isAncestor(repoRoot: string, ancestor: string, descendant: string): boo
   return res.status === 0;
 }
 
-function resolveMainRefOutsideHead(repoRoot: string, headSha: string, curSha: string): string | null {
+function resolveMainRefsOutsideHead(repoRoot: string, headSha: string, curSha: string): string[] {
+  const refs: string[] = [];
   for (const ref of ['refs/remotes/origin/main', 'refs/heads/main']) {
     const res = spawnSync('git', ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
     if (res.error) throw new Error(`git rev-parse failed: ${res.error.message}`);
     if (res.status !== 0) continue;
     const shaStr = res.stdout.toString('utf8').trim();
     if (!shaStr || shaStr === headSha || shaStr === curSha || isAncestor(repoRoot, curSha, shaStr)) continue;
-    return shaStr;
+    refs.push(shaStr);
   }
-  return null;
+  return refs;
 }
 
 function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: string | null, version: string): boolean {
@@ -197,7 +198,7 @@ function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: st
 /**
  * Walks `--first-parent` from `HEAD` to resolve the release prep/merge commit (including PR merge trees
  * whose first parent lacks `<version>` and prep-branch merges of `main`) or same-version notes/checklist
- * amendment, while keeping feature branches that merge `main` pinned to `main`'s prep commit.
+ * amendment, while keeping feature branches (rebased, merged, or CI-prospective merges off main) pinned to `main`'s prep commit.
  */
 function findPreparedReleaseCommit(repoRoot: string, version: string): string {
   const hasConsoleManifest = gitFileExists(repoRoot, 'HEAD', 'packages/operator-web/package.json');
@@ -211,15 +212,17 @@ function findPreparedReleaseCommit(repoRoot: string, version: string): string {
     if (parents.length >= 2 && firstParent !== null) {
       const p1Has = manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
       const otherWithVersion = parents.slice(1).find((parent) => manifestsAtVersion(repoRoot, parent, version, hasConsoleManifest)) ?? null;
+      const mainRefs = resolveMainRefsOutsideHead(repoRoot, headSha, cur);
       if (p1Has && otherWithVersion === null) {
-        if (section !== null) return cur;
-        if (fallback === null) fallback = cur;
-        cur = firstParent;
-        continue;
-      }
-      if (!p1Has && otherWithVersion !== null) {
-        const mainRef = resolveMainRefOutsideHead(repoRoot, headSha, cur);
-        if (mainRef !== null && isAncestor(repoRoot, otherWithVersion, mainRef)) {
+        const olderParents = parents.slice(1);
+        if (mainRefs.some((mainRef) => olderParents.every((parent) => isAncestor(repoRoot, parent, mainRef)) && !isAncestor(repoRoot, firstParent, mainRef))) {
+          if (section !== null) return cur;
+          if (fallback === null) fallback = cur;
+          cur = firstParent;
+          continue;
+        }
+      } else if (!p1Has && otherWithVersion !== null) {
+        if (mainRefs.some((mainRef) => isAncestor(repoRoot, otherWithVersion, mainRef))) {
           cur = otherWithVersion;
           continue;
         }

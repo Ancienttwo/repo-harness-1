@@ -10,9 +10,10 @@ state under ignored `_ops/`.
 Release prep is one PR. Commit the CHANGELOG section, the version bumps and the
 release checklist first, then run `bun scripts/check-released-managed-values.ts --write`
 and commit `assets/released-managed-values.v1.json` in the same PR (because the
-script reads Git commits rather than the dirty working tree). Amending an
-unpublished release's notes or checklist needs no version-stamp reset or
-re-cut. The changelog check treats a `## [x.y.z]` heading on the base as
+script reads Git commits rather than the dirty working tree; re-run `--write`
+after merging `origin/main` into the prep branch so the ledger matches the
+integrated tree). Amending an unpublished release's notes or checklist needs no
+version-stamp reset or re-cut. The changelog check treats a `## [x.y.z]` heading on the base as
 released, even without a tag, except the newest heading while no `v<x.y.z>` tag
 holds it. A section merged earlier cannot be edited in the release prep PR.
 

@@ -140,7 +140,7 @@ release_commit() {
 # The CHANGELOG section of the version at the release commit, without its heading.
 release_notes() {
   local version="$1" sha="$2" notes
-  notes="$(changelog_section "$version" "$sha" 0)"
+  notes="$(changelog_section "$version" "$sha" 0 1)"
   [[ -n "${notes//[[:space:]]/}" ]] || fail "docs/CHANGELOG.md at $sha has no [${version}] section."
   printf '%s\n' "$notes"
 }

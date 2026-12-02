@@ -341,6 +341,7 @@ describe("released managed values", () => {
       expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
       writeFile("src/core/adoption/package-scripts.ts", packageScriptsText({ "check:prep-merge": "rh run prep-merge" }));
       commitAll(repoRoot, "main updates MANAGED_PACKAGE_SCRIPTS");
+      const main0384Scripts = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
 
       expect(run("git", ["checkout", "prep-0.38.5"], repoRoot).status).toBe(0);
       expect(run("git", ["merge", "--no-ff", "-m", "merge main into prep", "main"], repoRoot).status).toBe(0);
@@ -375,6 +376,21 @@ describe("released managed values", () => {
         hook: { command: "repo-harness-hook PostToolUse --route feat", type: "command" },
       });
       expect(renderReleasedManagedValues(featMergedMain)).toBe(mainPrepRendered);
+
+      // (5) R2 P1 pending-ledger-absorbs-older-feature-pr: CI prospective merge (p1 = main@0.38.5, p2 = un-rebased feature@0.38.4 adding managed script)
+      // must keep 0.38.5 bound to main@0.38.5 and must not absorb the feature branch's managed script.
+      expect(run("git", ["checkout", "-b", "older-feature-script", main0384Scripts], repoRoot).status).toBe(0);
+      writeFile("src/core/adoption/package-scripts.ts", packageScriptsText({
+        "check:prep-merge": "rh run prep-merge",
+        "check:feature-only": "rh run feature-only",
+      }));
+      commitAll(repoRoot, "older feature adds MANAGED_PACKAGE_SCRIPTS entry");
+
+      expect(run("git", ["checkout", "--detach", "main"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "ci prospective merge main@0.38.5 + older feature", "older-feature-script"], repoRoot).status).toBe(0);
+      const prospectiveFeatureMerge = await buildReleasedManagedValues(repoRoot);
+      expect(prospectiveFeatureMerge.packageScripts["check:feature-only"]).toBeUndefined();
+      expect(renderReleasedManagedValues(prospectiveFeatureMerge)).toBe(mainPrepRendered);
     } finally {
       rmSync(outer, { recursive: true, force: true });
     }
