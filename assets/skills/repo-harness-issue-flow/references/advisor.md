@@ -145,7 +145,7 @@ Draft one triage manifest (`repo-harness.triage-manifest/v1`, `src/core/board/tr
 - `duplicates`: canonical issue + duplicate number + reason,
 - `merge_order`: mandatory `[[#a, #b]]` batch execution units whenever `>= 2` non-conflicting issues share a module, design, or rule change (one worktree, one worker, one CI run, and one review) instead of splitting into micro-PRs.
 
-When `>= 2` accepted, `Required / CI`-passing, hold-free PRs target the same base and touch pairwise-disjoint files (`R9`), direct sequential direct merge in plan merge order via `rh board merge` / `rh publication merge` with no `batch/*` integration branch, no new PR, and no new CI run (`orchestrator.md` §9.1; combining N tested PRs onto a `batch/*` PR costs N+1 CI runs instead of N). Deliver the triage proposal under the §1 delivery rule:
+When `>= 2` accepted, `Required / CI`-passing, hold-free PRs target the same base and touch pairwise-disjoint files (`R9`), direct sequential merge in plan merge order via `rh board merge` / `rh publication merge` with no `batch/*` integration branch, no new PR, and no new CI run (`orchestrator.md` §9.1; combining N tested PRs onto a `batch/*` PR costs N+1 CI runs instead of N). Deliver the triage proposal under the §1 delivery rule:
 - With `edit` (`tmp_only`), write `/tmp/rh-triage/<repo>-<parent>.json` and validate it offline with `rh board triage-check --manifest <path>`; without `edit`, keep the exact validated manifest JSON ready for inline handoff.
 - With `gh` granted, post the typed `advisor-plan` (mandatory `bundle_audit`, `merge_strategy`, and `source_verified` fields, naming the exact validated `/tmp/rh-triage/<repo>-<parent>.json` path — plus an intake `decision` proposal with `Re: parent` when applicable) via `rh board post advisor-plan` / `rh board post decision`, run the §1 target check, and send pointer-only `[rh-notice] advisor-plan <repository id> <comment-url>` to the orchestrator. Without `gh` (or without `edit` for a manifest file), send the structured `advisor-plan` and exact manifest JSON inline via `hc send` to the orchestrator for GitHub posting and `/tmp/rh-triage/<repo>-<parent>.json` handoff. The orchestrator audits the split red lines and applies GitHub state via `rh board triage-apply --manifest <path> [--dry-run]`.
 
@@ -183,7 +183,7 @@ alone is not a result.
       singletons in `board.plan`), run §1.2 to consolidate `[[#a, #b]]` units;
       when `R9` fires (`>= 2` open non-draft, accepted, check-passing,
       hold-free, same-base PRs with non-empty pairwise-disjoint `files`),
-      direct sequential direct merge in plan merge order via `rh board merge` /
+      direct sequential merge in plan merge order via `rh board merge` /
       `rh publication merge` with no `batch/*` integration branch, no new PR,
       and no new CI run (combining N tested PRs onto a `batch/*` PR costs N+1
       CI runs instead of N; `orchestrator.md` §9.1).
@@ -199,7 +199,7 @@ alone is not a result.
       splits, bundles, or ADRs. Check `module_bundles` and
       `unbundled_candidates` against the write scope, audit `[[#a, #b]]`
       execution bundling by default when compatible issues share `target_files`,
-      `pattern:`, or write scope, and direct sequential direct merge in plan
+      `pattern:`, or write scope, and direct sequential merge in plan
       merge order when `R9` fires (`>= 2` accepted file-disjoint PRs on the
       same base) with no `batch/*` branch or new CI run.
    7. A quota change that changes a route line; a dead advisor timer or
@@ -324,10 +324,10 @@ quota authority is unavailable or unknown, and escalates
    (`Ready to dispatch` including non-I1/I2/deployment standalone issues for
    workshop auto-intake via `orch-adv` dual sign-off and mandatory `[[#a, #b]]`
    batch units whenever issues share module/design without conflict,
-   `Blocked`, `Ready to review or merge` including `batch/*` integration merge
-   proposals on `R9` when PRs target `main` and an authorized writer claim on
-   `Branch: batch/<slug>` precedes review — else keep constituent per-PR
-   merges — and `Needs the owner`).
+   `Blocked`, `Ready to review or merge` including sequential direct merge in
+   plan merge order via `rh board merge` / `rh publication merge` when `R9`
+   fires with no `batch/*` integration branch, no new PR, and no new CI run,
+   and `Needs the owner`).
    When auto-pilot is on, also apply the dual sign-off bar for Medium/High PRs,
    keep council at `N = 0` by default (list a council candidate only for an
    unsettled technical or architectural trade-off), and restrict
