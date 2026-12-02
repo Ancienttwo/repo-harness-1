@@ -53,32 +53,49 @@ manifest_version_at() {
   git show "$sha:$file" | json_field version
 }
 
+both_manifests_at_version() {
+  local version="$1" sha="$2"
+  [[ "$(manifest_version_at "$sha" package.json)" == "$version" \
+    && "$(manifest_version_at "$sha" "$CONSOLE_DIR/package.json")" == "$version" ]]
+}
+
 commit_changes_release_surface() {
-  local version="$1" sha="$2" parent_pkg parent_console
+  local version="$1" sha="$2"
   git rev-parse -q --verify "$sha^1" >/dev/null || return 0
-  parent_pkg="$(manifest_version_at "$sha^1" package.json)"
-  parent_console="$(manifest_version_at "$sha^1" "$CONSOLE_DIR/package.json")"
-  [[ "$parent_pkg" != "$version" || "$parent_console" != "$version" ]] && return 0
+  both_manifests_at_version "$version" "$sha^1" || return 0
   ! git diff --quiet "$sha^1" "$sha" -- docs/CHANGELOG.md deploy/release-checklists/
+}
+
+# After v<version> is tagged, a later checklist-only commit keeps manifests and CHANGELOG unchanged;
+# keep release_commit bound to the tagged commit rather than moving forward to the checklist update.
+is_post_tag_checklist_commit() {
+  local version="$1" candidate="$2" tag_commit="$3"
+  [[ -n "$tag_commit" && "$candidate" != "$tag_commit" ]] || return 1
+  git rev-parse -q --verify "$candidate^1" >/dev/null || return 1
+  git diff --quiet "$candidate^1" "$candidate" -- docs/CHANGELOG.md || return 1
+  git merge-base --is-ancestor "$tag_commit" "$candidate" 2>/dev/null || return 1
+  both_manifests_at_version "$version" "$candidate^1"
 }
 
 # The release commit is the newest first-parent commit on the remote main that touches a release surface
 # (manifests, CHANGELOG, or release checklists) and holds the version in both package manifests. The
 # local remote ref must equal the live remote: a stale ref would bind the steps to an old main.
 release_commit() {
-  local version="$1" live local_ref sha fallback_sha candidate pkg_ver console_ver
+  local version="$1" tag_commit="${2:-}" live local_ref tag_refs sha fallback_sha candidate
   live="$(git ls-remote "$REMOTE" refs/heads/main | cut -f1)" || fail "git ls-remote $REMOTE refs/heads/main failed."
   local_ref="$(git rev-parse -q --verify "refs/remotes/$REMOTE/main" || true)"
   [[ -n "$live" ]] || fail "git ls-remote $REMOTE refs/heads/main returned no commit."
   [[ "$live" == "$local_ref" ]] || fail "$REMOTE/main is $local_ref, the remote is $live. Run git fetch $REMOTE first."
+  if [[ $# -lt 2 ]]; then
+    tag_refs="$(remote_tag_refs "$version")"
+    [[ -z "$tag_refs" ]] || tag_commit="$(peeled_tag_commit "$tag_refs")"
+  fi
   sha=""
   fallback_sha=""
   for candidate in $(git log "$REMOTE/main" --first-parent --format=%H -- package.json "$CONSOLE_DIR/package.json" docs/CHANGELOG.md deploy/release-checklists/); do
-    pkg_ver="$(manifest_version_at "$candidate" package.json)"
-    [[ "$pkg_ver" == "$version" ]] || continue
-    console_ver="$(manifest_version_at "$candidate" "$CONSOLE_DIR/package.json")"
-    [[ "$console_ver" == "$version" ]] || continue
+    both_manifests_at_version "$version" "$candidate" || continue
     commit_changes_release_surface "$version" "$candidate" || continue
+    is_post_tag_checklist_commit "$version" "$candidate" "$tag_commit" && continue
     if has_release_notes "$version" "$candidate"; then
       sha="$candidate"
       break
@@ -173,6 +190,11 @@ remote_tag_refs() {
   printf '%s' "$refs"
 }
 
+# An annotated tag has a peeled ^{} line, which names the commit; a lightweight tag names the commit itself.
+peeled_tag_commit() {
+  awk '/\^\{\}$/ { peeled = $1 } { direct = $1 } END { print peeled ? peeled : direct }' <<<"$1"
+}
+
 repository_slug() {
   gh repo view --json nameWithOwner --jq .nameWithOwner || fail "gh repo view failed."
 }
@@ -244,12 +266,11 @@ check_published() {
 }
 
 check_tagged() {
-  local version="$1" sha refs tag_commit slug release
-  sha="$(release_commit "$version")"
+  local version="$1" refs tag_commit sha slug release
   refs="$(remote_tag_refs "$version")"
   [[ -n "$refs" ]] || fail "tag v${version} is not on $REMOTE."
-  # An annotated tag has a peeled ^{} line, which names the commit; a lightweight tag names the commit itself.
-  tag_commit="$(awk '/\^\{\}$/ { peeled = $1 } { direct = $1 } END { print peeled ? peeled : direct }' <<<"$refs")"
+  tag_commit="$(peeled_tag_commit "$refs")"
+  sha="$(release_commit "$version" "$tag_commit")"
   [[ "$tag_commit" == "$sha" ]] || fail "tag v${version} is at $tag_commit, not at the release commit $sha."
   slug="$(repository_slug)"
   release="$(gh release view "v${version}" --repo "$slug" --json tagName,isDraft,isPrerelease)" || fail "GitHub Release v${version} is missing."

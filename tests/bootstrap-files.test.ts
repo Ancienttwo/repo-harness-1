@@ -447,6 +447,14 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
+      mkdirSync(join(repo, "deploy/release-checklists"), { recursive: true });
+      writeFileSync(join(repo, "deploy/release-checklists/261113-repo-harness-1.8.0.md"), "# 1.8.0\n\nPost-tag checklist update.\n");
+      git("add", "deploy/release-checklists/261113-repo-harness-1.8.0.md");
+      git("commit", "-qm", "post-tag checklist update");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
+      expect(run("notes", "1.8.0").stdout).toContain("- Amended.");
       // The wait polls npm until it shows the version; one that never shows fails with the package name.
       const waitEnv = { RELEASE_WAIT_INTERVAL: "0", RELEASE_WAIT_POLLS: "5" };
       const shown = runIn(repo, ["wait", "repo-harness-operator-web", "9.9.9"], { ...waitEnv, NPM_VIEW: "third" });
