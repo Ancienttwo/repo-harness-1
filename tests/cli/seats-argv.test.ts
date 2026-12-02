@@ -685,23 +685,43 @@ console.log(JSON.stringify(await seatResetLaunch({ seat: "advisor", repository: 
     expect(noGh.limits.some((limit: { subject: string }) => limit.subject === "edit")).toBe(false);
   }));
 
+  test("manual agy gatekeeper launches require rh board review", withAgySeat(f => {
+    f.configure(AGY_ADVISOR, true, { gatekeeper: { ...AGY_FALLBACK, model: "gemini-4-neon-xhigh" } });
+    f.catalog([{ id: "gemini-4-neon", efforts: ["high", "xhigh"] }]);
+    const labels = ["--repository-id", "1186405141", "--pr", "42", "--json"];
+    for (const args of [
+      ["argv", "gatekeeper", ...labels],
+      ["launch", "gatekeeper", ...labels, "--space", "sp1", "--cwd", f.cwd, "--task", "Review packet"],
+    ]) {
+      const refused = f.run(args);
+      expect(refused.status, args[0]).toBe(1);
+      expect(refused.stdout).toBe("");
+      expect(JSON.parse(refused.stderr)).toMatchObject({
+        error: "seat_runtime_unsupported",
+        message: expect.stringContaining("rh board review"),
+      });
+    }
+    expect(existsSync(f.tab)).toBe(false);
+  }));
+
   test.each([
     ["gatekeeper", "gemini-4-neon-xhigh"],
     ["gatekeeper-fallback", "gemini-4-hydrogen-high"],
-  ] as const)("%s on agy carries the gatekeeper identity and denies edits", (configured, model) => withAgySeat(f => {
-    if (configured === "gatekeeper") {
-      f.configure(AGY_ADVISOR, true, { gatekeeper: { ...AGY_FALLBACK, model } });
-      f.catalog([{ id: "gemini-4-neon", efforts: ["high", "xhigh"] }]);
-    } else {
-      // The fallback launches only while the primary gatekeeper account is exhausted.
-      f.configure(AGY_ADVISOR, true, {
-        gatekeeper: { runtime: "codex", model: "gpt-6.2-sol", advisor_model: null, effort: "high", tools: ["net", "read", "shell"], fleet: [] },
-        "gatekeeper-fallback": AGY_FALLBACK,
-      });
-      writeFileSync(join(f.home, "codex-used"), "97");
-    }
-    const extraPath = { PATH: [join(f.home, "bin"), join(f.home, ".quota-bin"), "/usr/bin", "/bin"].join(delimiter) };
-    const raw = f.run(["argv", "gatekeeper", "--repository-id", "1186405141", "--pr", "42", "--json"], extraPath);
+  ] as const)("%s on agy carries the gatekeeper identity and denies edits for a bound review", (configured, model) => withAgySeat(f => {
+    const seat = { ...AGY_FALLBACK, model };
+    f.configure(AGY_ADVISOR, true, { [configured]: seat });
+    if (configured === "gatekeeper") f.catalog([{ id: "gemini-4-neon", efforts: ["high", "xhigh"] }]);
+    const seatsSource = join(import.meta.dir, "../../src/cli/commands/seats.ts");
+    const launchSource = join(import.meta.dir, "../../src/cli/commands/seats-launch.ts");
+    const labels = { repositoryId: "1186405141", pr: "42", agyReview: { label: "fixture-binding", startup: join(f.home, "review-startup") } };
+    const planned = { id: configured, seat, line: "gatekeeper fixture route" };
+    const script = `import { seatLaunch } from ${JSON.stringify(seatsSource)};
+import { writeLaunchError } from ${JSON.stringify(launchSource)};
+try {
+  console.log(JSON.stringify(await seatLaunch("gatekeeper", ${JSON.stringify(labels)}, process.env, process.cwd(), ${JSON.stringify(planned)})));
+} catch (error) { writeLaunchError(error); }`;
+    const launchBoundReview = () => spawnSync(process.execPath, ["--eval", script], { cwd: f.cwd, env: f.env, encoding: "utf8" });
+    const raw = launchBoundReview();
     expect(raw.status, raw.stderr).toBe(0);
     const gk = JSON.parse(raw.stdout);
     expect(gk.runtime).toBe("agy");
@@ -716,9 +736,9 @@ console.log(JSON.stringify(await seatResetLaunch({ seat: "advisor", repository: 
     expect(parsedSettings.permissions.allow).not.toContain("command(rh seats council)");
     expect(parsedSettings.permissions.deny).toEqual(expect.arrayContaining(["command(rh publication merge)", "command(rh board merge)", "command(gh pr merge)", "command(git reset --hard)"]));
 
-    // Removing hooks still blocks launch.
+    // Removing hooks still blocks the bound review launch.
     rmSync(f.hooks);
-    const refused = f.run(["argv", "gatekeeper", "--pr", "42", "--json"], extraPath);
+    const refused = launchBoundReview();
     expect([refused.status, JSON.parse(refused.stderr).error]).toEqual([1, "antigravity_guard_unready"]);
     expect(existsSync(join(f.home, ".gemini", "config", "agents"))).toBe(false);
     expect(existsSync(join(f.home, ".repo-harness", "seats", "agy"))).toBe(false);
