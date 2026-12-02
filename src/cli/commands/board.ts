@@ -802,11 +802,15 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
               ...(options.after === undefined ? {} : { after: options.after }),
             };
           } else if (kind === 'release-set-go') {
+            if (options.park !== undefined) {
+              throw new BoardPostFieldsError('park', 'not a field of release-set-go');
+            }
+            if (options.default !== undefined) {
+              throw new BoardPostFieldsError('default', 'not a field of release-set-go');
+            }
             fields = {
               reason: options.reason,
-              ...(options.park === undefined ? {} : { park: options.park }),
               ...(options.recommendation === undefined ? {} : { recommendation: options.recommendation }),
-              ...(options.default === undefined ? {} : { default: options.default }),
               ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
               ...(options.after === undefined ? {} : { after: options.after }),
             };

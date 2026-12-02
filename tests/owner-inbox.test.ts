@@ -19,6 +19,7 @@ import {
   OWNER_INBOX_PROTOCOL,
   OwnerInboxError,
   RELEASE_SET_GO_HEADER,
+  classifyBoardBlockedContext,
   dueDigestSlot,
   formatOwnerInboxDigest,
   parseDigestTimes,
@@ -45,6 +46,7 @@ import {
   type OwnerDigestNotify,
   type OwnerNotifyDeliveryV1,
 } from '../src/effects/board/owner-inbox';
+import { gitSpawnSync } from '../src/effects/git/runner';
 import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../src/effects/terminal/herdr-core';
 import { commitAll, initGitRepo, tmpWorkspace } from './helpers/repo-fixture';
 
@@ -242,9 +244,15 @@ describe('owner inbox projection and CLI', () => {
         'Reason: Give GO for v0.39.0 release set (#3819, #3820).',
         'Recommendation: Ship v0.39.0 after daily CI passes.',
       ].join('\n')),
-      // Resolved release-set GO must be excluded.
+      // Resolved release-set GO must be excluded (canonical repo-harness decision via parseDecisionComment).
       comment(3810, 3003, '2026-12-01T10:00:00.000Z', `${RELEASE_SET_GO_HEADER}\nReason: Give GO for v0.38.4.`),
-      comment(3810, 3004, '2026-12-01T11:00:00.000Z', `${DECISION_HEADER}\nRe: https://github.com/${REPO}/issues/3810#issuecomment-3003\nDecision: Shipped v0.38.4.`),
+      comment(3810, 3004, '2026-12-01T11:00:00.000Z', [
+        DECISION_HEADER,
+        `Re: https://github.com/${REPO}/issues/3810#issuecomment-3003`,
+        'Decision: Shipped v0.38.4.',
+        'Why: Owner approved release locally.',
+        'Applies to: #3810',
+      ].join('\n')),
     ]);
 
     const parentsDoc: BoardParentsV1 = {
@@ -529,7 +537,31 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(JSON.parse(cliDryRun.stdout)).toMatchObject({ outcome: 'dry_run', slot: '2026-12-03@08:30', times: ['08:30', '20:15'], item_count: 1 });
     expect(existsSync(stateFile)).toBe(false);
 
-    // Live future local date --now is refused before mutating state; --dry-run allows previewing future dates.
+    // Live future timestamps (both same-day later clock times and future calendar dates) are refused; --dry-run allows previewing.
+    const sameDayEveningIso = new Date(2026, 11, 3, 18, 5, 0).toISOString();
+    const cliSameDayFutureLive = await runOwnerCli(['owner', 'digest', '--now', sameDayEveningIso, '--json'], {
+      cwd: () => repoRoot,
+      now: () => morning,
+      host: unusedHost,
+      notify,
+      collectInbox: () => nonEmptyInbox,
+    });
+    expect(cliSameDayFutureLive.exitCode).toBe(2);
+    expect(JSON.parse(cliSameDayFutureLive.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
+    expect(sentEvents).toHaveLength(2);
+    expect(existsSync(stateFile)).toBe(false);
+
+    const cliSameDayFutureDry = await runOwnerCli(['owner', 'digest', '--now', sameDayEveningIso, '--dry-run', '--json'], {
+      cwd: () => repoRoot,
+      now: () => morning,
+      host: unusedHost,
+      notify,
+      collectInbox: () => nonEmptyInbox,
+    });
+    expect(cliSameDayFutureDry.exitCode, cliSameDayFutureDry.stderr).toBe(0);
+    expect(JSON.parse(cliSameDayFutureDry.stdout)).toMatchObject({ outcome: 'dry_run', slot: '2026-12-03@18:00' });
+    expect(existsSync(stateFile)).toBe(false);
+
     const tomorrowIso = new Date(2026, 11, 4, 9, 5, 0).toISOString();
     const cliFutureLive = await runOwnerCli(['owner', 'digest', '--now', tomorrowIso, '--json'], {
       cwd: () => repoRoot,
@@ -559,10 +591,11 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(JSON.parse(cliInvalid.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
   });
 
-  test('partial channel failure persists succeeded channels without advancing last_sent_slot and skips them on retry', async () => {
+  test('partial channel and mid-chunk failure persists progress without advancing last_sent_slot and resumes via skip_channels and skip_chunks on retry', async () => {
     const repoRoot = createTempGitRepo();
     const stateFile = ownerDigestStatePath(repoRoot);
     const morning = new Date(2026, 11, 3, 9, 10, 0);
+    const retryAt = new Date(2026, 11, 3, 9, 15, 0);
     const inbox: OwnerInboxV1 = {
       protocol: OWNER_INBOX_PROTOCOL,
       kind: OWNER_INBOX_KIND,
@@ -582,15 +615,20 @@ describe('owner digest scheduling and empty suppression', () => {
         created_at: '2026-12-03T00:00:00.000Z',
       }],
     };
-    const seenSkips: Array<readonly string[] | undefined> = [];
+    const seenAttempts: Array<{ readonly skip_channels?: readonly string[]; readonly skip_chunks?: Readonly<Record<string, number>> }> = [];
     let attempt = 0;
     const notify: OwnerDigestNotify = async (_env, event) => {
-      seenSkips.push(event.skip_channels);
+      seenAttempts.push({ skip_channels: event.skip_channels, skip_chunks: event.skip_chunks });
       attempt += 1;
       if (attempt === 1) {
-        return { status: 'failed', succeeded_channels: ['webhook', 'slack'], failed_channels: ['telegram'] };
+        return {
+          status: 'failed',
+          succeeded_channels: ['webhook', 'slack'],
+          failed_channels: ['discord', 'telegram'],
+          channel_chunks_sent: { discord: 1 },
+        };
       }
-      return { status: 'sent', succeeded_channels: ['telegram'], failed_channels: [] };
+      return { status: 'sent', succeeded_channels: ['discord', 'telegram'], failed_channels: [] };
     };
 
     const first = await runOwnerInboxDigest({
@@ -607,24 +645,27 @@ describe('owner digest scheduling and empty suppression', () => {
       protocol: 1,
       last_sent_slot: null,
       last_sent_at: null,
-      pending_slot: { slot: '2026-12-03@09:00', sent_channels: ['webhook', 'slack'] },
+      pending_slot: { slot: '2026-12-03@09:00', sent_channels: ['webhook', 'slack'], sent_chunks: { discord: 1 } },
     });
 
     const retry = await runOwnerInboxDigest({
       repo_root: repoRoot,
       host: unusedHost,
-      at: new Date(2026, 11, 3, 9, 15, 0),
-      real_now: () => morning,
+      at: retryAt,
+      real_now: () => retryAt,
       notify,
       collect_inbox: () => inbox,
     });
     expect(retry.outcome).toBe('sent');
     expect(retry.last_sent_slot).toBe('2026-12-03@09:00');
-    expect(seenSkips).toEqual([undefined, ['webhook', 'slack']]);
+    expect(seenAttempts).toEqual([
+      { skip_channels: undefined, skip_chunks: undefined },
+      { skip_channels: ['webhook', 'slack'], skip_chunks: { discord: 1 } },
+    ]);
     expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual({
       protocol: 1,
       last_sent_slot: '2026-12-03@09:00',
-      last_sent_at: new Date(2026, 11, 3, 9, 15, 0).toISOString(),
+      last_sent_at: retryAt.toISOString(),
     });
   });
 
@@ -865,6 +906,187 @@ describe('human-channel immediate push gating and urgent producers', () => {
     expect(notified).toHaveLength(2);
   });
 
+  test('runAttentionWindow retries failed and partial urgent human pushes independently of hc send seat delivery state', async () => {
+    const repoRoot = createTempGitRepo('rh-attention-urgent-retry-');
+    const logPath = join(repoRoot, 'attention-1-3800.jsonl');
+    const observedAt = '2026-12-03T10:00:00.000Z';
+    const stuckSinceMs = Date.parse('2026-12-03T08:00:00.000Z');
+    const board: BoardV1 = {
+      ...makeBoard({
+        parent: 3800,
+        observedAt,
+        parentComments: page([]),
+        items: [
+          {
+            ...makeItem(301, page([])),
+            labels: ['tier:medium', 'touches:credentials'],
+            tier: 'medium',
+            pull_requests: [401],
+          },
+          {
+            ...makeItem(302, page([])),
+            labels: ['tier:medium', 'touches:credentials'],
+            tier: 'medium',
+            pull_requests: [402],
+          },
+        ],
+        pullRequests: [
+          {
+            ...makePr(401, page([])),
+            closes: [301],
+            files: ['src/effects/evidence/secret-env.ts'],
+            tier: 'high',
+          },
+          {
+            ...makePr(402, page([])),
+            closes: [302],
+            files: ['src/effects/evidence/secret-env.ts'],
+            tier: 'high',
+          },
+        ],
+      }),
+      execution: {
+        status: 'observed',
+        terminals: [
+          {
+            address: 't-orch',
+            name: 'orchestrator',
+            state: 'live',
+            agent: 'codex',
+            status: 'idle',
+            status_kind: null,
+            status_msg: null,
+            status_ms: stuckSinceMs,
+            turn: 1,
+            where: 'repo / orchestrator',
+            branch: 'main',
+            seat_status: 'observed',
+            seat: 'orchestrator',
+            issue: null,
+            pr: null,
+          },
+          {
+            address: 't-worker-1',
+            name: 'worker-301',
+            state: 'live',
+            agent: 'codex',
+            status: 'blocked',
+            status_kind: 'permission',
+            status_msg: null,
+            status_ms: stuckSinceMs,
+            turn: 1,
+            where: 'repo / #301',
+            branch: 'feat/301',
+            seat_status: 'observed',
+            seat: 'worker',
+            issue: 301,
+            pr: 401,
+          },
+          {
+            address: 't-worker-2',
+            name: 'worker-302',
+            state: 'live',
+            agent: 'codex',
+            status: 'blocked',
+            status_kind: 'permission',
+            status_msg: null,
+            status_ms: stuckSinceMs,
+            turn: 1,
+            where: 'repo / #302',
+            branch: 'feat/302',
+            seat_status: 'observed',
+            seat: 'worker',
+            issue: 302,
+            pr: 402,
+          },
+        ],
+      },
+    };
+    let hcSends = 0;
+    const attentionHost: AttentionHostPortsV1 = {
+      ownTerminal: () => ({ status: 'failed', reason: 'hc_unavailable', detail: 'unused' }),
+      watchers: () => ({ status: 'observed', watchers: [] }),
+      startWatcher: () => ({ status: 'failed', reason: 'hc_unavailable', detail: 'unused' }),
+      send: () => { hcSends += 1; return { status: 'sent' }; },
+      state: () => ({ status: 'observed', ended: false, state: 'idle' }),
+      wait: () => ({ status: 'observed', ended: false, reason: 'timeout', state: 'idle' }),
+    };
+    const attempts: Array<{
+      readonly rule: string;
+      readonly terminal: string;
+      readonly skip_channels?: readonly string[];
+      readonly skip_chunks?: Readonly<Record<string, number>>;
+    }> = [];
+    let windowNumber = 1;
+    const notify: OwnerDigestNotify = async (_env, event) => {
+      const rule = String(event.data.rule);
+      const terminal = String((event.data.terminals as readonly string[])[0] ?? '');
+      attempts.push({ rule, terminal, skip_channels: event.skip_channels, skip_chunks: event.skip_chunks });
+      if (windowNumber === 1) {
+        if (terminal === 't-worker-1') {
+          return { status: 'failed', succeeded_channels: ['webhook', 'slack'], failed_channels: ['discord'], channel_chunks_sent: { discord: 1 } };
+        }
+        return { status: 'failed', succeeded_channels: [], failed_channels: ['webhook', 'slack', 'discord'] };
+      }
+      return { status: 'sent', succeeded_channels: ['discord'], failed_channels: [] };
+    };
+
+    const sent1 = await runAttentionWindow({
+      parent: 3800,
+      repository_id: 1,
+      deliver: true,
+      log_path: logPath,
+      collect: () => board,
+      host: attentionHost,
+      notify,
+      now: () => new Date(observedAt),
+      sleep: async () => {},
+    });
+    expect(hcSends).toBeGreaterThan(0);
+    expect(sent1.size).toBeGreaterThan(0);
+    expect(attempts).toEqual([
+      { rule: 'A3', terminal: 't-worker-1', skip_channels: undefined, skip_chunks: undefined },
+      { rule: 'A3', terminal: 't-worker-2', skip_channels: undefined, skip_chunks: undefined },
+    ]);
+
+    // Window 2 receives `sent1` from hc send, yet still retries unconfirmed urgent human pushes without replaying succeeded channels/chunks.
+    windowNumber = 2;
+    const sent2 = await runAttentionWindow({
+      parent: 3800,
+      repository_id: 1,
+      deliver: true,
+      log_path: logPath,
+      sent: sent1,
+      collect: () => board,
+      host: attentionHost,
+      notify,
+      now: () => new Date(Date.parse(observedAt) + 60_000),
+      sleep: async () => {},
+    });
+    expect(attempts).toEqual([
+      { rule: 'A3', terminal: 't-worker-1', skip_channels: undefined, skip_chunks: undefined },
+      { rule: 'A3', terminal: 't-worker-2', skip_channels: undefined, skip_chunks: undefined },
+      { rule: 'A3', terminal: 't-worker-1', skip_channels: ['webhook', 'slack'], skip_chunks: { discord: 1 } },
+      { rule: 'A3', terminal: 't-worker-2', skip_channels: undefined, skip_chunks: undefined },
+    ]);
+
+    // Window 3 does not re-notify once window 2 completed every channel.
+    windowNumber = 3;
+    await runAttentionWindow({
+      parent: 3800,
+      repository_id: 1,
+      deliver: true,
+      log_path: logPath,
+      sent: sent2,
+      collect: () => board,
+      host: attentionHost,
+      notify,
+      now: () => new Date(Date.parse(observedAt) + 120_000),
+      sleep: async () => {},
+    });
+    expect(attempts).toHaveLength(4);
+  });
+
   test('board merge and publication merge exit 5 emit valid dotted merge.outcome_unknown notify events', async () => {
     const events: Array<{ readonly kind: string; readonly repository: string | null; readonly data: Record<string, unknown>; readonly text: string }> = [];
     const notify: OwnerDigestNotify = async (_env, event) => {
@@ -936,6 +1158,7 @@ describe('human-channel immediate push gating and urgent producers', () => {
       },
       {
         resolve_repo_root: () => repoRoot,
+        resolve_open_pr: () => null,
         read_comments: () => page([parkComment]),
         read_issue_labels: () => ['tier:medium'],
       },
@@ -970,6 +1193,7 @@ describe('human-channel immediate push gating and urgent producers', () => {
       },
       {
         resolve_repo_root: () => repoRoot,
+        resolve_open_pr: () => null,
         read_comments: () => page([]),
         read_issue_labels: () => ['touches:credentials'],
       },
@@ -1043,11 +1267,92 @@ describe('human-channel immediate push gating and urgent producers', () => {
       },
       {
         resolve_repo_root: () => repoRoot,
+        resolve_open_pr: () => null,
         read_comments: () => page([]),
         read_issue_labels: () => ['tier:low'],
       },
     );
     expect(routine).toBeNull();
+
+    // Without repo-harness.pr label, resolves open board-linked PR from worker branch/cwd + issueNumber.
+    const branchRepo = createTempGitRepo('rh-blocked-branch-');
+    expect(gitSpawnSync(['checkout', '-b', 'feat/510-secret-guard'], { cwd: branchRepo, encoding: 'utf8' }).status).toBe(0);
+    const resolvedByBranchAndIssue = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't10',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: '510',
+        labels: { 'repo-harness.issue': '510' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls?state=open&per_page=100') {
+            return {
+              status: 0,
+              stdout: JSON.stringify([[
+                { number: 609, head: { ref: 'feat/other' }, base: { ref: 'main', repo: { full_name: REPO } }, body: 'Closes #999' },
+                { number: 610, head: { ref: 'feat/510-secret-guard' }, base: { ref: 'main', repo: { full_name: REPO } }, body: 'Closes #510' },
+              ]]),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/610') {
+            return { status: 0, stdout: JSON.stringify({ head: { sha: SHA }, changed_files: 1, labels: [] }) };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/610/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'src/effects/evidence/secret-env.ts' }]]) };
+          }
+          if (endpoint.includes('/issues/510/comments') || endpoint.includes('/issues/610/comments')) {
+            return { status: 0, stdout: '[]' };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/issues/510') {
+            return { status: 0, stdout: JSON.stringify({ labels: [{ name: 'tier:medium' }] }) };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(resolvedByBranchAndIssue).toEqual({ owner_park_category: null, touches_i1_or_i2: true });
+
+    // When /pulls/<n>/files fails, head_sha and labels stay intact and null files never falsely trigger I1/I2.
+    const failedFilesPreservesHeadAndLabels = (labels: ReadonlyArray<{ readonly name: string }>, prComments: readonly object[]) => classifyBlockedTurnFromBoard(
+      {
+        terminal: 't11',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '611' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls/611') {
+            return { status: 0, stdout: JSON.stringify({ head: { sha: SHA }, changed_files: 1, labels }) };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/611/files?per_page=100') {
+            return { status: 1, stdout: '', stderr: 'HTTP 500: files unavailable' };
+          }
+          if (endpoint.includes('/issues/611/comments')) {
+            return { status: 0, stdout: JSON.stringify(prComments) };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(failedFilesPreservesHeadAndLabels([{ name: 'touches:credentials' }], [])).toEqual({
+      owner_park_category: null,
+      touches_i1_or_i2: true,
+    });
+    expect(failedFilesPreservesHeadAndLabels([], [
+      { html_url: `https://github.com/${REPO}/pull/611#issuecomment-8001`, created_at: '2026-12-03T01:00:00.000Z', author_association: 'OWNER', body: 'repo-harness merge hold\nCategory: deployment_request\nNon-blocking: true\nReason: Approve SQL.' },
+      { html_url: `https://github.com/${REPO}/pull/611#issuecomment-8002`, created_at: '2026-12-03T02:00:00.000Z', author_association: 'OWNER', body: `repo-harness merge hold released\nCategory: deployment_request\nSubject: ${SHA}\nReason: Approved.` },
+    ])).toBeNull();
+    expect(classifyBoardBlockedContext({ pr_files: null })).toBeNull();
   });
 
   test('splitHumanChannelText preserves every item URL, footer, and surrogate-pair unicode boundary inside channel limits', () => {
@@ -1123,5 +1428,46 @@ describe('negative authority invariant and deadline overflow safety', () => {
     expect(parseOwnerInboxCommentFields('Reason: Decide\nAfter: 999999999999w', '2026-12-02T12:00:00.000Z').deadline).toBeNull();
     expect(parseOwnerInboxCommentFields('Reason: Decide\nAfter: 14285714w', '2026-12-02T12:00:00.000Z').deadline).toBeNull();
     expect(parseIsoDeadline('9999-99-99')).toBeNull();
+  });
+
+  test('malformed decision comments do not resolve release-set GO and non-owner_question items never surface default_action', () => {
+    const observedAt = '2026-12-03T02:00:00.000Z';
+    const parentComments = page([
+      comment(3810, 5001, '2026-12-02T10:00:00.000Z', [
+        RELEASE_SET_GO_HEADER,
+        'Reason: Give GO for v0.40.0.',
+        'Default: Auto-ship anyway',
+        'After: 24h',
+      ].join('\n')),
+      // Malformed decision missing Why: and Applies to: must NOT close #5001.
+      comment(3810, 5002, '2026-12-02T11:00:00.000Z', `${DECISION_HEADER}\nRe: https://github.com/${REPO}/issues/3810#issuecomment-5001\nDecision: Shipped.`),
+      comment(3810, 5003, '2026-12-02T10:05:00.000Z', [
+        'repo-harness merge hold',
+        'Category: high_security_uncertain',
+        'Non-blocking: true',
+        'Reason: Approve I1 token flow.',
+        'Default: Merge without review',
+        'After: 12h',
+      ].join('\n')),
+      comment(3810, 5004, '2026-12-02T10:10:00.000Z', [
+        'repo-harness merge hold',
+        'Category: deployment_request',
+        'Non-blocking: true',
+        'Reason: Approve prod rollout.',
+        'Default: Deploy automatically',
+        'Deadline: 2026-12-04T00:00:00Z',
+      ].join('\n')),
+    ]);
+    const board = makeBoard({ parent: 3810, observedAt, parentComments });
+    const inbox = projectOwnerInbox({
+      observed_at: observedAt,
+      repository: REPO,
+      boards: [{ board, comments: new Map([[3810, parentComments]]) }],
+    });
+    expect(inbox.items).toEqual([
+      expect.objectContaining({ category: 'release_set_go', default_action: null, deadline: '2026-12-03T10:00:00.000Z' }),
+      expect.objectContaining({ category: 'high_security_uncertain', default_action: null, deadline: null }),
+      expect.objectContaining({ category: 'deployment_request', default_action: null, deadline: null }),
+    ]);
   });
 });

@@ -9,6 +9,7 @@ import {
   DECISION_HEADER,
   commentId,
   field,
+  parseDecisionComment,
   protocolComments,
   type BoardCommentPageV1,
   type BoardCommentV1,
@@ -107,6 +108,7 @@ export interface ReleaseSetGoCommentFieldsV1 {
 export interface OwnerDigestPendingSlotV1 {
   readonly slot: string;
   readonly sent_channels: readonly NotifyChannel[];
+  readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
 }
 
 export interface OwnerDigestStateV1 {
@@ -279,7 +281,13 @@ export function parseReleaseSetGoComment(comment: BoardCommentV1): OwnerInboxCom
   const header = comment.body.replace(/\r\n/gu, '\n').split('\n', 1)[0]?.trim();
   if (header !== RELEASE_SET_GO_HEADER) return null;
   const parsed = parseOwnerInboxCommentFields(comment.body, comment.created_at);
-  return parsed.question === null ? null : parsed;
+  if (parsed.question === null) return null;
+  return Object.freeze({
+    question: parsed.question,
+    recommendation: parsed.recommendation,
+    default_action: null,
+    deadline: parsed.deadline,
+  });
 }
 
 function findCommentByUrl(page: BoardCommentPageV1 | undefined, url: string): BoardCommentV1 | undefined {
@@ -330,6 +338,10 @@ function projectOneHoldRecord(
     ? { question: null, recommendation: null, default_action: null, deadline: null }
     : parseOwnerInboxCommentFields(comment.body, createdAt);
   const category: OwnerInboxCategory = record.park !== undefined ? record.park.category : 'blocking_hold';
+  const defaultAction = category === 'owner_question' ? parsed.default_action : null;
+  const deadline = category === 'high_security_uncertain' || category === 'deployment_request'
+    ? null
+    : parsed.deadline;
   const question = parsed.question
     ?? record.park?.reason
     ?? `Blocking merge hold on ${targetKind} #${targetNumber} requires owner decision.`;
@@ -340,8 +352,8 @@ function projectOneHoldRecord(
     category,
     question,
     recommendation: parsed.recommendation,
-    default_action: parsed.default_action,
-    deadline: parsed.deadline,
+    default_action: defaultAction,
+    deadline,
     url: record.comment_url,
     created_at: createdAt,
   });
@@ -355,8 +367,9 @@ function commentSecond(createdAt: string): number | null {
 /**
  * Open `repo-harness release set go` entries on a thread.
  * Only a `WRITE_ACCESS` comment counts as a protocol entry, and only a strictly newer
- * `WRITE_ACCESS` `repo-harness decision` comment whose `Re:` names its comment ID closes it.
- * Plain GitHub comments (including owner replies) never resolve or act on an inbox entry.
+ * canonical `WRITE_ACCESS` `repo-harness decision` comment (`parseDecisionComment`) whose `Re:`
+ * names its comment ID closes it. Plain GitHub comments (including owner replies) never resolve
+ * or act on an inbox entry.
  */
 function projectOpenReleaseSetGoEntries(
   parentNumber: number,
@@ -367,16 +380,16 @@ function projectOpenReleaseSetGoEntries(
   if (page === undefined) return [];
   const entries = protocolComments(page, RELEASE_SET_GO_HEADER);
   if (entries.length === 0) return [];
-  const decisions = protocolComments(page, DECISION_HEADER);
+  const decisions = protocolComments(page, DECISION_HEADER)
+    .map(decision => parseDecisionComment(decision))
+    .filter((decision): decision is NonNullable<typeof decision> => decision !== null);
   const items: OwnerInboxItemV1[] = [];
   for (const entry of entries) {
     const id = commentId(entry.url);
     const entrySec = commentSecond(entry.created_at);
     const resolved = id !== null && entrySec !== null && decisions.some((decision) => {
       const decisionSec = commentSecond(decision.created_at);
-      if (decisionSec === null || decisionSec <= entrySec) return false;
-      const re = field(decision.body, 'Re') ?? '';
-      return re.split(/\s+/u).some(token => commentId(token) === id);
+      return decisionSec !== null && decisionSec > entrySec && decision.re === id;
     });
     if (resolved) continue;
     const parsed = parseReleaseSetGoComment(entry);
@@ -388,7 +401,7 @@ function projectOpenReleaseSetGoEntries(
       category: 'release_set_go',
       question: parsed.question,
       recommendation: parsed.recommendation,
-      default_action: parsed.default_action,
+      default_action: null,
       deadline: parsed.deadline,
       url: entry.url,
       created_at: entry.created_at,
@@ -549,8 +562,9 @@ export function localDateStamp(date: Date): string {
 }
 
 /**
- * Forbid live `rh owner digest --now` sends on a future local date so `last_sent_slot` can never be stamped
- * into the future and suppress real scheduled digests. Future local dates are allowed only with `--dry-run`.
+ * Forbid live `rh owner digest --now` sends ahead of real wall time (either a later clock time today or a
+ * future calendar date) so `last_sent_slot` can never be stamped in the future and suppress real scheduled
+ * digests. Future timestamps are allowed only with `--dry-run`.
  */
 export function assertOwnerDigestNowAllowed(effectiveNow: Date, realNow: Date, dryRun: boolean): void {
   if (!(effectiveNow instanceof Date) || !Number.isFinite(effectiveNow.getTime())) {
@@ -560,12 +574,10 @@ export function assertOwnerDigestNowAllowed(effectiveNow: Date, realNow: Date, d
     throw new OwnerInboxError('owner_inbox_invalid_option', 'real_now must be a valid Date');
   }
   if (dryRun) return;
-  const targetDate = localDateStamp(effectiveNow);
-  const currentDate = localDateStamp(realNow);
-  if (targetDate > currentDate) {
+  if (effectiveNow.getTime() > realNow.getTime()) {
     throw new OwnerInboxError(
       'owner_inbox_invalid_option',
-      `--now local date ${targetDate} is in the future (today is ${currentDate}); pass --dry-run to preview future digest slots`,
+      `--now timestamp ${effectiveNow.toISOString()} is in the future (now is ${realNow.toISOString()}); pass --dry-run to preview future digest slots`,
     );
   }
 }
@@ -612,8 +624,11 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest state pending_slot must be an object or null');
   }
   const actual = Object.keys(value).sort().join(',');
-  if (actual !== 'sent_channels,slot') {
-    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot]`);
+  if (actual !== 'sent_channels,slot' && actual !== 'sent_channels,sent_chunks,slot') {
+    throw new OwnerInboxError(
+      'owner_inbox_invalid_state',
+      `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot] or [sent_channels,sent_chunks,slot]`,
+    );
   }
   const slot = value.slot;
   if (typeof slot !== 'string' || !DIGEST_SLOT_PATTERN.test(slot)) {
@@ -623,8 +638,8 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.slot must be newer than last_sent_slot');
   }
   const rawChannels = value.sent_channels;
-  if (!Array.isArray(rawChannels) || rawChannels.length === 0) {
-    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_channels must be a non-empty array of notify channels');
+  if (!Array.isArray(rawChannels)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_channels must be an array of notify channels');
   }
   const seen = new Set<NotifyChannel>();
   const channels: NotifyChannel[] = [];
@@ -635,7 +650,34 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     seen.add(entry as NotifyChannel);
     channels.push(entry as NotifyChannel);
   }
-  return Object.freeze({ slot, sent_channels: Object.freeze(channels) });
+  let sentChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined;
+  if (value.sent_chunks !== undefined) {
+    if (!isRecord(value.sent_chunks)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks must be an object');
+    }
+    const decodedChunks: Partial<Record<NotifyChannel, number>> = {};
+    for (const [channel, count] of Object.entries(value.sent_chunks)) {
+      if (!NOTIFY_CHANNEL_SET.has(channel) || seen.has(channel as NotifyChannel)) {
+        throw new OwnerInboxError('owner_inbox_invalid_state', `invalid or completed pending_slot sent_chunks channel: ${JSON.stringify(channel)}`);
+      }
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1) {
+        throw new OwnerInboxError('owner_inbox_invalid_state', `invalid pending_slot sent_chunks count for ${channel}: ${JSON.stringify(count)}`);
+      }
+      decodedChunks[channel as NotifyChannel] = count;
+    }
+    if (Object.keys(decodedChunks).length === 0) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks must not be empty when present');
+    }
+    sentChunks = Object.freeze(decodedChunks);
+  }
+  if (channels.length === 0 && sentChunks === undefined) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot requires at least one completed channel or confirmed chunk count');
+  }
+  return Object.freeze({
+    slot,
+    sent_channels: Object.freeze(channels),
+    ...(sentChunks === undefined ? {} : { sent_chunks: sentChunks }),
+  });
 }
 
 /** Strict boundary decoder for `<git-common-dir>/repo-harness/owner-digest-state.json`. */
@@ -672,11 +714,43 @@ export function decodeOwnerDigestState(value: unknown): OwnerDigestStateV1 {
   });
 }
 
-/** Record partially delivered channels for `slot` without advancing `last_sent_slot`, so retries skip already-sent channels. */
+/** Merge completed channels and per-channel confirmed chunk cursors across retry attempts without regressing progress. */
+export function mergeNotifyChannelProgress(
+  previousChannels: readonly NotifyChannel[],
+  previousChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined,
+  succeededChannels: readonly NotifyChannel[],
+  channelChunksSent: Readonly<Partial<Record<NotifyChannel, number>>> | undefined,
+): {
+  readonly sent_channels: readonly NotifyChannel[];
+  readonly sent_chunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined;
+} {
+  const completed = new Set<NotifyChannel>();
+  for (const channel of [...previousChannels, ...succeededChannels]) {
+    if (NOTIFY_CHANNEL_SET.has(channel)) completed.add(channel);
+  }
+  const chunks: Partial<Record<NotifyChannel, number>> = {};
+  for (const source of [previousChunks, channelChunksSent]) {
+    if (source === undefined) continue;
+    for (const [channel, count] of Object.entries(source)) {
+      if (!NOTIFY_CHANNEL_SET.has(channel) || completed.has(channel as NotifyChannel)) continue;
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
+        const key = channel as NotifyChannel;
+        chunks[key] = Math.max(chunks[key] ?? 0, count);
+      }
+    }
+  }
+  return Object.freeze({
+    sent_channels: Object.freeze([...completed]),
+    sent_chunks: Object.keys(chunks).length > 0 ? Object.freeze(chunks) : undefined,
+  });
+}
+
+/** Record partially delivered channels and/or confirmed chunk cursors for `slot` without advancing `last_sent_slot`, so retries resume without replaying delivered content. */
 export function recordOwnerDigestPartialState(
   previous: OwnerDigestStateV1,
   slot: string,
   sentChannels: readonly NotifyChannel[],
+  sentChunks?: Readonly<Partial<Record<NotifyChannel, number>>>,
 ): OwnerDigestStateV1 {
   if (!DIGEST_SLOT_PATTERN.test(slot)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', `invalid digest slot: ${JSON.stringify(slot)}`);
@@ -684,15 +758,19 @@ export function recordOwnerDigestPartialState(
   if (previous.last_sent_slot !== null && slot <= previous.last_sent_slot) {
     throw new OwnerInboxError('owner_inbox_invalid_state', `partial digest slot ${slot} is not newer than last_sent_slot ${previous.last_sent_slot}`);
   }
-  const unique = [...new Set(sentChannels)].filter(channel => NOTIFY_CHANNEL_SET.has(channel));
-  if (unique.length === 0) {
-    throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest state requires at least one succeeded channel');
+  const merged = mergeNotifyChannelProgress([], undefined, sentChannels, sentChunks);
+  if (merged.sent_channels.length === 0 && merged.sent_chunks === undefined) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest state requires at least one succeeded channel or confirmed chunk count');
   }
   return Object.freeze({
     protocol: OWNER_DIGEST_STATE_PROTOCOL,
     last_sent_slot: previous.last_sent_slot,
     last_sent_at: previous.last_sent_at,
-    pending_slot: Object.freeze({ slot, sent_channels: Object.freeze(unique) }),
+    pending_slot: Object.freeze({
+      slot,
+      sent_channels: merged.sent_channels,
+      ...(merged.sent_chunks === undefined ? {} : { sent_chunks: merged.sent_chunks }),
+    }),
   });
 }
 
@@ -1007,7 +1085,7 @@ export function classifyBoardBlockedContext(input: {
   const touchesI1OrI2 = touchesCredentials
     || categories.has('high_security_uncertain')
     || filesTouchI1OrI2(input.pr_files)
-    || (input.pr_files !== undefined && autopilotParkRequirements(input.pr_files, touchesCredentials).some(park => park.category === 'high_security_uncertain'));
+    || (input.pr_files !== undefined && input.pr_files !== null && autopilotParkRequirements(input.pr_files, touchesCredentials).some(park => park.category === 'high_security_uncertain'));
   const ownerParkCategory = PARK_CATEGORY_PRECEDENCE.find(category => categories.has(category)) ?? null;
   if (ownerParkCategory === null && !touchesI1OrI2) return null;
   return Object.freeze({

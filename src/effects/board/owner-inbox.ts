@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import type { BoardHostPortsV1, BoardV1 } from '../../core/board/board';
+import { bodyLinks, type BoardHostPortsV1, type BoardV1 } from '../../core/board/board';
 import { readMergeHold } from '../../core/board/merge';
 import {
   DEFAULT_OWNER_DIGEST_TIMES,
@@ -17,6 +17,7 @@ import {
   defaultOwnerDigestState,
   dueDigestSlot,
   formatOwnerInboxDigest,
+  mergeNotifyChannelProgress,
   notifyEventRepositoryName,
   parseDigestTimes,
   projectOwnerInbox,
@@ -44,6 +45,7 @@ import {
   type BoardCollectInput,
   type GhCallResult,
 } from './collect';
+import { seatBranch } from './collect-seat-observations';
 import { BoardParentsError, collectBoardParents } from './parents';
 
 export const OWNER_DIGEST_KIND = 'repo-harness.owner-digest' as const;
@@ -54,6 +56,7 @@ export interface OwnerNotifyDeliveryV1 {
   readonly status: 'sent' | 'failed' | 'not_configured';
   readonly succeeded_channels: readonly NotifyChannel[];
   readonly failed_channels: readonly NotifyChannel[];
+  readonly channel_chunks_sent?: Readonly<Partial<Record<NotifyChannel, number>>>;
 }
 
 /** Core notify port for owner digests and urgent producers; composition root (`src/cli/index.ts`) supplies `postNotifyEventDetailed` when `peer-runtime` is selected. */
@@ -65,6 +68,7 @@ export type OwnerDigestNotify = (
     readonly data: Record<string, unknown>;
     readonly text: string;
     readonly skip_channels?: readonly NotifyChannel[];
+    readonly skip_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
   },
 ) => Promise<OwnerNotifyDeliveryV1>;
 
@@ -316,27 +320,37 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
     if (text === null) return makeResult('skipped_empty', slot, inbox, null, current.state.last_sent_slot);
     if (input.dry_run === true) return makeResult('dry_run', slot, inbox, text, current.state.last_sent_slot);
     if (input.notify === undefined) return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
-    const alreadySent = current.state.pending_slot?.slot === slot
-      ? current.state.pending_slot.sent_channels
-      : [];
+    const pendingForSlot = current.state.pending_slot?.slot === slot ? current.state.pending_slot : null;
+    const alreadySent = pendingForSlot?.sent_channels ?? [];
+    const alreadyChunks = pendingForSlot?.sent_chunks;
     const delivery = await input.notify(input.env ?? process.env, {
       repository: notifyEventRepositoryName(inbox.repository),
       kind: OWNER_DIGEST_EVENT_KIND,
       data: buildOwnerDigestWebhookData(slot, inbox, text),
       text,
       ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
+      ...(alreadyChunks !== undefined && Object.keys(alreadyChunks).length > 0 ? { skip_chunks: alreadyChunks } : {}),
     });
     if (delivery.status === 'not_configured') {
       return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
     }
     if (delivery.status === 'failed') {
-      const mergedSucceeded = [...new Set<NotifyChannel>([...alreadySent, ...delivery.succeeded_channels])];
-      if (mergedSucceeded.length > 0 && (
-        current.state.pending_slot?.slot !== slot
-        || mergedSucceeded.length > alreadySent.length
-      )) {
+      const merged = mergeNotifyChannelProgress(
+        alreadySent,
+        alreadyChunks,
+        delivery.succeeded_channels,
+        delivery.channel_chunks_sent,
+      );
+      const hasProgress = merged.sent_channels.length > 0 || merged.sent_chunks !== undefined;
+      const changed = pendingForSlot === null
+        || merged.sent_channels.length !== alreadySent.length
+        || JSON.stringify(merged.sent_chunks ?? null) !== JSON.stringify(alreadyChunks ?? null);
+      if (hasProgress && changed) {
         locked?.assertOwned();
-        writeOwnerDigestStateAtomically(statePath, recordOwnerDigestPartialState(current.state, slot, mergedSucceeded));
+        writeOwnerDigestStateAtomically(
+          statePath,
+          recordOwnerDigestPartialState(current.state, slot, merged.sent_channels, merged.sent_chunks),
+        );
       }
       return makeResult('failed', slot, inbox, text, current.state.last_sent_slot);
     }
@@ -419,6 +433,8 @@ export interface BlockedTurnBoardClassifyPorts {
   readonly timeout_ms?: number;
   readonly gh_runner?: (args: readonly string[]) => GhCallResult;
   readonly resolve_repo_root?: (facts: { readonly cwd: string | null; readonly repository: string | null }) => string | null;
+  readonly read_branch?: (cwd: string | null) => string | null;
+  readonly resolve_open_pr?: (repoRoot: string, input: { readonly issue_number: number | null; readonly branch: string | null }) => number | null;
   readonly read_comments?: (repoRoot: string, number: number) => BoardCommentPageV1;
   readonly read_pr?: (repoRoot: string, prNumber: number) => {
     readonly head_sha: string | null;
@@ -492,21 +508,67 @@ function defaultReadPullRequestMetadata(
   const head = isRecord(pr.head) && typeof pr.head.sha === 'string' ? pr.head.sha : null;
   const labels = extractLabelNames(pr.labels);
   const changedFilesCount = typeof pr.changed_files === 'number' ? pr.changed_files : null;
-  const filePages = readGhJson(ghInput, ['api', '--hostname', 'github.com', '--paginate', '--slurp', `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=100`]);
   let files: string[] | null = null;
-  if (Array.isArray(filePages) && filePages.every(Array.isArray)) {
-    const paths = new Set<string>();
-    const entries = filePages.flat();
-    for (const entry of entries) {
-      if (!isRecord(entry)) continue;
-      if (typeof entry.filename === 'string' && entry.filename !== '') paths.add(entry.filename);
-      if (typeof entry.previous_filename === 'string' && entry.previous_filename !== '') paths.add(entry.previous_filename);
+  try {
+    const filePages = readGhJson(ghInput, ['api', '--hostname', 'github.com', '--paginate', '--slurp', `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=100`]);
+    if (Array.isArray(filePages) && filePages.every(Array.isArray)) {
+      const paths = new Set<string>();
+      const entries = filePages.flat();
+      for (const entry of entries) {
+        if (!isRecord(entry)) continue;
+        if (typeof entry.filename === 'string' && entry.filename !== '') paths.add(entry.filename);
+        if (typeof entry.previous_filename === 'string' && entry.previous_filename !== '') paths.add(entry.previous_filename);
+      }
+      if (changedFilesCount === null || entries.length >= changedFilesCount) {
+        files = [...paths];
+      }
     }
-    if (changedFilesCount === null || entries.length >= changedFilesCount) {
-      files = [...paths];
-    }
+  } catch {
+    files = null;
   }
   return { head_sha: head, files, labels };
+}
+
+function defaultResolveOpenPullRequest(
+  repoRoot: string,
+  input: { readonly issue_number: number | null; readonly branch: string | null },
+  ports: BlockedTurnBoardClassifyPorts,
+): number | null {
+  const branch = input.branch !== null && input.branch !== '' && input.branch !== 'main' && input.branch !== 'master'
+    ? input.branch
+    : null;
+  if (input.issue_number === null && branch === null) return null;
+  const ghInput = { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner };
+  const pages = readGhJson(ghInput, ['api', '--hostname', 'github.com', '--paginate', '--slurp', 'repos/{owner}/{repo}/pulls?state=open&per_page=100']);
+  if (!Array.isArray(pages)) return null;
+  const rawPrs = pages.every(Array.isArray) ? pages.flat() : pages;
+  const both: number[] = [];
+  const byBranch: number[] = [];
+  const byIssue: number[] = [];
+  for (const entry of rawPrs) {
+    if (!isRecord(entry) || typeof entry.number !== 'number' || !Number.isSafeInteger(entry.number) || entry.number < 1) continue;
+    const headRef = isRecord(entry.head) && typeof entry.head.ref === 'string' ? entry.head.ref : null;
+    const headRepoFullName = isRecord(entry.head) && isRecord(entry.head.repo) && typeof entry.head.repo.full_name === 'string'
+      ? entry.head.repo.full_name
+      : null;
+    const baseRef = isRecord(entry.base) && typeof entry.base.ref === 'string' ? entry.base.ref : null;
+    const repoFullName = isRecord(entry.base) && isRecord(entry.base.repo) && typeof entry.base.repo.full_name === 'string'
+      ? entry.base.repo.full_name
+      : '';
+    const body = typeof entry.body === 'string' ? entry.body : '';
+    const isSameRepoHead = headRepoFullName === null || repoFullName === '' || headRepoFullName.toLowerCase() === repoFullName.toLowerCase();
+    const matchesBranch = branch !== null && isSameRepoHead && headRef === branch && headRef !== baseRef;
+    let linksIssue = false;
+    if (input.issue_number !== null) {
+      const links = bodyLinks(repoFullName, body);
+      linksIssue = links.closes.includes(input.issue_number) || links.refs.includes(input.issue_number);
+    }
+    if (matchesBranch && linksIssue) both.push(entry.number);
+    else if (matchesBranch) byBranch.push(entry.number);
+    else if (linksIssue) byIssue.push(entry.number);
+  }
+  const pick = (numbers: number[]): number | null => (numbers.length === 0 ? null : Math.max(...numbers));
+  return pick(both) ?? pick(byBranch) ?? pick(byIssue);
 }
 
 function defaultReadIssueLabels(
@@ -523,7 +585,8 @@ function defaultReadIssueLabels(
  * Board-derived park / I1-I2 classifier for `agent.blocked` turns in `rh herdr notify relay` (#3819).
  * Reads real GitHub park holds, `touches:credentials` labels, and PR changed paths from the terminal's
  * `repo-harness.pr`, `repo-harness.issue`, `repo-harness.parent`, or numeric `repo-harness.task` labels.
- * Fails closed to `null` (Bot webhook only) when no board item is bound or GitHub cannot be read.
+ * When `repo-harness.pr` is absent, resolves the open board-linked PR from `issueNumber` and the worker
+ * branch/cwd. Fails closed to `null` (Bot webhook only) when no board item is bound or GitHub cannot be read.
  */
 export function classifyBlockedTurnFromBoard(
   facts: {
@@ -536,7 +599,7 @@ export function classifyBlockedTurnFromBoard(
   },
   ports: BlockedTurnBoardClassifyPorts = {},
 ): BlockedBoardContextV1 | null {
-  const prNumber = positiveInteger(facts.labels['repo-harness.pr']);
+  let prNumber = positiveInteger(facts.labels['repo-harness.pr']);
   const issueNumber = positiveInteger(facts.labels['repo-harness.issue']) ?? positiveInteger(facts.task);
   const parentNumber = positiveInteger(facts.labels['repo-harness.parent']);
   if (prNumber === null && issueNumber === null && parentNumber === null) return null;
@@ -546,6 +609,22 @@ export function classifyBlockedTurnFromBoard(
     ? ports.resolve_repo_root({ cwd: facts.cwd, repository: facts.repository })
     : resolveRepoRootForBlockedTerminal({ cwd: facts.cwd, repository: facts.repository }, env);
   if (repoRoot === null) return null;
+
+  if (prNumber === null) {
+    let branch: string | null = null;
+    try {
+      branch = ports.read_branch ? ports.read_branch(facts.cwd) : seatBranch(facts.cwd);
+    } catch {
+      branch = null;
+    }
+    try {
+      prNumber = ports.resolve_open_pr
+        ? ports.resolve_open_pr(repoRoot, { issue_number: issueNumber, branch })
+        : defaultResolveOpenPullRequest(repoRoot, { issue_number: issueNumber, branch }, ports);
+    } catch {
+      prNumber = null;
+    }
+  }
 
   const readComments = (number: number): BoardCommentPageV1 | null => {
     try {

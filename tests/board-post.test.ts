@@ -445,6 +445,24 @@ describe('rh board post', () => {
     expect(fake.writes).toEqual([]);
   });
 
+  test('release-set-go shorthand refuses --park and --default and allows reason, recommendation, and after', async () => {
+    const fake = fakePorts();
+    const withPark = await run(['board', 'post', 'release-set-go', '--target', '100', '--reason', 'Ship v0.39.0', '--park', 'owner_question'], fake.ports);
+    expect(withPark.exitCode).toBe(2);
+    expect(JSON.parse(withPark.stderr)).toEqual({
+      ok: false, error: 'board_post_fields_invalid', message: 'board_post_fields_invalid: park: not a field of release-set-go',
+    });
+    const withDefault = await run(['board', 'post', 'release-set-go', '--target', '100', '--reason', 'Ship v0.39.0', '--default', 'Hold'], fake.ports);
+    expect(withDefault.exitCode).toBe(2);
+    expect(JSON.parse(withDefault.stderr)).toEqual({
+      ok: false, error: 'board_post_fields_invalid', message: 'board_post_fields_invalid: default: not a field of release-set-go',
+    });
+    expect(fake.writes).toEqual([]);
+    const ok = await run(['board', 'post', 'release-set-go', '--target', '100', '--reason', 'Ship v0.39.0', '--recommendation', 'Go after CI', '--after', '24h', '--dry-run'], fake.ports);
+    expect(ok.exitCode, ok.stderr).toBe(0);
+    expect(ok.stdout).toBe('repo-harness release set go\nReason: Ship v0.39.0\nRecommendation: Go after CI\nAfter: 24h\n');
+  });
+
   test('an unknown kind and an unreadable fields file exit 2', async () => {
     expect((await run(['board', 'post', 'nope', '--target', '100', '--fields-file', fieldsFile({})], fakePorts().ports)).exitCode).toBe(2);
     const missing = await run(['board', 'post', 'hold', '--target', '100', '--fields-file', join(tmpdir(), 'rh-board-post-absent.json')], fakePorts().ports);

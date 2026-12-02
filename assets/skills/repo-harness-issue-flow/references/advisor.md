@@ -277,8 +277,11 @@ alone is not a result.
    `rh board post release-set-go --target <n> --reason "<text>"` so
    `rh owner inbox` and the resident `advisor-timer` morning/evening
    `rh owner digest` project it directly from GitHub board state without raw
-   `gh issue comment`. Omit per-tick status lines in the owner pane when no
-   owner item changed; keep no compatibility flag for per-tick status lines.
+   `gh issue comment`. Target only open batch parents, their open child issues,
+   or board-linked open PRs; standalone issues and unlinked PRs are excluded
+   from owner inbox and digest collection. Omit per-tick status lines in the
+   owner pane when no owner item changed; keep no compatibility flag for
+   per-tick status lines.
 
 An `[rh-attention]` message is a finding of the attention watcher (or
 `[rh-attention] P1 advisor-stall` from `advisor-timer`), not the owner's
@@ -348,10 +351,12 @@ quota authority is unavailable or unknown, and escalates
    label-resolved `orchestrator` after the §1 target check. Even when nothing
    can start, still deliver the plan with the reason for each blocked item.
 4. Write any new owner-facing items to the board via `rh board post hold` or
-   `rh board post release-set-go` so `rh owner inbox` and the scheduled
-   `09:00`/`18:00` digest run by `rh board advisor-timer --watch` include them.
-   Omit per-tick status lines when no owner item changed, with no compatibility
-   flag for per-tick status summaries.
+   `rh board post release-set-go` targeting open batch parents, their open child
+   issues, or board-linked open PRs (standalone issues and unlinked PRs are
+   excluded from owner inbox and digest collection) so `rh owner inbox` and the
+   scheduled `09:00`/`18:00` digest run by `rh board advisor-timer --watch`
+   include them. Omit per-tick status lines when no owner item changed, with no
+   compatibility flag for per-tick status summaries.
 
 Soft target (auto-pilot on or off): keep about 5 busy writer seats and 5 CI
 runs active in parallel when disjoint ready issues exist (within the 8

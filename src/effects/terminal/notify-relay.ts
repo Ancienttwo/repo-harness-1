@@ -15,6 +15,9 @@ import {
   type BlockedBoardContextV1,
 } from '../../core/board/owner-inbox';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
+import { isEntropyExemptLeaf, redactPayloadStrings, redactSecretValue } from '../../core/evidence/redaction';
+import type { JsonValue } from '../../core/evidence/types';
+import { replaceSecrets } from '../../core/security/secret-patterns';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
 import {
@@ -24,6 +27,7 @@ import {
   type RelayAttemptV1,
   type RelayDeliveriesV1,
 } from '../../core/decision/notify-relay-record';
+import { collectDenylistSecretValues } from '../evidence/secret-env';
 import { RH_LABEL, RH_NOTIFY_LABELS, hcEvents, type HcEventStream, type HcLabels, type HcStreamItem } from './herdr-core';
 import { writePrivateFile } from './herdr-notify-install';
 import { NOTIFY_DONE_KEYS, NotifyConfigError, notifyDeliveriesPath, readNotifyConfig, readRelayDeliveries, type NotifyConfig } from './notify-read';
@@ -58,12 +62,16 @@ export interface NotifyEventInputV1 {
   readonly data: Record<string, unknown>;
   readonly text: string;
   readonly skip_channels?: readonly NotifyChannel[];
+  /** Optional per-channel count of leading chunks already confirmed on an earlier attempt. */
+  readonly skip_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
 }
 
 export interface NotifyEventDeliveryResultV1 {
   readonly status: 'sent' | 'failed' | 'not_configured';
   readonly succeeded_channels: readonly NotifyChannel[];
   readonly failed_channels: readonly NotifyChannel[];
+  /** Confirmed prefix chunk counts for channels that failed mid-stream on multi-chunk payloads. */
+  readonly channel_chunks_sent?: Readonly<Partial<Record<NotifyChannel, number>>>;
 }
 
 export interface BlockedTurnClassifyInputV1 {
@@ -102,31 +110,127 @@ function targets(
     && (state === 'blocked' || config[`${CHANNEL_NAMES[target.channel]}_NOTIFY_DONE` as typeof NOTIFY_DONE_KEYS[number]] === '1'));
 }
 
+const SAFE_GITHUB_PERMALINK_PATTERN = /(?<![A-Za-z0-9+.:/@-])https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?(?![A-Za-z0-9+/_?&=%@#-])/u;
+const BARE_USERINFO_URL_PATTERN = /https?:\/\/[^\s/@]+@[^\s<>"']+/gi;
+const SECRET_ASSIGNMENT_PATTERN = /(^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*\s*[:=][ \t]*)(?!(?:null|none|""|''|\[REDACTED\]|sha256:[0-9a-f]{64})(?:[\s#]|$))([^\r\n\s#]+)/g;
+
+function notifyKnownSecrets(env: NodeJS.ProcessEnv, config: NotifyConfig): readonly string[] {
+  const values = new Set<string>(collectDenylistSecretValues(env));
+  for (const secret of [config.WEBHOOK_URL, config.WEBHOOK_KEY, config.SLACK_WEBHOOK_URL, config.DISCORD_WEBHOOK_URL, config.TELEGRAM_BOT_TOKEN]) {
+    if (typeof secret === 'string' && secret.length > 0) values.add(secret);
+  }
+  return [...values];
+}
+
+function scrubResidualSecrets(text: string): string {
+  return replaceSecrets(text)
+    .replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]')
+    .replace(SECRET_ASSIGNMENT_PATTERN, '$1$2[REDACTED]');
+}
+
+/**
+ * Redact outbound notification text with canonical D6 secret-value + high-entropy redaction plus
+ * structured secret-pattern scrubbing. Safe public GitHub issue/PR/comment permalinks remain clickable
+ * while still being scanned against every known env/config secret.
+ */
+function redactNotifyText(text: string, knownSecrets: readonly string[]): string {
+  let out = '';
+  let cursor = 0;
+  const pattern = new RegExp(SAFE_GITHUB_PERMALINK_PATTERN.source, 'gu');
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > cursor) {
+      out += redactSecretValue(text.slice(cursor, match.index), knownSecrets);
+    }
+    out += redactSecretValue(match[0], knownSecrets, { entropyExempt: true });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    out += redactSecretValue(text.slice(cursor), knownSecrets);
+  }
+  return scrubResidualSecrets(out);
+}
+
+function toJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+  if (Array.isArray(value)) return value.map(item => toJsonValue(item));
+  if (typeof value === 'object') {
+    const out: Record<string, JsonValue> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      out[key] = toJsonValue(entry);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+/** Redact every string leaf in outbound notification `data` before constructing `botEvent` or channel payloads. */
+function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly string[]): Record<string, unknown> {
+  const walk = (value: JsonValue, path: readonly string[]): JsonValue => {
+    if (typeof value === 'string') {
+      const key = path[path.length - 1];
+      if (isEntropyExemptLeaf(key, value, path)) {
+        return scrubResidualSecrets(redactSecretValue(value, knownSecrets, { entropyExempt: true }));
+      }
+      if (SAFE_GITHUB_PERMALINK_PATTERN.test(value)) {
+        return redactNotifyText(value, knownSecrets);
+      }
+      return scrubResidualSecrets(redactPayloadStrings(value, knownSecrets) as string);
+    }
+    if (Array.isArray(value)) return value.map((item, index) => walk(item, [...path, String(index)]));
+    if (value !== null && typeof value === 'object') {
+      const out: Record<string, JsonValue> = {};
+      for (const [entryKey, entryValue] of Object.entries(value)) out[entryKey] = walk(entryValue, [...path, entryKey]);
+      return out;
+    }
+    return value;
+  };
+  return walk(toJsonValue(data), []) as Record<string, unknown>;
+}
+
 async function sendTargetBodies(
   send: typeof fetch,
   target: Target,
-): Promise<{ readonly ok: boolean; readonly status: number | null; readonly appFailed: boolean }> {
+  startChunk = 0,
+): Promise<{
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly appFailed: boolean;
+  readonly threw: boolean;
+  readonly sentChunks: number;
+}> {
+  const begin = Number.isSafeInteger(startChunk) && startChunk > 0 ? Math.min(startChunk, target.bodies.length) : 0;
   let status: number | null = null;
-  for (const body of target.bodies) {
-    const response = await send(target.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...target.headers },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      redirect: 'error',
-    });
+  let confirmed = begin;
+  for (let index = begin; index < target.bodies.length; index += 1) {
+    const body = target.bodies[index];
+    let response: Response;
+    try {
+      response = await send(target.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...target.headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        redirect: 'error',
+      });
+    } catch {
+      return { ok: false, status, appFailed: false, threw: true, sentChunks: confirmed };
+    }
     status = response.status;
-    if (!response.ok) return { ok: false, status, appFailed: false };
+    if (!response.ok) return { ok: false, status, appFailed: false, threw: false, sentChunks: confirmed };
     // Telegram can refuse a message inside an HTTP 200.
     if (target.channel === 'telegram') {
       let payload: unknown;
-      try { payload = await response.json(); } catch { return { ok: false, status, appFailed: true }; }
+      try { payload = await response.json(); } catch { return { ok: false, status, appFailed: true, threw: false, sentChunks: confirmed }; }
       if (typeof payload !== 'object' || payload === null || (payload as { ok?: unknown }).ok !== true) {
-        return { ok: false, status, appFailed: true };
+        return { ok: false, status, appFailed: true, threw: false, sentChunks: confirmed };
       }
     }
+    confirmed = index + 1;
   }
-  return { ok: true, status, appFailed: false };
+  return { ok: true, status, appFailed: false, threw: false, sentChunks: confirmed };
 }
 
 function postEventAllowsHumanChannels(event: { readonly kind: string; readonly data: Record<string, unknown> }): boolean {
@@ -157,13 +261,14 @@ function postEventAllowsHumanChannels(event: { readonly kind: string; readonly d
       touches_i1_or_i2: event.data.touches_i1_or_i2 === true,
     });
   }
-  return true;
+  if (event.kind === 'seat.reset_failed') return true;
+  return false;
 }
 
 /**
- * Send one bot event outside the relay (#1972, #3819) with per-channel delivery outcomes and optional
- * `skip_channels` for partial-failure retries. Validates Telegram HTTP 200 `{ ok: true }` responses and
- * splits long Discord/Telegram payloads cleanly at item/line boundaries.
+ * Send one bot event outside the relay (#1972, #3819) with canonical secret redaction across `data` and
+ * `text`, per-channel delivery outcomes, optional `skip_channels` and `skip_chunks` for partial-failure
+ * retries, Telegram HTTP 200 `{ ok: true }` validation, and chunked Discord/Telegram delivery.
  */
 export async function postNotifyEventDetailed(
   env: NodeJS.ProcessEnv,
@@ -177,30 +282,35 @@ export async function postNotifyEventDetailed(
   if (config === null) {
     return Object.freeze({ status: 'not_configured', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
   }
+  const knownSecrets = notifyKnownSecrets(env, config);
+  const safeData = redactNotifyData(event.data, knownSecrets);
+  const safeText = redactNotifyText(event.text, knownSecrets);
   let envelope: unknown;
   try {
-    envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: event.data });
+    envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: safeData });
   } catch {
     return Object.freeze({ status: 'failed', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
   }
-  const includeHumanChannels = postEventAllowsHumanChannels(event);
+  const includeHumanChannels = postEventAllowsHumanChannels({ kind: event.kind, data: safeData });
   const skip = new Set<NotifyChannel>(event.skip_channels ?? []);
-  const selected = targets(config, 'blocked', envelope, event.text, includeHumanChannels)
+  const selected = targets(config, 'blocked', envelope, safeText, includeHumanChannels)
     .filter(target => !skip.has(target.channel));
   const outcomes = await Promise.all(selected.map(async (target) => {
-    try {
-      const outcome = await sendTargetBodies(send, target);
-      return { channel: target.channel, ok: outcome.ok };
-    } catch {
-      return { channel: target.channel, ok: false };
-    }
+    const startChunk = event.skip_chunks?.[target.channel] ?? 0;
+    const outcome = await sendTargetBodies(send, target, startChunk);
+    return { channel: target.channel, ok: outcome.ok, sentChunks: outcome.sentChunks };
   }));
   const succeeded = outcomes.filter(entry => entry.ok).map(entry => entry.channel);
   const failed = outcomes.filter(entry => !entry.ok).map(entry => entry.channel);
+  const partialChunks: Partial<Record<NotifyChannel, number>> = {};
+  for (const entry of outcomes) {
+    if (!entry.ok && entry.sentChunks > 0) partialChunks[entry.channel] = entry.sentChunks;
+  }
   return Object.freeze({
     status: failed.length === 0 ? 'sent' : 'failed',
     succeeded_channels: Object.freeze(succeeded),
     failed_channels: Object.freeze(failed),
+    ...(Object.keys(partialChunks).length > 0 ? { channel_chunks_sent: Object.freeze(partialChunks) } : {}),
   });
 }
 
@@ -282,15 +392,20 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
         boardContext = null;
       }
     }
-    const data = {
+    const knownSecrets = notifyKnownSecrets(deps.env, config);
+    const rawData = {
       host, terminal: address, name: facts.name, agent: facts.app, blocked_kind: state === 'blocked' ? facts.kind : null,
       ...(task ? { task } : {}), ...(request ? { request_id: request } : {}),
       ...(boardContext?.owner_park_category != null ? { owner_park_category: boardContext.owner_park_category } : {}),
       ...(boardContext?.touches_i1_or_i2 === true ? { touches_i1_or_i2: true } : {}),
     };
+    const data = redactNotifyData(rawData, knownSecrets);
     const envelope = botEvent({ source: 'herdr', repository, kind: `agent.${state}`, ts: new Date(at).toISOString(), data });
     const trace = [repository && `repo ${repository}`, task && `task ${task}`, request && `request ${request}`].filter(Boolean).join(' · ');
-    const text = `hc ${state}: ${facts.app ?? 'agent'} @ ${facts.name ?? address}\nterminal ${address} · ${host}` + (trace ? `\n${trace}` : '');
+    const text = redactNotifyText(
+      `hc ${state}: ${facts.app ?? 'agent'} @ ${facts.name ?? address}\nterminal ${address} · ${host}` + (trace ? `\n${trace}` : ''),
+      knownSecrets,
+    );
     const done = sent.get(address) ?? new Set<string>();
     sent.set(address, done);
     const results: Partial<Record<NotifyChannel, RelayAttemptV1>> = {};
@@ -306,12 +421,10 @@ export function createNotifyRelay(deps: NotifyRelayDeps): { readonly handle: (it
     await Promise.all(targets(config, state, envelope, text, includeHumanChannels).map(async target => {
       const key = `${turn}:${state}:${target.channel}`;
       if (done.has(key)) return;
-      let ok = false;
-      try {
-        const outcome = await sendTargetBodies(send, target);
-        ok = outcome.ok;
-        log(`${CHANNEL_NAMES[target.channel]}: HTTP ${outcome.status ?? 'unknown'}${outcome.appFailed ? ' app-failed' : ''}`);
-      } catch { log(`${CHANNEL_NAMES[target.channel]}: delivery failed.`); }
+      const outcome = await sendTargetBodies(send, target);
+      const ok = outcome.ok;
+      if (outcome.threw) log(`${CHANNEL_NAMES[target.channel]}: delivery failed.`);
+      else log(`${CHANNEL_NAMES[target.channel]}: HTTP ${outcome.status ?? 'unknown'}${outcome.appFailed ? ' app-failed' : ''}`);
       if (ok) done.add(key);
       results[target.channel] = { at: new Date(at).toISOString(), result: ok ? 'succeeded' : 'failed' };
     }));

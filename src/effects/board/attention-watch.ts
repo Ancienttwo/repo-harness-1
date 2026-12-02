@@ -12,10 +12,12 @@ import {
   ATTENTION_FINDING_EVENT_KIND,
   buildAttentionFindingNotifyEvent,
   findingTouchesI1OrI2,
+  mergeNotifyChannelProgress,
   shouldNotifyHumanChannel,
 } from '../../core/board/owner-inbox';
 import { SEAT_IDS, isReviewSeat, type SeatId } from '../../core/board/seats-settings';
 import { BoardSourceError } from '../../core/board/source';
+import type { NotifyChannel } from '../../core/decision/notify-relay-record';
 import { isBlockingSeverity, type ReviewSeverity } from '../../core/review/finding-severity';
 import { repoHarnessHome } from '../repo-harness-home';
 import { readAutopilotQuotaAuthority, seatQuotaResetLookup, type AttentionQuotaPorts } from './attention-autopilot';
@@ -243,7 +245,12 @@ interface DeferredWindowCarry {
   readonly suppressed_refusals_by_terminal: ReadonlyMap<string, ReadonlyMap<string, number>>;
 }
 const deferredWindowCarries = new Map<string, DeferredWindowCarry>();
-const notifiedUrgentFindings = new Map<string, Set<string>>();
+interface UrgentNotifyDeliveryState {
+  readonly complete: boolean;
+  readonly sent_channels: readonly NotifyChannel[];
+  readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
+}
+const notifiedUrgentFindings = new Map<string, Map<string, UrgentNotifyDeliveryState>>();
 
 function repositoryIdFromLogPath(path: string): number | null {
   const match = ATTENTION_LOG_NAME.exec(basename(path));
@@ -450,16 +457,15 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
   }
   for (const finding of attention.findings) log({ kind: 'finding', rule: finding.rule, route: finding.route, message: finding.message });
   if (input.deliver && input.notify !== undefined) {
-    const priorNotified = notifiedUrgentFindings.get(input.log_path) ?? new Set<string>();
-    const retainedNotified = new Set([...priorNotified].filter(key => open.has(key)));
-    const alreadyInPrior = new Set<string>();
-    for (const entries of prior.values()) {
-      for (const key of entries.keys()) alreadyInPrior.add(attentionBaseFindingKey(key));
+    const priorNotified = notifiedUrgentFindings.get(input.log_path) ?? new Map<string, UrgentNotifyDeliveryState>();
+    const retainedNotified = new Map<string, UrgentNotifyDeliveryState>();
+    for (const [key, state] of priorNotified) {
+      if (open.has(key)) retainedNotified.set(key, state);
     }
     for (const finding of attention.findings) {
       const key = attentionFindingKey(finding);
-      const isNew = !retainedNotified.has(key) && !alreadyInPrior.has(key);
-      if (!isNew) continue;
+      const existing = retainedNotified.get(key);
+      if (existing?.complete === true) continue;
       const touchesI1OrI2 = findingTouchesI1OrI2(board, finding);
       if (!shouldNotifyHumanChannel({
         kind: ATTENTION_FINDING_EVENT_KIND,
@@ -467,9 +473,34 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
         is_new: true,
         touches_i1_or_i2: touchesI1OrI2,
       })) continue;
+      const alreadySent = existing?.sent_channels ?? [];
+      const alreadyChunks = existing?.sent_chunks;
       try {
-        const delivery = await input.notify(input.env ?? process.env, buildAttentionFindingNotifyEvent(board, finding, touchesI1OrI2));
-        if (delivery.status === 'sent') retainedNotified.add(key);
+        const delivery = await input.notify(input.env ?? process.env, {
+          ...buildAttentionFindingNotifyEvent(board, finding, touchesI1OrI2),
+          ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
+          ...(alreadyChunks !== undefined && Object.keys(alreadyChunks).length > 0 ? { skip_chunks: alreadyChunks } : {}),
+        });
+        if (delivery.status === 'sent') {
+          retainedNotified.set(key, {
+            complete: true,
+            sent_channels: Object.freeze([...new Set<NotifyChannel>([...alreadySent, ...delivery.succeeded_channels])]),
+          });
+        } else if (delivery.status === 'failed') {
+          const merged = mergeNotifyChannelProgress(
+            alreadySent,
+            alreadyChunks,
+            delivery.succeeded_channels,
+            delivery.channel_chunks_sent,
+          );
+          if (merged.sent_channels.length > 0 || merged.sent_chunks !== undefined) {
+            retainedNotified.set(key, {
+              complete: false,
+              sent_channels: merged.sent_channels,
+              ...(merged.sent_chunks !== undefined ? { sent_chunks: merged.sent_chunks } : {}),
+            });
+          }
+        }
       } catch {
         // Urgent notify delivery is best-effort and never aborts the attention watcher loop.
       }

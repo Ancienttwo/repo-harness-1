@@ -277,6 +277,128 @@ describe('notify relay', () => {
     } finally { f.cleanup(); }
   });
 
+  test('postNotifyEventDetailed and relay redact env secrets, high-entropy tokens, and credentialed URLs across text and data while keeping public GitHub links', async () => {
+    const f = relayFixture();
+    const ghToken = 'ghp_TestSecretToken1234567890abcdefghij';
+    const anthropicKey = 'sk-ant-api03-SecretAnthropicValue9876543210';
+    const rawCredUrl = 'https://alice:shortpass@github.com/aimpact-inc/repo-harness.git';
+    const rawBearer = 'Authorization: Bearer short-bearer-secret';
+    const safeUrl = 'https://github.com/aimpact-inc/repo-harness/issues/3819#issuecomment-1234';
+    const secretEnv: NodeJS.ProcessEnv = { ...f.env, GH_TOKEN: ghToken, ANTHROPIC_API_KEY: anthropicKey };
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      f.calls.push({ url: String(url), init: init!, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    try {
+      const digestResult = await postNotifyEventDetailed(secretEnv, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: {
+          slot: '2026-12-03@09:00',
+          item_count: 1,
+          text: `Digest error: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer}\nURL: ${safeUrl}`,
+          items: [{ target_number: 3819, question: `Token ${ghToken} and ${rawCredUrl}`, url: safeUrl }],
+        },
+        text: `Owner inbox: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer}\nURL: ${safeUrl}`,
+      }, send);
+      expect(digestResult.status).toBe('sent');
+      expect(f.calls).toHaveLength(4);
+      const digestWire = JSON.stringify(f.calls.map(call => call.body));
+      for (const leaked of [ghToken, anthropicKey, KEY, 'alice:shortpass', 'short-bearer-secret']) {
+        expect(digestWire).not.toContain(leaked);
+      }
+      expect(digestWire).toContain(safeUrl);
+      expect(String(f.calls[1]!.body.text)).toContain(safeUrl);
+      expect(((f.calls[0]!.body.data as { items: Array<{ url: string }> }).items[0]!).url).toBe(safeUrl);
+
+      // Unknown / unlisted event kinds fail closed on human channels (Bot webhook only).
+      const beforeUnknown = f.calls.length;
+      const unknownResult = await postNotifyEventDetailed(secretEnv, {
+        repository: 'repo-harness',
+        kind: 'worker.debug',
+        data: { detail: `failed with ${anthropicKey} on ${rawCredUrl}` },
+        text: `debug ${ghToken}`,
+      }, send);
+      expect(unknownResult).toEqual({ status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] });
+      expect(f.calls.slice(beforeUnknown).map(call => call.url)).toEqual(['https://bot.example/routine']);
+      const unknownWire = JSON.stringify(f.calls.slice(beforeUnknown).map(call => call.body));
+      for (const leaked of [ghToken, anthropicKey, 'alice:shortpass']) expect(unknownWire).not.toContain(leaked);
+
+      // Relay `agent.blocked` also redacts env secrets embedded in terminal metadata.
+      const relayCalls: Call[] = [];
+      const relaySend = (async (url: string | URL | Request, init?: RequestInit) => {
+        relayCalls.push({ url: String(url), init: init!, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+        return new Response('{"ok":true}', { status: 200 });
+      }) as typeof fetch;
+      const secretRelay = createNotifyRelay({ env: secretEnv, send: relaySend, now: () => AT, host: 'mac', log: () => {} });
+      secretRelay.handle(snapshot({ ...terminal('t7', labels, { state: 'blocked', app: 'codex', kind: 'high_security_uncertain' }), name: `pane-${ghToken}` }));
+      secretRelay.handle(turn('t7', 'blocked'));
+      await secretRelay.settled();
+      expect(relayCalls).toHaveLength(4);
+      expect(JSON.stringify(relayCalls.map(call => call.body))).not.toContain(ghToken);
+    } finally { f.cleanup(); }
+  });
+
+  test('postNotifyEventDetailed records confirmed chunk counts on mid-stream Discord failure and resumes via skip_chunks without replaying prefix chunks', async () => {
+    const f = relayFixture();
+    let discordCalls = 0;
+    let failSecondDiscordChunk = true;
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = String(url);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      f.calls.push({ url: targetUrl, init: init!, body });
+      if (targetUrl === DISCORD) {
+        discordCalls += 1;
+        if (failSecondDiscordChunk && discordCalls === 2) {
+          return new Response('', { status: 429 });
+        }
+      }
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    const longDigest = [
+      'Owner inbox (o/r) — 20 open items:',
+      ...Array.from({ length: 20 }, (_, i) => [
+        `${i + 1}. [owner_question] issue #${100 + i} (parent #1)`,
+        `   Question: Approve item #${i + 1} ${'decision '.repeat(18)}`,
+        `   URL: https://github.com/o/r/issues/${100 + i}#issuecomment-${2000 + i}`,
+      ].join('\n')),
+      'Reply in one message in the orchestrator or advisor pane. A GitHub comment or notify reply never starts an action.',
+    ].join('\n');
+    try {
+      const first = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
+        text: longDigest,
+      }, send);
+      expect(first).toEqual({
+        status: 'failed',
+        succeeded_channels: ['webhook', 'slack', 'telegram'],
+        failed_channels: ['discord'],
+        channel_chunks_sent: { discord: 1 },
+      });
+      const firstDiscordChunk = String(f.calls.find(call => call.url === DISCORD)!.body.content);
+      const beforeRetry = f.calls.length;
+      failSecondDiscordChunk = false;
+
+      const retry = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
+        text: longDigest,
+        skip_channels: first.succeeded_channels,
+        skip_chunks: first.channel_chunks_sent,
+      }, send);
+      expect(retry).toEqual({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
+      const retryCalls = f.calls.slice(beforeRetry);
+      expect(retryCalls.every(call => call.url === DISCORD)).toBe(true);
+      expect(retryCalls.length).toBeGreaterThanOrEqual(2);
+      const retryChunks = retryCalls.map(call => String(call.body.content));
+      expect(retryChunks[0]).not.toBe(firstDiscordChunk);
+      expect([firstDiscordChunk, ...retryChunks].join('\n')).toBe(longDigest);
+    } finally { f.cleanup(); }
+  });
+
   test('relay escalates a permission-blocked turn to human channels when board-derived classifyBlocked reports a park or I1/I2 context', async () => {
     const home = tmpWorkspace('rh-notify-board-context');
     const env: NodeJS.ProcessEnv = { REPO_HARNESS_HOME: home };
