@@ -5,7 +5,7 @@ import { hcStatusClass } from '../../core/board/desk';
 import { isReviewSeat, type SeatId } from '../../core/board/seats-settings';
 import { piAgentDir } from '../pi-agent-dir';
 import { osAccountHome } from '../runtime/os-account-home';
-import { parseReviewPacket, type ReviewPacketBinding } from '../../core/board/review';
+import { isJsonlReviewLaunch, parseReviewPacket, type ReviewPacketBinding } from '../../core/board/review';
 import { errorMessage } from '../../core/evidence/error-message';
 import { isRecord } from '../../core/evidence/is-record';
 import type { ReviewPublishReceipt, ReviewRecordSeat } from '../../core/review/review-publish';
@@ -50,12 +50,9 @@ export interface SeatReceipt {
   readonly receipt: ReviewPublishReceipt;
 }
 
-function findLaunchPacket(terminal: HcTerminal, pr: number, seat: string, head?: string): ReviewPacketBinding | null {
-  for (const arg of terminal.argv ?? []) {
-    const packet = parseReviewPacket(arg);
-    if (packet !== null && packet.pr === pr && packet.seat === seat && (head === undefined || packet.head_sha === head)) return packet;
-  }
-  return null;
+function packetFor(text: string, pr: number, seat: string): ReviewPacketBinding | null {
+  const packet = parseReviewPacket(text);
+  return packet?.pr === pr && packet.seat === seat ? packet : null;
 }
 
 /**
@@ -69,7 +66,7 @@ function closeReviewSeat(terminal: HcTerminal, seat: string, pr: number, head: s
   if (terminal.address === process.env.HC_TERMINAL_ID) return { outcome: 'kept', reason: 'caller_terminal' };
   const status = hcStatusClass(terminal.status?.state ?? null);
   if (status !== 'done' && status !== 'idle') return { outcome: 'kept', reason: 'seat_not_done' };
-  if (findLaunchPacket(terminal, pr, seat, head) === null) return { outcome: 'kept', reason: 'launch_unbound' };
+  if (!terminal.argv?.some(text => packetFor(text, pr, seat)?.head_sha === head)) return { outcome: 'kept', reason: 'launch_unbound' };
   const closed = boardHostPorts().closeTerminal(terminal.address);
   return closed.status === 'closed' ? { outcome: 'closed' } : { outcome: 'kept', reason: closed.reason };
 }
@@ -131,8 +128,6 @@ function codexSessionFiles(codexHome: string, cwd: string): string[] {
   return found;
 }
 
-interface SessionRecord { readonly path: string; readonly packet: string; readonly assistant: readonly string[] }
-
 function textOf(content: unknown): string[] {
   if (typeof content === 'string') return [content];
   if (!Array.isArray(content)) return [];
@@ -144,21 +139,26 @@ function messageOf(entry: any): { role?: unknown; content?: unknown } | undefine
   return entry?.type === 'response_item' && entry.payload?.type === 'message' ? entry.payload : entry?.message;
 }
 
-function readSession(path: string): SessionRecord {
-  let packet = '';
+function readSession(path: string, launch: string, pr: number, seat: string): {
+  readonly packet: ReviewPacketBinding | null;
+  readonly assistant: readonly string[];
+} | null {
+  let bound = false;
+  let packet: ReviewPacketBinding | null = null;
   const assistant: string[] = [];
   for (const line of readFileSync(path, 'utf8').split('\n')) {
     if (line.trim() === '') continue;
     let entry: any;
     try { entry = JSON.parse(line); } catch { continue; }
     const message = messageOf(entry);
-    if (message?.role === 'user' && packet === '') {
-      // Other user entries (hooks, AGENTS.md) come before the task; the packet is the first one that parses as a packet.
+    if (message?.role === 'user' && packet === null) {
+      // Manual seats can receive the review packet in a later turn of the bound session.
       const text = textOf(message.content).join('\n');
-      if (parseReviewPacket(text) !== null) packet = text;
-    } else if (message?.role === 'assistant') assistant.push(...textOf(message.content));
+      bound ||= text.includes(launch);
+      if (bound) packet = packetFor(text, pr, seat);
+    } else if (packet !== null && message?.role === 'assistant') assistant.push(...textOf(message.content));
   }
-  return { path, packet, assistant };
+  return bound ? { packet, assistant } : null;
 }
 
 /** The JSON value that starts right after a marker (past an optional code fence); the decoder, not a fence regex, finds where it ends. */
@@ -285,14 +285,8 @@ function watcherSeatTerminal(address: string, pr: number, repositoryId: number):
   return terminal;
 }
 
-function launchHead(terminal: HcTerminal, pr: number, seat: string): string {
-  const packet = findLaunchPacket(terminal, pr, seat);
-  if (packet === null) throw invalid('the terminal has no launch packet for this review seat and PR');
-  return packet.head_sha;
-}
-
 /**
- * Bind the session to its seat, PR and head and parse its receipt without posting.
+ * Bind the session to the terminal's launch and parse its receipt without posting.
  * The watcher uses the local launch head. Publication still checks the live PR head.
  */
 export function readSeatReceipt(input: ReviewCollectInput, agy: AgyReviewSource, watcherRepositoryId?: number): SeatReceipt {
@@ -310,41 +304,43 @@ export function readSeatReceipt(input: ReviewCollectInput, agy: AgyReviewSource,
     || foreground?.name === 'agy' || foreground?.argv.includes(agy.promptOption);
   const receipt = nativeAgy
     ? agyReceipt(input, terminal, home, watcherRepositoryId !== undefined, agy)
-    : jsonlReceipt(input.prNumber, seat, realCwd, home,
-      () => watcherRepositoryId === undefined ? readPrHeadSha(input) : launchHead(terminal, input.prNumber, seat));
+    : jsonlReceipt(terminal, input.prNumber, seat, realCwd, home,
+      watcherRepositoryId === undefined ? () => readPrHeadSha(input) : undefined);
   const reviewSeat: ReviewRecordSeat = seat === 'reviewer' ? 'reviewer' : 'gatekeeper';
   return { terminal, seat, reviewSeat, receipt };
 }
 
-function jsonlReceipt(pr: number, seat: string, realCwd: string, home: string, readHead: () => string): ReviewPublishReceipt {
+function jsonlReceipt(terminal: HcTerminal, pr: number, seat: string, realCwd: string, home: string, readHead?: () => string): ReviewPublishReceipt {
+  const launch = terminal.argv?.at(-1);
+  if (launch === undefined || !isJsonlReviewLaunch(launch)) throw invalid('the terminal has no launch prompt for this review seat and PR');
+  const liveHead = readHead?.();
+  const launchPacket = packetFor(launch, pr, seat);
+  if (launchPacket !== null) requirePacketHead(launchPacket, liveHead);
   const piDirectory = piSessionDirectory(piAgentDir(home), realCwd);
   const claudeDirectory = claudeSessionDirectory(envDirectory('CLAUDE_CONFIG_DIR', join(home, '.claude')), realCwd);
   const files = [...jsonlIn(piDirectory), ...jsonlIn(claudeDirectory), ...codexSessionFiles(envDirectory('CODEX_HOME', join(home, '.codex')), realCwd)];
-  const bound = files.map(readSession).filter((session) => {
-    const packet = parseReviewPacket(session.packet);
-    return packet !== null && packet.pr === pr && packet.seat === seat;
+  const bound = files.flatMap(path => {
+    const session = readSession(path, launch, pr, seat);
+    return session === null ? [] : [session];
   });
-  if (bound.length === 0) {
-    throw invalid('the seat session record is missing: no session in ' + piDirectory + ', in ' + claudeDirectory + ' or in a Codex rollout of ' + realCwd + ' holds the review packet of the ' + seat + ' for PR #' + pr);
+  const [session] = bound;
+  if (session === undefined) {
+    throw invalid('the seat session record is missing: no session in ' + piDirectory + ', in ' + claudeDirectory + ' or in a Codex rollout of ' + realCwd + ' holds the launch prompt of terminal ' + terminal.address);
   }
-  const head = readHead();
-  const atHead = bound.filter((session) => parseReviewPacket(session.packet)!.head_sha === head);
-  if (atHead.length === 0) {
-    throw new ReviewPublishError('review_subject_stale', 'no session of the ' + seat + ' for PR #' + pr + ' holds a packet for the PR head ' + head + '; nothing was posted', 2);
-  }
-  // A session that ends with no receipt (an aborted attempt) is no candidate and makes nothing ambiguous.
-  const finished = atHead.flatMap((session) => {
-    try {
-      const receipt = parseReceipt(lastReceiptValue(session.assistant));
-      return receipt.reviewer.harness === 'agy' ? [] : [{ session, receipt }];
-    } catch { return []; }
-  });
-  if (finished.length > 1) throw invalid(finished.length + ' sessions of the ' + seat + ' for PR #' + pr + ' end with a receipt for the PR head ' + head + ': ' + finished.map(({ session }) => session.path).join(', '));
-  // The one session at the head reports its own error when it holds no valid receipt.
-  const receipt = finished.length === 1 ? finished[0]!.receipt : parseReceipt(lastReceiptValue(atHead[0]!.assistant));
+  if (bound.length > 1) throw invalid(`${bound.length} sessions hold the launch prompt of terminal ${terminal.address}`);
+  if (session.packet === null) throw invalid('the seat session has no review packet for this seat and PR');
+  requirePacketHead(session.packet, liveHead);
+  const receipt = parseReceipt(lastReceiptValue(session.assistant));
+  const head = session.packet.head_sha;
   if (receipt.reviewer.harness === 'agy') throw invalid('an agy review receipt requires an agy review launch');
   if (receipt.subject_sha !== head) throw invalid('the receipt names ' + receipt.subject_sha + ', not the packet head ' + head);
   return receipt;
+}
+
+function requirePacketHead(packet: ReviewPacketBinding, liveHead: string | undefined): void {
+  if (liveHead !== undefined && packet.head_sha !== liveHead) {
+    throw new ReviewPublishError('review_subject_stale', `the review packet is for ${packet.head_sha}, but the PR head is ${liveHead}; nothing was posted`, 2);
+  }
 }
 
 /** Publish a bound receipt and close its seat after publication succeeds. */

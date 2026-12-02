@@ -649,7 +649,8 @@ test('the optional PR selection is all-or-none and admission identity alone is n
 });
 
 const seatPacket = (seat = 'gatekeeper', head = PUBLISH_HEAD, round = 1) => `Task: review PR #${PUBLISH_PR} at head ${head} (tier high, round ${round}), as the ${seat} of repo-harness-issue-flow. Review.`;
-const piLaunchArgv = (head = PUBLISH_HEAD) => ['/bin/zsh', '-lic', 'exec "$@"', '--', 'pi', '--model', 'm', seatPacket('gatekeeper', head)];
+const seatLaunchPrompt = (seat?: string, head?: string) => `${seatPacket(seat, head)}\nReview launch: 92f69bad-a7d6-4f41-9e02-7d8825f7dbb0`;
+const piLaunchArgv = (head = PUBLISH_HEAD, seat = 'gatekeeper') => ['/bin/zsh', '-lic', 'exec "$@"', '--', 'pi', '--model', 'm', seatLaunchPrompt(seat, head)];
 const PI_FOREGROUND_ARGV = ['pi', '', ''];
 
 function seatFixture(texts: readonly string[] | null, options: { agentDir?: string; symlinkCwd?: boolean; seat?: string; head?: string } = {}) {
@@ -664,19 +665,19 @@ function seatFixture(texts: readonly string[] | null, options: { agentDir?: stri
   const directory = join(agentDir, 'sessions', '--' + realCwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-') + '--');
   if (texts !== null) {
     mkdirSync(directory, { recursive: true });
-    const lines = [JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: seatPacket(options.seat, options.head) }] } }),
+    const lines = [JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: seatLaunchPrompt(options.seat, options.head) }] } }),
       ...texts.map((text) => JSON.stringify({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text }] } }))];
     writeFileSync(join(directory, 'a.jsonl'), lines.join('\n') + '\n');
   }
-  return { ...fixture, home, cwd, directory };
+  return { ...fixture, home, cwd, directory, head: options.head };
 }
 
 async function runCollect(fixture: ReturnType<typeof seatFixture>, agentDir?: string, seat = 'gatekeeper', terminal: {
   repository?: string; pr?: string; status?: string; name?: string;
-  argv?: readonly string[]; foregroundArgv?: readonly string[]; agyBinding?: string; closed?: string[];
+  argv?: readonly string[] | null; foregroundArgv?: readonly string[]; agyBinding?: string; closed?: string[];
 } = {}) {
   const hc = spyOn(herdrCore, 'hcGet').mockReturnValue({ address: 't9', cwd: fixture.cwd, status: terminal.status === undefined ? null : { state: terminal.status },
-    ...(terminal.argv === undefined ? {} : { argv: terminal.argv }),
+    argv: terminal.argv === undefined ? piLaunchArgv(fixture.head, seat) : terminal.argv,
     foreground: terminal.foregroundArgv === undefined ? null : { pid: 1, name: terminal.name ?? 'pi', argv: terminal.foregroundArgv, cwd: fixture.cwd },
     labels: { 'repo-harness.seat': seat, 'repo-harness.repository': terminal.repository, 'repo-harness.pr': terminal.pr,
       [herdrCore.RH_LABEL.agyReview]: terminal.agyBinding } } as never);
@@ -890,7 +891,7 @@ test('watcher receipt reading uses the local launch head and publication still r
     expect(() => publishSeatReceipt(input, read)).toThrow(/is not the PR head/);
     expect(fixture.gh.calls().some(args => args.includes('POST'))).toBe(false);
 
-    expect(() => readSeatReceipt(input, agyReviewSource, repositoryId)).toThrow('the terminal has no launch packet for this review seat and PR');
+    expect(() => readSeatReceipt(input, agyReviewSource, repositoryId)).toThrow('the terminal has no launch prompt for this review seat and PR');
   } finally {
     hc.mockRestore();
     home.mockRestore();
@@ -905,20 +906,25 @@ test('collect publishes the last RECEIPT-JSON block of the seat session', async 
 });
 
 test.each([
-  { name: 'done with a matching packet', status: 'done', argv: piLaunchArgv(), reason: null },
-  { name: 'done with an earlier head', status: 'done', argv: piLaunchArgv('b'.repeat(40)), reason: 'launch_unbound' },
-  { name: 'done with a foreground-only packet', status: 'done', argv: ['/bin/zsh'], foregroundArgv: ['pi', seatPacket()], reason: 'launch_unbound' },
-  { name: 'done without launch argv', status: 'done', reason: 'launch_unbound' },
-  { name: 'working with a matching packet', status: 'working', argv: piLaunchArgv(), reason: 'seat_not_done' },
-])('collect binds a Pi seat to its launch argv when $name', async ({ status, argv, foregroundArgv, reason }) => {
+  { name: 'done with a matching packet', status: 'done', argv: piLaunchArgv(), error: null, closes: true },
+  { name: 'done with an earlier head', status: 'done', argv: piLaunchArgv('b'.repeat(40)), error: 'review_subject_stale', closes: false },
+  { name: 'done with a foreground-only packet', status: 'done', argv: ['/bin/zsh'], foregroundArgv: ['pi', seatPacket()], error: 'review_receipt_invalid', closes: false },
+  { name: 'done without launch argv', status: 'done', argv: null, error: 'review_receipt_invalid', closes: false },
+  { name: 'working with a matching packet', status: 'working', argv: piLaunchArgv(), error: null, closes: false },
+])('collect binds a Pi seat to its launch argv when $name', async ({ status, argv, foregroundArgv, error, closes }) => {
   const closed: string[] = [];
   const fixture = seatFixture([receiptBlock(publishReceipt())]);
   const result = await runCollect(fixture, undefined, 'gatekeeper', {
     pr: String(PUBLISH_PR), status, argv, foregroundArgv: foregroundArgv ?? PI_FOREGROUND_ARGV, closed,
   });
-  expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout).seat_close).toEqual(reason === null ? { outcome: 'closed' } : { outcome: 'kept', reason });
-  expect(closed).toEqual(reason === null ? ['t9'] : []);
+  if (error !== null) {
+    expect(result.status, result.stdout + result.stderr).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({ error, posted: [] });
+  } else {
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).seat_close).toEqual(closes ? { outcome: 'closed' } : { outcome: 'kept', reason: 'seat_not_done' });
+  }
+  expect(closed).toEqual(closes ? ['t9'] : []);
 });
 
 test('collect fails closed on a missing record, block, bad JSON, invalid receipt and stale subject', async () => {
@@ -942,10 +948,10 @@ test('collect fails closed on a missing record, block, bad JSON, invalid receipt
   }
 });
 
-test('collect binds a session by seat, PR and the PR head, across Pi, Claude and Codex records', async () => {
+test('collect binds the terminal launch packet across Pi, Claude and Codex records', async () => {
   const line = (role: string, text: string) => JSON.stringify({ message: { role, content: role === 'user' ? text : [{ type: 'text', text }] } }) + '\n';
   const OLD_HEAD = 'b'.repeat(40);
-  const session = (seat: string, head: string, receiptHead = head) => line('user', seatPacket(seat, head)) + line('assistant', receiptBlock(publishReceipt({ subject_sha: receiptHead })));
+  const session = (seat: string, head: string, receiptHead = head) => line('user', seatLaunchPrompt(seat, head)) + line('assistant', receiptBlock(publishReceipt({ subject_sha: receiptHead })));
   const newer = (path: string) => { const future = new Date(Date.now() + 60_000); utimesSync(path, future, future); };
 
   // Two Pi gatekeeper seats and an earlier round share one worktree; the other seat's and the earlier round's sessions are newer.
@@ -954,8 +960,8 @@ test('collect binds a session by seat, PR and the PR head, across Pi, Claude and
     writeFileSync(join(pi.directory, name), text);
     newer(join(pi.directory, name));
   }
-  // An aborted attempt at the same head (no receipt) is no candidate and causes no ambiguity.
-  writeFileSync(join(pi.directory, 'aborted.jsonl'), line('user', seatPacket('gatekeeper', PUBLISH_HEAD)) + line('assistant', 'I stopped early.'));
+  // An aborted attempt has its own packet and cannot claim the selected launch.
+  writeFileSync(join(pi.directory, 'aborted.jsonl'), line('user', seatLaunchPrompt().replace('92f69bad', '983e01cb')) + line('assistant', 'I stopped early.'));
   const own = await runCollect(pi);
   expect(own.status, own.stderr).toBe(0);
   expect(JSON.parse(own.stdout)).toMatchObject({ ok: true, head_sha: PUBLISH_HEAD });
@@ -981,19 +987,55 @@ test('collect binds a session by seat, PR and the PR head, across Pi, Claude and
   mkdirSync(day, { recursive: true });
   const item = (role: string, kind: string, text: string) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role, content: [{ type: kind, text }] } }) + '\n';
   const meta = (cwd: string) => JSON.stringify({ type: 'session_meta', payload: { cwd, base_instructions: { text: 'x'.repeat(100_000) } } }) + '\n';
-  writeFileSync(join(day, 'rollout-a.jsonl'), meta(realpathSync(codex.cwd)) + item('user', 'input_text', '# AGENTS.md') + item('user', 'input_text', seatPacket()) + item('assistant', 'output_text', receiptBlock(publishReceipt())));
-  writeFileSync(join(day, 'rollout-b.jsonl'), meta(tmpdir()) + item('user', 'input_text', seatPacket()));
+  writeFileSync(join(day, 'rollout-a.jsonl'), meta(realpathSync(codex.cwd)) + item('user', 'input_text', '# AGENTS.md') + item('user', 'input_text', seatLaunchPrompt()) + item('assistant', 'output_text', receiptBlock(publishReceipt())));
+  writeFileSync(join(day, 'rollout-b.jsonl'), meta(tmpdir()) + item('user', 'input_text', seatLaunchPrompt()));
   process.env.CODEX_HOME = codexHome;
   try {
     const result = await runCollect(codex);
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, head_sha: PUBLISH_HEAD });
-    // A second session for the same seat and head is ambiguous.
-    writeFileSync(join(day, 'rollout-c.jsonl'), meta(realpathSync(codex.cwd)) + item('user', 'input_text', seatPacket()) + item('assistant', 'output_text', receiptBlock(publishReceipt())));
+    // Two sessions that received the exact same launch packet are ambiguous.
+    writeFileSync(join(day, 'rollout-c.jsonl'), meta(realpathSync(codex.cwd)) + item('user', 'input_text', seatLaunchPrompt()) + item('assistant', 'output_text', receiptBlock(publishReceipt())));
     const ambiguous = await runCollect(codex);
     expect(ambiguous.status).toBe(2);
     expect(JSON.parse(ambiguous.stdout).message).toContain('2 sessions');
   } finally { delete process.env.CODEX_HOME; }
+});
+
+test('collect selects the requested terminal after a rerun on the same head', async () => {
+  const selected = seatLaunchPrompt();
+  const other = selected.replace('92f69bad', '983e01cb');
+  const fixture = seatFixture([]);
+  const session = (packet: string, summary: string) => [
+    JSON.stringify({ message: { role: 'user', content: packet } }),
+    JSON.stringify({ message: { role: 'assistant', content: receiptBlock(publishReceipt({ summary })) } }),
+  ].join('\n');
+  writeFileSync(join(fixture.directory, 'a.jsonl'), session(other, 'Earlier launch receipt.'));
+  writeFileSync(join(fixture.directory, 'b.jsonl'), session(selected, 'Selected launch receipt.'));
+  const result = await runCollect(fixture, undefined, 'gatekeeper', { argv: [...piLaunchArgv().slice(0, -1), selected] });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  const posted = fixture.gh.inputs().map(({ input }) => input).join('\n');
+  expect(posted).toContain('Selected launch receipt.');
+  expect(posted).not.toContain('Earlier launch receipt.');
+});
+
+test('collect reads a review packet delivered after the selected terminal starts', async () => {
+  const fixture = seatFixture([]);
+  const launch = 'Wait for the review packet.\nReview launch: 983e01cb-6af6-4793-9c79-6122830ca3f4';
+  const packet = seatPacket('reviewer');
+  const line = (role: string, content: string) => JSON.stringify({ message: { role, content } }) + '\n';
+  const session = (prompt: string, summary: string) => line('user', prompt) + line('assistant', 'Ready.') + line('user', packet)
+    + line('assistant', receiptBlock(publishReceipt({ summary })));
+  writeFileSync(join(fixture.directory, 'a.jsonl'), session(launch, 'Selected manual review receipt.'));
+  writeFileSync(join(fixture.directory, 'b.jsonl'), session(launch.replace('983e01cb', '92f69bad'), 'Other manual review receipt.'));
+  const result = await runCollect(fixture, undefined, 'reviewer', {
+    pr: String(PUBLISH_PR), status: 'done', argv: [...piLaunchArgv().slice(0, -1), launch],
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  const posted = fixture.gh.inputs().map(({ input }) => input).join('\n');
+  expect(posted).toContain('Selected manual review receipt.');
+  expect(posted).not.toContain('Other manual review receipt.');
+  expect(JSON.parse(result.stdout).seat_close).toEqual({ outcome: 'kept', reason: 'launch_unbound' });
 });
 
 test('collect finds the session directory from the realpath of the seat cwd and the Pi agent dir', async () => {

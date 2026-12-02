@@ -4,14 +4,14 @@ import { join, resolve } from 'node:path';
 import type { BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { collectBoard, type BoardCollectInput, BoardCollectError, readRepositoryId, runGhText } from './collect';
 import { piSeatStartupFailedMessage } from '../../core/board/pi-seat-startup';
-import { planReview, reviewPacket, reviewPacketHeader, REVIEW_START_HEADER, REVIEW_START_STATUS_HEADER, type ReviewDecisionV1, type ReviewSeatStartV1 } from '../../core/board/review';
+import { planReview, reviewPacket, reviewPacketHeader, REVIEW_LAUNCH_LINE, REVIEW_START_HEADER, REVIEW_START_STATUS_HEADER, type ReviewDecisionV1, type ReviewSeatStartV1 } from '../../core/board/review';
 import type { BoardCommentPageV1 } from '../../core/board/source';
 import { isWorkerSeat, type SeatConfigV1, type SeatId } from '../../core/board/seats-settings';
 import type { SeatRouteV1 } from '../../core/board/seat-routing';
 import { gitSpawnSync, withoutRepositorySelectingGitEnv } from '../git/runner';
 import {
   HERDR_APP_NOT_SENT, HerdrCoreError, buildHerdrSeatPlacement, executeHerdrSeatPlacement, herdrAppSpaceTabs,
-  recordPendingTabPlacement, withPendingTabPlacements,
+  prepareSplitArgv, recordPendingTabPlacement, withPendingTabPlacements,
   type HerdrAppTab, type HerdrSeatPlacement,
 } from '../terminal/herdr-core';
 import { AGY_REVIEW_LAUNCH_ENV, AGY_REVIEW_LAUNCH_LINE, AGY_REVIEW_PROMPT_OPTION, prepareAgyReviewStartup, waitForAgyReviewBinding, type AgyReviewBinding } from './agy-review-session';
@@ -23,6 +23,11 @@ import { readQuotaReport } from './quota';
 import { waitForPiSeatStartup, type PiSeatStartupOptions } from './pi-seat-startup';
 
 type StartDecision = Extract<ReviewDecisionV1, { action: 'start' }>;
+
+/** Keep the unique initial prompt in hc's launch argv for both new tabs and splits. */
+export function jsonlReviewLaunchArgv(argv: readonly string[], task: string): readonly string[] {
+  return prepareSplitArgv(argv, task + REVIEW_LAUNCH_LINE + randomUUID());
+}
 
 /**
  * What `seatLaunch` (the `seats argv` command) answers for one review seat; the command layer owns it, so the caller passes it in.
@@ -167,7 +172,6 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
       readonly start: ReviewSeatStartV1;
       readonly runtime: SeatConfigV1['runtime'];
       readonly argv: readonly string[];
-      readonly task?: string;
       readonly baseTabName: string | null;
       readonly startup?: AgyReviewBinding['startup'];
     }> = [];
@@ -186,7 +190,7 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
         const nativeArgv = ['/usr/bin/env', `${AGY_REVIEW_LAUNCH_ENV}=${launchId}`, ...argv, AGY_REVIEW_PROMPT_OPTION, packet + AGY_REVIEW_LAUNCH_LINE + launchId];
         launches.push({ start, runtime, argv: nativeArgv, baseTabName: tab, startup });
       } else {
-        launches.push({ start, runtime, argv, task: packet, baseTabName: tab });
+        launches.push({ start, runtime, argv: jsonlReviewLaunchArgv(argv, packet), baseTabName: tab });
       }
     }
     const preferredTerminals = matchingWorkerTerminals({
@@ -195,7 +199,7 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
       pr: String(decision.pr),
       cwd: worktree.path,
     });
-    for (const { start, runtime, argv, task, baseTabName, startup } of launches) {
+    for (const { start, runtime, argv, baseTabName, startup } of launches) {
       // Read the current space layout before posting the marker so a failing `herdr-app ls` posts no orphaned marker,
       // and merge pending `hc.run` placements so a second seat in the same run counts the first before async adoption.
       const tabs = withPendingTabPlacements(ports.listSpaceTabs(context.space), pendingByTab);
@@ -207,7 +211,6 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
           space: context.space,
           folder: worktree.path,
           argv,
-          ...(task === undefined ? {} : { task }),
           baseTabName,
           tabs,
           preferredTerminals,

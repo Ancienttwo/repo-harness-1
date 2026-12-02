@@ -13,7 +13,7 @@ import {
   reviewRule,
   secondReview,
   tierOf,
-  writerFamily,
+  writerAttribution,
   type BoardTier,
 } from './review-rules';
 import {
@@ -154,7 +154,7 @@ function projectBoardPullRequest(
     tier,
     second_review: second,
     gatekeeper_review: gatekeeperReview(read, autopilot === undefined),
-    writer_family: writerFamily(read, closes, refs, input.parent),
+    ...writerAttribution(read, closes, refs, input.parent),
     merge_hold: readMergeHold(prComments, false, read.head_sha),
     ...(notes === null ? {} : { autopilot_merge: Object.freeze({ required_park: requiredPark, rollback: notes.rollback }) }),
   });

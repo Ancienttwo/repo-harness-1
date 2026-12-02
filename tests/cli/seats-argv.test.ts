@@ -2560,6 +2560,7 @@ if (sub === 'ls') {
   if (started) state.started[terminal] = started;
   fs.appendFileSync(${JSON.stringify(opsLog)}, JSON.stringify(['hc.run', {
     cwd,
+    argv: launchArgv,
     keep: flags.includes('--keep'),
     noParent: flags.includes('--no-parent'),
     space: labels['herdr.space'] ?? null,
@@ -2642,6 +2643,9 @@ if (cmd === 'tab.new') {
         runSeats(["council", "--issue", "44", "--members", "fable,carbon,astra", "--repository-id", "1", "--space", "sp1", "--out-dir", join(scratch, "c3")], { DELAY_ADOPTION: "1" });
 
         const ops = readOps();
+        const reviewerLaunch = (ops[3]![1].argv as string[]).at(-1);
+        expect(reviewerLaunch).toMatch(/^Review PR#2485 rv\nReview launch: [a-f0-9-]{36}$/u);
+        expect((ops[4]![1].argv as string[]).at(-1)).toMatch(/^Fallback 1\nReview launch: [a-f0-9-]{36}$/u);
         expect(ops.map(([cmd, args]) => cmd === "tab.new"
           ? [cmd, args.name]
           : [cmd, args.space, args.tab, args.cwd, args.keep, args.noParent])).toEqual([
