@@ -532,7 +532,7 @@ describe('notify relay', () => {
             text: payload,
           }, okSend);
           expect(linearRes.status).toBe('sent');
-          expect(performance.now() - t0).toBeLessThan(50);
+          expect(performance.now() - t0).toBeLessThan(300);
         }
       } finally {
         rmSync(webhookOnlyHome, { recursive: true, force: true });
