@@ -258,6 +258,8 @@ test('narrowed secret rules preserve absent values', () => {
   expect(containsSecret('tokens: null\nTOKEN: none\nAPI_KEY: ""')).toBe(false);
   expect(containsSecret('PASSWORD=""\nPASSWORD="" # comment\nPASSWORD="" ;\nPASSWORD = ``\n{"password": ""}')).toBe(false);
   expect(containsSecret('API_KEY=sample-secret')).toBe(true);
+  expect(containsSecret('APIKEY=sample-secret')).toBe(true);
+  expect(containsSecret('DATABASEURL=sample-db-url')).toBe(true);
   expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
   expect(containsSecret('const PASSWORD\n  = "correct horse battery staple";')).toBe(true);
   expect(containsSecret("PASSWORD='parents\\' house password'")).toBe(true);

@@ -8,7 +8,7 @@ import { assertBotEvent } from '../../assets/herdr/github-events/bot-event.mjs';
 import { askMasked } from '../../src/cli/commands/herdr-actions';
 import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/terminal/herdr-core';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
-import { containsSecret, hasUnredactedSecret, redactSecretAssignments, replaceSecrets } from '../../src/core/security/secret-patterns';
+import { containsSecret, hasUnredactedSecret, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
 import { tmpWorkspace } from '../helpers/repo-fixture';
@@ -445,6 +445,13 @@ describe('notify relay', () => {
           '**`Password:`**" #secret"',
           'PASSWORD:***',
           '`Authorization`: Bearer md-bearer-7',
+          'Rotate apiKey: camelApi1',
+          'openaiApiKey=camelApi2',
+          '**apiKey:** camelApi3',
+          'databaseUrl=short-db-val',
+          'postgresUrl=short-pg-val',
+          'mongodbUri=short-mongo-val',
+          'redisUrl=short-redis-val',
           '//registry.npmjs.org/:_authToken=hunterNpm1',
           '_authToken=hunterNpm2',
           '`password`: none',
@@ -479,6 +486,13 @@ describe('notify relay', () => {
         '**`Password:`**[REDACTED]',
         'PASSWORD:[REDACTED]',
         '`Authorization`: [REDACTED]',
+        'Rotate apiKey: [REDACTED]',
+        'openaiApiKey=[REDACTED]',
+        '**apiKey:** [REDACTED]',
+        'databaseUrl=[REDACTED]',
+        'postgresUrl=[REDACTED]',
+        'mongodbUri=[REDACTED]',
+        'redisUrl=[REDACTED]',
         '//registry.npmjs.org/:_authToken=[REDACTED]',
         '_authToken=[REDACTED]',
         '`password`: none',
@@ -529,6 +543,10 @@ describe('notify relay', () => {
         '`Password:`" #qsec4"',
         '`Password:`` #qsec5`',
         '`Authorization`: Bearer md-bearer-7',
+        'Rotate apiKey: camelWire1',
+        'openaiApiKey=camelWire2',
+        '**apiKey:** camelWire3',
+        'databaseUrl=camelWireDb4',
         '//registry.npmjs.org/:_authToken=hunterNpm1',
         'Keep API_KEY=none # safe placeholder',
         `Ref: ${mediumProfileUrl}`,
@@ -541,10 +559,12 @@ describe('notify relay', () => {
           slot: '2026-12-03@18:00',
           repository: `${longOwner}/${longRepo}`,
           item_count: 1,
+          apiKey: 'camelFieldApi5',
+          databaseUrl: 'camelFieldDb6',
           text: digestBody,
           items: [{
             target_number: 3819,
-            question: `Rotate PASSWORD=none#S3cret!, \`password\`: moss!river7, **password**: moss!river8, //registry.npmjs.org/:_authToken=hunterNpm1, ${longPgCredUrl}, and ${longHostTokenUrl}`,
+            question: `Rotate apiKey: camelWire1, PASSWORD=none#S3cret!, \`password\`: moss!river7, **password**: moss!river8, //registry.npmjs.org/:_authToken=hunterNpm1, ${longPgCredUrl}, and ${longHostTokenUrl}`,
             recommendation: `Replace PASSWORD='my #secret pass'; use PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}\n\`Authorization\`: Bearer md-bearer-7`,
             url: longGithubUrl,
           }],
@@ -561,6 +581,7 @@ describe('notify relay', () => {
         'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
         'wrapStar1', 'wrapTriple2', 'wrapStrike3', 'wrapMix4', 'wrapMix5', 'wrapQuote6', 'wrapColon7', 'wrapColon8',
         '#qsec1', '#qsec2', '#qsec3', '#qsec4', '#qsec5',
+        'camelWire1', 'camelWire2', 'camelWire3', 'camelWireDb4', 'camelFieldApi5', 'camelFieldDb6',
         "parents\\'", 'house password', 'shell-suffix-9', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
       ]) {
         expect(assignWire).not.toContain(leaked);
@@ -570,9 +591,14 @@ describe('notify relay', () => {
       expect(assignWire).toContain('TPL_PASSWORD = ``');
       expect(assignWire).toContain(mediumProfileUrl);
       expect(assignWire).toContain(longGithubUrl);
-      const assignBotData = assignCalls[0]!.body.data as { repository: string; items: Array<{ url: string }> };
+      const assignBotData = assignCalls[0]!.body.data as { repository: string; apiKey: string; databaseUrl: string; items: Array<{ url: string }> };
       expect(assignBotData.repository).toBe(`${longOwner}/${longRepo}`);
+      expect(assignBotData.apiKey).toBe('[REDACTED]');
+      expect(assignBotData.databaseUrl).toBe('[REDACTED]');
       expect(assignBotData.items[0]!.url).toBe(longGithubUrl);
+      expect(isSecretFieldName('apiKey')).toBe(true);
+      expect(isSecretFieldName('openaiApiKey')).toBe(true);
+      expect(isSecretFieldName('databaseUrl')).toBe(true);
 
       // Linear-time redaction guard on 64 KiB adversarial runs (no super-linear backtracking in assignment or bare-userinfo patterns).
       const webhookOnlyHome = tmpWorkspace('rh-notify-linear-');
