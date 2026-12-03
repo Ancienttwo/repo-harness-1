@@ -17,7 +17,7 @@ import {
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
 import { redactSecretValue } from '../../core/evidence/redaction';
 import type { JsonValue } from '../../core/evidence/types';
-import { replaceSecrets } from '../../core/security/secret-patterns';
+import { redactSecretAssignments, replaceSecrets } from '../../core/security/secret-patterns';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
 import {
@@ -113,7 +113,6 @@ function targets(
 const SAFE_GITHUB_PERMALINK_PATTERN = /(?<![A-Za-z0-9+.:/@-])https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?(?![A-Za-z0-9+/_?&=%@#-])/u;
 const SAFE_GITHUB_PERMALINK_WHOLE_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?$/u;
 const BARE_USERINFO_URL_PATTERN = /https?:\/\/[^\s/@]+@[^\s<>"']+/gi;
-const SECRET_ASSIGNMENT_PATTERN = /(^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*\s*[:=][ \t]*)(?!(?:null|none|""|''|\[REDACTED\]|sha256:[0-9a-f]{64})(?:[\s#]|$))([^\r\n\s#]+)/g;
 const SHA40_FIELDS: ReadonlySet<string> = new Set(['head_sha', 'subject_sha', 'commit', 'sha']);
 const SHA40_PATTERN = /^[0-9a-f]{40}$/iu;
 const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
@@ -148,9 +147,9 @@ function notifyKnownSecrets(env: NodeJS.ProcessEnv, config: NotifyConfig): reado
 }
 
 function scrubResidualSecrets(text: string): string {
-  return replaceSecrets(text)
-    .replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]')
-    .replace(SECRET_ASSIGNMENT_PATTERN, '$1$2[REDACTED]');
+  return redactSecretAssignments(
+    replaceSecrets(text).replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]'),
+  );
 }
 
 /**

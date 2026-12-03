@@ -51,6 +51,94 @@ export const SECRET_TOKEN_PATTERNS = [
   { type: 'slack_token', pattern: /xox[abposr]-[A-Za-z0-9-]{10,}/g, replacement: 'xox[REDACTED]' },
 ] as const;
 
+const SECRET_ASSIGNMENT_HEADER = /(?:^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*)[ \t]*[:=][ \t]*/g;
+const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|<unset>|redacted|\[redacted\]|sha256:[0-9a-f]{64})$/i;
+
+function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {
+  let limit = lineEnd;
+  for (let i = start; i < lineEnd; i += 1) {
+    if (text[i] === '#' && i > start && (text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      limit = i;
+      break;
+    }
+  }
+  while (limit > start && (text[limit - 1] === ' ' || text[limit - 1] === '\t')) limit -= 1;
+  return limit;
+}
+
+/**
+ * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
+ * Distinguishes whitespace-preceded `#` comments from literal `#` characters inside secrets
+ * (such as `PASSWORD=none#S3cret!` or `PASSWORD=#secret`), and captures complete single- or
+ * double-quoted values containing spaces or `#` (plus any directly concatenated suffix).
+ */
+function scanAssignmentValue(text: string, start: number, lineEnd: number): { readonly end: number; readonly value: string } {
+  if (start >= lineEnd) return { end: start, value: '' };
+  const first = text[start];
+  if (first === '#' && start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) {
+    return { end: start, value: '' };
+  }
+  if (first === '"' || first === "'") {
+    let closeIndex = -1;
+    for (let i = start + 1; i < lineEnd; i += 1) {
+      if (first === '"' && text[i] === '\\' && i + 1 < lineEnd) {
+        i += 1;
+        continue;
+      }
+      if (text[i] === first) {
+        closeIndex = i;
+        break;
+      }
+    }
+    if (closeIndex === -1) {
+      let end = lineEnd;
+      while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
+      return { end, value: text.slice(start, end) };
+    }
+    const afterQuote = closeIndex + 1;
+    if (afterQuote < lineEnd && !/[\s,;)\]}]/u.test(text[afterQuote]!)) {
+      const end = scanUnquotedAssignmentEnd(text, afterQuote, lineEnd);
+      return { end, value: text.slice(start, end) };
+    }
+    return { end: afterQuote, value: text.slice(start, afterQuote) };
+  }
+  const end = scanUnquotedAssignmentEnd(text, start, lineEnd);
+  return { end, value: text.slice(start, end) };
+}
+
+function lineEndAt(text: string, from: number): number {
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') return i;
+  }
+  return text.length;
+}
+
+/**
+ * Redact complete credential assignment values (`KEY=value`, `KEY: "my secret pass"`,
+ * `PASSWORD=none#S3cret!`, `PASSWORD='my #secret pass'`) while preserving empty/absent
+ * placeholder values (`""`, `''`, `null`, `none`, `<unset>`, `redacted`, `[REDACTED]`,
+ * `sha256:<64hex>`) and whitespace-preceded inline `#` comments.
+ */
+export function redactSecretAssignments(text: string): string {
+  const header = new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
+  let out = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = header.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    const lineEnd = lineEndAt(text, valueStart);
+    const scanned = scanAssignmentValue(text, valueStart, lineEnd);
+    header.lastIndex = Math.max(scanned.end, valueStart);
+    if (scanned.value.length === 0 || ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) continue;
+    out += text.slice(cursor, valueStart);
+    out += '[REDACTED]';
+    cursor = scanned.end;
+  }
+  if (cursor === 0) return text;
+  return out + text.slice(cursor);
+}
+
 /** Assignment detection is case-sensitive. Empty and explicit absent values are safe. */
 export function containsSecret(text: string): boolean {
   for (const { type, pattern } of SECRET_TOKEN_PATTERNS) {
@@ -61,10 +149,14 @@ export function containsSecret(text: string): boolean {
       return true;
     }
   }
-  const assignments = /(?:^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*)\s*[:=][ \t]*([^\r\n]*)/g;
-  for (const match of text.matchAll(assignments)) {
-    const value = match[2].trim().split(/(?<!\s)\s+#/)[0].trim();
-    if (value && !/^(?:null|none|""|'')$/i.test(value)) return true;
+  const header = new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = header.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    const lineEnd = lineEndAt(text, valueStart);
+    const scanned = scanAssignmentValue(text, valueStart, lineEnd);
+    header.lastIndex = Math.max(scanned.end, valueStart);
+    if (scanned.value.length > 0 && !ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) return true;
   }
   return false;
 }

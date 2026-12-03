@@ -8,7 +8,7 @@ import { assertBotEvent } from '../../assets/herdr/github-events/bot-event.mjs';
 import { askMasked } from '../../src/cli/commands/herdr-actions';
 import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/terminal/herdr-core';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
-import { containsSecret, hasUnredactedSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
+import { containsSecret, hasUnredactedSecret, redactSecretAssignments, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
 import { tmpWorkspace } from '../helpers/repo-fixture';
@@ -360,6 +360,62 @@ describe('notify relay', () => {
       await secretRelay.settled();
       expect(relayCalls).toHaveLength(4);
       expect(JSON.stringify(relayCalls.map(call => call.body))).not.toContain(ghToken);
+
+      // Complete credential assignment redaction: literal `#` in values (`none#S3cret!`, `#secret`),
+      // quoted passwords with spaces / `#`, and unquoted multi-word secrets must never leak while
+      // real empty/placeholder tokens and whitespace-preceded inline `#` comments stay intact.
+      expect(containsSecret('PASSWORD=none#S3cret!')).toBe(true);
+      expect(containsSecret('PASSWORD="my secret pass"')).toBe(true);
+      expect(containsSecret("PASSWORD='my #secret pass'")).toBe(true);
+      expect(containsSecret('PASSWORD=none # inline comment')).toBe(false);
+      expect(containsSecret('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe(false);
+      expect(redactSecretAssignments('PASSWORD=none#S3cret!')).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=#S3cret!')).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD="my secret pass" before release')).toBe('PASSWORD=[REDACTED] before release');
+      expect(redactSecretAssignments("PASSWORD='my #secret pass' # note")).toBe('PASSWORD=[REDACTED] # note');
+      expect(redactSecretAssignments('PASSWORD="my \\"escaped\\" secret" API_KEY=none#Tok2')).toBe('PASSWORD=[REDACTED] API_KEY=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=my unquoted secret # inline note')).toBe('PASSWORD=[REDACTED] # inline note');
+      expect(redactSecretAssignments('PASSWORD=none # inline note')).toBe('PASSWORD=none # inline note');
+      expect(redactSecretAssignments('PASSWORD= # empty comment')).toBe('PASSWORD= # empty comment');
+      expect(redactSecretAssignments('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted');
+
+      const beforeAssign = f.calls.length;
+      const assignDigest = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: {
+          slot: '2026-12-03@18:00',
+          item_count: 1,
+          text: [
+            'Owner inbox: rotate PASSWORD=none#S3cret!',
+            'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+            'Keep API_KEY=none # safe placeholder',
+            `URL: ${safeUrl}`,
+          ].join('\n'),
+          items: [{
+            target_number: 3819,
+            question: 'Rotate PASSWORD=none#S3cret! and PASSWORD="my secret pass"',
+            recommendation: "Replace PASSWORD='my #secret pass' with PASSWORD=<unset>",
+            url: safeUrl,
+          }],
+        },
+        text: [
+          'Owner inbox: rotate PASSWORD=none#S3cret!',
+          'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+          'Keep API_KEY=none # safe placeholder',
+          `URL: ${safeUrl}`,
+        ].join('\n'),
+      }, send);
+      expect(assignDigest.status).toBe('sent');
+      const assignCalls = f.calls.slice(beforeAssign);
+      expect(assignCalls).toHaveLength(4);
+      const assignWire = JSON.stringify(assignCalls.map(call => call.body));
+      for (const leaked of ['none#S3cret!', 'S3cret!', 'my secret pass', 'secret pass', 'my #secret pass', '#secret']) {
+        expect(assignWire).not.toContain(leaked);
+      }
+      expect(assignWire).toContain('API_KEY=none # safe placeholder');
+      expect(assignWire).toContain('PASSWORD=<unset>');
+      expect(assignWire).toContain(safeUrl);
     } finally { f.cleanup(); }
   });
 
