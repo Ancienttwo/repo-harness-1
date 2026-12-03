@@ -855,6 +855,35 @@ describe('offline review-input document and packet rendering (#3861)', () => {
       'machine example.invalid\nlogin example-user\n\npassword field is required',
     );
 
+    // Blank-line-separated stanza `password`, Python `_netrclex` `user` + escaped space + multi-line double quote parity (#3869 Codex P1).
+    expect(redactReviewInputText('machine example.invalid\nlogin alice\n\npassword\n  actual-secret')).toBe(
+      'machine example.invalid\nlogin alice\n\npassword\n  [REDACTED]',
+    );
+    expect(redactReviewInputText('default\n\npassword\n  default-blank-secret')).toBe(
+      'default\n\npassword\n  [REDACTED]',
+    );
+    expect(redactReviewInputText('machine example.invalid\nuser alice\npassword my\\ secret')).toBe(
+      'machine example.invalid\nuser alice\npassword [REDACTED]',
+    );
+    expect(redactReviewInputText('user password prose stays intact')).toBe('user password prose stays intact');
+    expect(redactReviewInputText('machine example.invalid\nlogin alice\npassword "part1\npart2"')).toBe(
+      'machine example.invalid\nlogin alice\npassword [REDACTED]',
+    );
+    expect(redactReviewInputText('machine example.invalid\nlogin alice\npassword "unclosed\n```\nprose stays intact')).toBe(
+      'machine example.invalid\nlogin alice\npassword [REDACTED]\n```\nprose stays intact',
+    );
+
+    const repeatedUnclosedFenced = 'machine example.invalid\nlogin alice\npassword "unclosed\n```\n'.repeat(500);
+    const tQuote0 = performance.now();
+    const repeatedUnclosedFencedOut = redactReviewInputText(repeatedUnclosedFenced);
+    expect(performance.now() - tQuote0).toBeLessThan(100);
+    expect(repeatedUnclosedFencedOut).not.toContain('unclosed');
+
+    const longUnclosed = `machine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without quotes\n'.repeat(500)}\`\`\`\nlater "quote" stays intact`;
+    const longUnclosedOut = redactReviewInputText(longUnclosed);
+    expect(longUnclosedOut).not.toContain('unclosed');
+    expect(longUnclosedOut).toContain('later "quote" stays intact');
+
     const adversarialBody = [
       `## ${'*a **b *c **d '.repeat(4400)}`,
       '',
