@@ -2410,6 +2410,33 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'protocol' });
+  expect(validateBotEventEnvelope(null)).toEqual({ ok: false, field: 'envelope' });
+  expect(validateBotEventEnvelope([])).toEqual({ ok: false, field: 'envelope' });
+  expect(validateBotEventEnvelope(new Date())).toEqual({ ok: false, field: 'envelope' });
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'webhook',
+    repository: 'repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833 },
+  })).toEqual({ ok: false, field: 'source' });
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'repo-harness',
+    kind: 'INVALID',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: { number: 3833 },
+  })).toEqual({ ok: false, field: 'kind' });
+  expect(validateBotEventEnvelope({
+    protocol: 'repo-harness.bot-event/v1',
+    source: 'github',
+    repository: 'repo-harness',
+    kind: 'issue.opened',
+    ts: '2026-12-02T10:00:00.000Z',
+    data: ['not-a-plain-object'],
+  })).toEqual({ ok: false, field: 'data' });
 
   expect(classifyBotIssueEvent({
     protocol: 'repo-harness.bot-event/v1',

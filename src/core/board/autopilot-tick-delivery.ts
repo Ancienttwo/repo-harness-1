@@ -1,3 +1,4 @@
+import { BOT_EVENT_PROTOCOL, assertBotEvent, type BotEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { isRecord } from '../evidence/is-record';
 import { AdvisorSeatError, resolveAdvisorSeat } from './advisor-seat';
 import { advisorTurnState } from './advisor-turn-state';
@@ -40,55 +41,33 @@ export const ADVISOR_STALL_THRESHOLD = 2;
 export type AdvisorTimerWakeKind = 'advisor_ready' | 'worker_changed' | 'orchestrator_ready' | 'issue_changed' | 'missed';
 
 const BOT_ISSUE_EVENT_KINDS = new Set(['issue.opened', 'issue.ci_repair', 'issue.edited', 'issue.labeled']);
-const BOT_EVENT_PROTOCOL = 'repo-harness.bot-event/v1';
-const BOT_EVENT_SOURCES = new Set(['herdr', 'github']);
-const BOT_EVENT_REPOSITORY_NAME_PATTERN = /^[\w.-]{1,128}$/;
-const BOT_EVENT_KIND_PATTERN = /^[a-z]+(\.[a-z_]+)+$/;
+const BOT_EVENT_ERROR_PREFIX = 'invalid bot event: ';
 const GITHUB_ISSUE_URL_REPOSITORY_PATTERN = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/\d+(?:[?#].*)?$/i;
 const SELF_ECHO_COMMENT_HEADERS = new Set<string>([ADVISOR_PLAN_HEADER, DECISION_HEADER]);
 const SELF_ECHO_TIMESTAMP_WINDOW_MS = 2_000;
 const EMPTY_ISSUE_DIFF = Object.freeze({ new_issues: Object.freeze([] as number[]), changed_issues: Object.freeze([] as number[]) });
 const EMPTY_ENTRY_PATTERN = /^(?:none|n\/a|-)$/iu;
 
-export interface ValidatedBotEventEnvelopeV1 {
-  readonly protocol: typeof BOT_EVENT_PROTOCOL;
-  readonly source: 'herdr' | 'github';
-  readonly repository: string | null;
-  readonly kind: string;
-  readonly ts: string;
-  readonly data: Readonly<Record<string, unknown>>;
-}
-
-function isBotEventPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function isBotEventIsoTimestamp(value: unknown): value is string {
-  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
-}
+export type ValidatedBotEventEnvelopeV1 = BotEvent;
 
 /**
- * Strict structural check matching `assets/herdr/github-events/bot-event.mjs` (`assertBotEvent`):
- * leaf repository name (`NAME_PATTERN`), canonical UTC ISO timestamp, and plain-object `data`.
+ * Validate one `repo-harness.bot-event/v1` envelope by delegating to the canonical
+ * `assertBotEvent` validator (`assets/herdr/github-events/bot-event.mjs`).
  */
 export function validateBotEventEnvelope(value: unknown):
   | { readonly ok: true; readonly event: ValidatedBotEventEnvelopeV1 }
   | { readonly ok: false; readonly field: string } {
-  if (!isBotEventPlainObject(value)) return { ok: false, field: 'envelope' };
-  if (value.protocol !== BOT_EVENT_PROTOCOL) return { ok: false, field: 'protocol' };
-  if (typeof value.source !== 'string' || !BOT_EVENT_SOURCES.has(value.source)) return { ok: false, field: 'source' };
-  if (
-    value.repository !== null
-    && (typeof value.repository !== 'string' || !BOT_EVENT_REPOSITORY_NAME_PATTERN.test(value.repository))
-  ) {
-    return { ok: false, field: 'repository' };
+  if (!isRecord(value)) return { ok: false, field: 'envelope' };
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return { ok: false, field: 'envelope' };
+  try {
+    return { ok: true, event: assertBotEvent(value) };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith(BOT_EVENT_ERROR_PREFIX)) {
+      return { ok: false, field: error.message.slice(BOT_EVENT_ERROR_PREFIX.length) };
+    }
+    throw error;
   }
-  if (typeof value.kind !== 'string' || !BOT_EVENT_KIND_PATTERN.test(value.kind)) return { ok: false, field: 'kind' };
-  if (!isBotEventIsoTimestamp(value.ts)) return { ok: false, field: 'ts' };
-  if (!isBotEventPlainObject(value.data)) return { ok: false, field: 'data' };
-  return { ok: true, event: value as unknown as ValidatedBotEventEnvelopeV1 };
 }
 
 export interface OpenIssueStampV1 {
