@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { readFileSync } from 'fs';
 import { devNull } from 'os';
-import { basename } from 'path';
+import { basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { AdvisorSeatError, advisorSeatSendFailure, readAdvisorSeat, sendToAdvisorSeat } from '../../core/board/advisor-seat';
 import { AutopilotError, DEFAULT_AUTOPILOT_TARGET_PARALLEL_WORKERS, formatBoardWorkerCapacity, type AutopilotStateV1 } from '../../core/board/autopilot';
@@ -31,7 +31,8 @@ import { AttentionWatchError, attentionLogPath, attentionQuotaWatcher, attention
 import { evaluateBoardAttention, renderAttentionText } from '../../core/board/attention';
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../../core/board/attention-delivery';
 import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardSeatTerminalReadV1, BoardV1 } from '../../core/board/board';
-import { BoardSourceError, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
+import { BoardSourceError, newestProtocolComment, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
+import { decodePlanBlock, PLAN_COMMENT_HEADER, PlanBlockError, planOrderUnits } from '../../core/board/plan-block';
 import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readIssueComments, readParent, readPullRequests, readRepositoryId, type GhCallResult } from '../../effects/board/collect';
 import { createKeyedSources } from '../../effects/board/keyed-sources';
 import { renderDependencyMigrationPlan } from '../../core/board/dependency-migration';
@@ -147,11 +148,11 @@ function parentNumber(options: BoardOptions): number {
   return Number(options.parent);
 }
 
-/** `--issues a,b,c`: two or more distinct issue numbers. */
+/** `--issues n[,m,...]`: one or more distinct issue numbers. */
 function bundleIssues(value: string): readonly number[] {
   const entries = value.split(',');
-  if (entries.length < 2 || entries.some(entry => !/^[1-9][0-9]*$/u.test(entry)) || new Set(entries).size !== entries.length) {
-    throw new BoardCollectError('--issues takes two or more distinct issue numbers separated by commas, such as 12,13');
+  if (entries.length < 1 || entries.some(entry => !/^[1-9][0-9]*$/u.test(entry)) || new Set(entries).size !== entries.length) {
+    throw new BoardCollectError('--issues takes one or more distinct issue numbers separated by commas, such as 12 or 12,13');
   }
   return entries.map(Number);
 }
@@ -539,13 +540,15 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
       process.stdout.write(`${result.started ? 'Started' : 'Already live:'} the advisor timer of repository ${repositoryId} in hc terminal ${result.address}.\n`);
     })({}));
   advisorTimer.command('event')
-    .description('Validate and append one pushed repo-harness.bot-event/v1 GitHub issue event to the advisor-timer spool (takes --payload and --json)')
+    .description('Validate and append one pushed repo-harness.bot-event/v1 GitHub issue event to the advisor-timer spool (takes --payload, --repo, and --json)')
     .option('--payload <json>', 'JSON repo-harness.bot-event/v1 payload (defaults to reading stdin)')
-    .action(async (_options: { payload?: string }, command: Command) => {
-      const options = command.optsWithGlobals<BoardOptions & { payload?: string }>();
+    .option('--repo <path>', 'Target git repository checkout path (defaults to current working directory)')
+    .action(async (_options: { payload?: string; repo?: string }, command: Command) => {
+      const options = command.optsWithGlobals<BoardOptions & { payload?: string; repo?: string }>();
       try {
         const rawPayload = options.payload ?? readFileSync(0, 'utf8');
-        const result = await ingestAdvisorTimerBotEvent({ repo_root: process.cwd(), payload: rawPayload });
+        const repoRoot = options.repo === undefined ? process.cwd() : resolve(options.repo);
+        const result = await ingestAdvisorTimerBotEvent({ repo_root: repoRoot, payload: rawPayload });
         if (options.json === true) process.stdout.write(`${JSON.stringify(result)}\n`);
         else process.stdout.write(result.accepted ? `Accepted ${result.kind} for #${result.issue}.\n` : `Ignored event (${result.reason}).\n`);
       } catch (error) {
@@ -600,7 +603,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .description('Start a seat for each ready unit of the plan (takes --parent): worktree, claim comment on each open issue of the unit and worker tab, on the seat that the quota route names')
     .requiredOption('--space <id>', 'Herdr space that receives the worker tabs')
     .option('--dry-run', 'Print the decision for each plan issue and start nothing')
-    .option('--issues <a,b,c>', 'Start only the plan unit with exactly these issues; each claim names the bundle, and nothing starts unless every open issue of the unit is ready')
+    .option('--issues <n[,m,...]>', 'Start only the plan unit with exactly these issues (one singleton issue or a comma-separated bundle); each claim names the bundle when >1 issue, and nothing starts unless every open issue of the unit is ready')
     .option('--early-start', 'Allow the plan unit selected by --issues to start before its blockers close')
     .action(async (options: { space: string; dryRun?: boolean; issues?: string; earlyStart?: boolean }, command: Command) => {
       if (options.earlyStart && options.issues === undefined) command.error('--early-start requires --issues');
@@ -802,8 +805,16 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
           }))
           : basePorts;
         const result = runBoardPost({ target, kind, fields, dry_run: options.dryRun === true }, ports);
-        if (options.json === true) process.stdout.write(`${JSON.stringify({ ok: true, kind: result.kind, url: result.url })}\n`);
-        else process.stdout.write(result.url === null ? `${result.body}\n` : `${result.url}\n`);
+        if (options.json === true) {
+          process.stdout.write(`${JSON.stringify({
+            ok: true,
+            kind: result.kind,
+            url: result.url,
+            ...(result.unavailable_scopes === undefined ? {} : { unavailable_scopes: result.unavailable_scopes }),
+          })}\n`);
+        } else {
+          process.stdout.write(result.url === null ? `${result.body}\n` : `${result.url}\n`);
+        }
       } catch (error) {
         if (error instanceof BoardWriteSeatError) {
           writeBoardWriteSeatRefusal(error);
@@ -921,31 +932,28 @@ export async function buildAdvisorPlanPostContext(input: {
   );
   const state = input.read_state?.() ?? readAutopilotStateIfGitRepo(input.repo_root)?.state ?? null;
   const terminalsRead = input.host.seatTerminals(String(parentsWithRepo.repository_id));
-  const terminals = terminalsRead.status === 'observed' ? terminalsRead.terminals : [];
-  const busy = terminalsRead.status === 'observed' ? busyRepositoryWorkerCount(terminals) : 0;
+  const capacityObserved = terminalsRead.status === 'observed';
+  const terminals = capacityObserved ? terminalsRead.terminals : [];
+  const busy = capacityObserved ? busyRepositoryWorkerCount(terminals) : 0;
   const target = state?.target_parallel_workers ?? DEFAULT_AUTOPILOT_TARGET_PARALLEL_WORKERS;
   const openIssuesRaw = parentsWithRepo.open_issues;
   const openIssueNumbers = openIssuesRaw?.map(issue => issue.number);
   const openIssueList = openIssuesRaw ?? [];
   const parentNumbers = new Set(parentsWithRepo.parents.parents.map(parent => parent.number));
+  const parentIssueNumbers = [...parentNumbers].sort((left, right) => left - right);
   const openIssues = openIssueList
     .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
     .map(issue => issue.number);
 
-  if (quotaAuthority.status !== 'observed') {
-    return {
-      open_issues: openIssues,
-      ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
-      busy,
-      target,
-    };
-  }
+  const unavailableScopes: string[] = [];
+  if (!capacityObserved) unavailableScopes.push('terminals');
+  if (quotaAuthority.status !== 'observed') unavailableScopes.push('quota');
 
-  const accountQuotas = seatAccountQuotas(quotaAuthority.report.accounts, seats.routing);
   const readParentBoard = input.read_parent_board ?? (args => readParent(args));
   const readThread = input.read_issue_comments ?? ((repository, issue) => readIssueComments({ repo_root: input.repo_root }, repository, issue));
-  const dispatchable = new Set<number>();
-  const unavailableScopes: string[] = [];
+  const parentBoards: BoardParentReadV1[] = [];
+  const parentSubIssueNumbers = new Set<number>();
+  const approvedUnits: (readonly number[])[] = [];
   for (const parent of parentsWithRepo.parents.parents) {
     if (parent.sub_issues.completed >= parent.sub_issues.total) continue;
     try {
@@ -954,18 +962,26 @@ export async function buildAdvisorPlanPostContext(input: {
         repository: parentsWithRepo.parents.repository,
         parent: parent.number,
       }).parent;
-      const plan = planDispatch({
-        parent: boardParent,
-        terminals: terminals.map(({ state: termState, status, labels }) => ({ state: termState, status, labels })),
-        seats,
-        quota: accountQuotas,
-        readIssueThread: readThread,
-      });
-      for (const unit of plan.units) {
-        for (const issueNumber of unit) dispatchable.add(issueNumber);
+      parentBoards.push(boardParent);
+      const openSubIssues = new Set<number>();
+      for (const sub of boardParent.sub_issues) {
+        parentSubIssueNumbers.add(sub.number);
+        if (sub.state === 'open') openSubIssues.add(sub.number);
+      }
+      const planComment = newestProtocolComment(boardParent.parent.comments, PLAN_COMMENT_HEADER);
+      if (planComment !== null) {
+        try {
+          const plan = decodePlanBlock(planComment.body);
+          for (const unit of planOrderUnits(plan)) {
+            if (unit.some(member => openSubIssues.has(member))) {
+              approvedUnits.push(Object.freeze([...unit]));
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof PlanBlockError)) throw error;
+        }
       }
     } catch (error) {
-      if (error instanceof DispatchError) continue;
       if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
         unavailableScopes.push(`parent #${parent.number}`);
         continue;
@@ -973,28 +989,63 @@ export async function buildAdvisorPlanPostContext(input: {
       throw error;
     }
   }
-  const scanStandalone = input.scan_standalone ?? (args => scanReadyStandaloneIssues(args));
-  try {
-    for (const issueNumber of scanStandalone({
-      repo_root: input.repo_root,
-      repository: parentsWithRepo.parents.repository,
-      open_issues: openIssueList,
-      terminals,
-      seats,
-      quota: accountQuotas,
-      overrides,
-    })) {
-      dispatchable.add(issueNumber);
+
+  let dispatchableIssues: readonly number[] | undefined;
+  let standaloneDispatchableIssues: readonly number[] | undefined;
+  if (capacityObserved && quotaAuthority.status === 'observed') {
+    const accountQuotas = seatAccountQuotas(quotaAuthority.report.accounts, seats.routing);
+    const dispatchable = new Set<number>();
+    for (const boardParent of parentBoards) {
+      try {
+        const plan = planDispatch({
+          parent: boardParent,
+          terminals: terminals.map(({ state: termState, status, labels }) => ({ state: termState, status, labels })),
+          seats,
+          quota: accountQuotas,
+          readIssueThread: readThread,
+        });
+        for (const unit of plan.units) {
+          for (const issueNumber of unit) dispatchable.add(issueNumber);
+        }
+      } catch (error) {
+        if (error instanceof DispatchError) continue;
+        if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
+          unavailableScopes.push(`parent #${boardParent.parent.number}`);
+          continue;
+        }
+        throw error;
+      }
     }
-  } catch (error) {
-    if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
-    unavailableScopes.push('standalone');
+    const scanStandalone = input.scan_standalone ?? (args => scanReadyStandaloneIssues(args));
+    try {
+      const standaloneReady = [...scanStandalone({
+        repo_root: input.repo_root,
+        repository: parentsWithRepo.parents.repository,
+        open_issues: openIssueList,
+        terminals,
+        seats,
+        quota: accountQuotas,
+        overrides,
+      })].sort((left, right) => left - right);
+      standaloneDispatchableIssues = standaloneReady;
+      for (const issueNumber of standaloneReady) dispatchable.add(issueNumber);
+    } catch (error) {
+      if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
+      unavailableScopes.push('standalone');
+    }
+    dispatchableIssues = [...dispatchable].sort((left, right) => left - right);
   }
+
   return {
     open_issues: openIssues,
     ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
-    dispatchable_issues: [...dispatchable].sort((left, right) => left - right),
-    ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: unavailableScopes }),
+    parent_issue_numbers: parentIssueNumbers,
+    parent_sub_issue_numbers: [...parentSubIssueNumbers].sort((left, right) => left - right),
+    approved_units: approvedUnits,
+    ...(standaloneDispatchableIssues === undefined ? {} : { standalone_dispatchable_issues: standaloneDispatchableIssues }),
+    ...(dispatchableIssues === undefined ? {} : { dispatchable_issues: dispatchableIssues }),
+    ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: [...new Set(unavailableScopes)] }),
+    capacity_observed: capacityObserved,
     busy,
     target,
   };

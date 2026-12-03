@@ -382,6 +382,7 @@ Bundle audit: <verified [[#a, #b]] units or reason singletons stay separate>
 Merge strategy: <batch/* consolidation vs per-PR merge plan>
 Source verified: <checked source paths and symbols>
 Supersedes: <previous advisor-plan URL>   # omit when absent
+Unavailable scopes: <comma-separated scopes>   # auto-emitted when context reads degrade; omit when absent
 ```
 
 ```json

@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
+import { createHmac } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { devNull } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { Command } from 'commander';
 import { buildAutopilotCommand, type AutopilotCommandPorts } from '../src/cli/commands/autopilot';
@@ -80,7 +82,7 @@ import {
   type HcStreamItem,
 } from '../src/effects/terminal/herdr-core';
 import { childPidsDigest } from '../src/effects/board/collect-seat-observations';
-import { seatScreenHash } from '../src/effects/board/collect';
+import { GhOutputLimitError, seatScreenHash } from '../src/effects/board/collect';
 import { resolveGitCommonDirectory } from '../src/effects/git/common-directory';
 import { acquireExclusiveDirectoryLock } from '../src/effects/locking/exclusive-directory-lock';
 import { BoardParentsError, type BoardParentsReadWithRepositoryV1 } from '../src/effects/board/parents';
@@ -2598,6 +2600,74 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     busy: 2,
     target: 5,
   })).toEqual({ ok: true, priority: 'P3' });
+
+  expect(classifyAdvisorPlanPriority({
+    ready_to_dispatch: ['#101'],
+    busy: 0,
+    target: 5,
+    capacity_observed: false,
+  })).toBe('P3');
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#101 — wait'],
+    blocked: [],
+    capacity_observed: false,
+    unavailable_scopes: ['terminals'],
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P3', unavailable_scopes: ['terminals'] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: [],
+    blocked: [],
+    open_issues: [101],
+    capacity_observed: false,
+    unavailable_scopes: ['terminals'],
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P3', unavailable_scopes: ['terminals'] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#3799 — open parent'],
+    blocked: [],
+    open_issue_numbers: [3799, 100, 101],
+    parent_issue_numbers: [3799],
+    approved_units: [[100, 101]],
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'parent_ready_issue', invalid_issues: [3799] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#100 — splits open [100, 101] bundle'],
+    blocked: [],
+    open_issue_numbers: [3799, 100, 101],
+    parent_issue_numbers: [3799],
+    approved_units: [[100, 101]],
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'unapproved_ready_unit', invalid_issues: [100] });
+
+  // Open-member subset of approved [100, 101] succeeds when #101 is closed.
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#100 — open member of [100, 101]'],
+    blocked: [],
+    open_issue_numbers: [3799, 100],
+    parent_issue_numbers: [3799],
+    approved_units: [[100, 101]],
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P1' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#201 — blocked standalone'],
+    blocked: [],
+    open_issue_numbers: [3799, 200, 201],
+    parent_issue_numbers: [3799],
+    approved_units: [],
+    standalone_dispatchable_issues: [200],
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'non_dispatchable_standalone_issue', invalid_issues: [201] });
 });
 
 test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAdvisorTimerTickMessage cover standalone intake and #3833 directives', () => {
@@ -3447,26 +3517,33 @@ test('multi-parent emitCapacityReadyIfEligible keeps standalone workshop intake 
   expect(mixedNotice?.text).toContain('workshop batch via orch-adv dual sign-off');
 });
 
-test('scanReadyStandaloneIssues paginates past 10 pages and fails closed per truncated or broken candidate (#3833 R1)', () => {
+test('scanReadyStandaloneIssues splits lightweight metadata pages from bounded per-candidate detail reads and isolates output-limit failures (#3833)', () => {
   const clockIso = '2026-12-03T10:00:00.000Z';
-  const makeNode = (num: number, overrides: Partial<{
+  const makeMetadataNode = (num: number, overrides: Partial<{
     labelsTruncated: boolean;
-    commentsTruncated: boolean;
+    labels: readonly string[];
+    openBlocker: number;
   }> = {}) => ({
     number: num,
     title: `Standalone #${num}`,
     url: `https://github.com/aimpact-inc/repo-harness/issues/${num}`,
     state: 'OPEN',
-    milestone: null,
-    createdAt: clockIso,
-    updatedAt: clockIso,
-    labels: { pageInfo: { hasNextPage: overrides.labelsTruncated ?? false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+    labels: {
+      pageInfo: { hasNextPage: overrides.labelsTruncated ?? false },
+      nodes: (overrides.labels ?? ['tier:low', 'route:simple_fast']).map(name => ({ name })),
+    },
     parent: null,
     subIssuesSummary: { total: 0 },
-    comments: { pageInfo: { hasPreviousPage: overrides.commentsTruncated ?? false }, nodes: [] },
-    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-    timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    blockedBy: {
+      pageInfo: { hasNextPage: false },
+      nodes: overrides.openBlocker === undefined
+        ? []
+        : [{ number: overrides.openBlocker, state: 'OPEN', repository: { nameWithOwner: 'aimpact-inc/repo-harness' } }],
+    },
   });
+
+  const detailCalls: number[] = [];
+  let sawMetadataCommentsOrTimeline = false;
 
   const result = scanReadyStandaloneIssues({
     repo_root: '/tmp/unused',
@@ -3486,13 +3563,48 @@ test('scanReadyStandaloneIssues paginates past 10 pages and fails closed per tru
       if (args[2]?.includes('/comments')) {
         return { status: 1, stdout: '', stderr: 'HTTP 404 Not Found' };
       }
+      const numberArg = args.find(arg => arg.startsWith('number='));
+      if (numberArg !== undefined) {
+        const num = Number(numberArg.slice('number='.length));
+        detailCalls.push(num);
+        if (num === 15) {
+          throw new GhOutputLimitError('gh output exceeded GH_MAX_BUFFER_BYTES for candidate #15');
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                nameWithOwner: 'aimpact-inc/repo-harness',
+                issue: {
+                  number: num,
+                  comments: { pageInfo: { hasPreviousPage: num === 12 }, nodes: [] },
+                  timelineItems: { pageInfo: { hasPreviousPage: num === 16 }, nodes: [] },
+                },
+              },
+            },
+          }),
+        };
+      }
+      const queryArg = args.find(arg => arg.startsWith('query=')) ?? '';
+      if (queryArg.includes('comments(') || queryArg.includes('timelineItems(')) {
+        sawMetadataCommentsOrTimeline = true;
+      }
       const afterArg = args.find(arg => arg.startsWith('after=page-'));
       const page = afterArg === undefined ? 1 : Number(afterArg.slice('after=page-'.length)) + 1;
       const hasNextPage = page < 12;
       const nodes = page === 1
-        ? [makeNode(10), makeNode(11, { labelsTruncated: true }), makeNode(12, { commentsTruncated: true })]
+        ? [
+          makeMetadataNode(10),
+          makeMetadataNode(11, { labelsTruncated: true }),
+          makeMetadataNode(12),
+          makeMetadataNode(13, { openBlocker: 9 }),
+          makeMetadataNode(14, { labels: ['tier:low', 'status:deferred', 'route:simple_fast'] }),
+          makeMetadataNode(15),
+          makeMetadataNode(16),
+        ]
         : page === 12
-          ? [makeNode(1200)]
+          ? [makeMetadataNode(1200)]
           : [];
       return {
         status: 0,
@@ -3510,10 +3622,12 @@ test('scanReadyStandaloneIssues paginates past 10 pages and fails closed per tru
       };
     },
   });
+  expect(sawMetadataCommentsOrTimeline).toBe(false);
+  expect(detailCalls).toEqual([10, 12, 15, 16, 1200]);
   expect(result).toEqual([10, 1200]);
 });
 
-test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos but wake on body or label edits within 2s (#3833 R2)', async () => {
+test('isTimerSelfPostEcho requires an advisor seat trace line and wakes on owner or orchestrator decisions (#3833)', async () => {
   const repo = createTempGitRepo('rh-autopilot-self-echo-');
   const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
   let clock = Date.parse('2026-12-03T10:00:00.000Z');
@@ -3524,28 +3638,56 @@ test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos
   const parentBodyShaV1 = sha256Hex(parentBody);
   let parentLabels: readonly string[] = ['parent'];
   let parentComments = [
-    { url: 'u1', created_at: '2026-12-03T09:00:00.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@a` },
+    { url: 'u1', created_at: '2026-12-03T09:00:00.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@a\nSeat: advisor t10` },
   ];
+
+  // Advisor seat self-post suppresses echo; matching advisor_terminal succeeds and mismatched seat/terminal or missing trace wakes.
+  expect(isTimerSelfPostEcho({
+    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b\nSeat: advisor t10` }] },
+    since_ms: clock,
+    advisor_terminal: 't10',
+  })).toBe(true);
 
   expect(isTimerSelfPostEcho({
     issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
     prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
-    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
+    thread: { truncated: false, comments: [{ url: 'u-owner-dec', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nDecision: prioritize #3850` }] },
     since_ms: clock,
-  })).toBe(true);
+    advisor_terminal: 't10',
+  })).toBe(false);
+
+  expect(isTimerSelfPostEcho({
+    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    thread: { truncated: false, comments: [{ url: 'u-orch-dec', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nDecision: signed off\nSeat: orchestrator t61s` }] },
+    since_ms: clock,
+    advisor_terminal: 't10',
+  })).toBe(false);
+
+  expect(isTimerSelfPostEcho({
+    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    thread: { truncated: false, comments: [{ url: 'u-other-adv', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b\nSeat: advisor t99` }] },
+    since_ms: clock,
+    advisor_terminal: 't10',
+  })).toBe(false);
 
   expect(isTimerSelfPostEcho({
     issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:26.000Z', body_sha256: sha256Hex('Parent #3799 spec v2'), labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
     prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
-    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
+    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b\nSeat: advisor t10` }] },
     since_ms: clock,
+    advisor_terminal: 't10',
   })).toBe(false);
 
   expect(isTimerSelfPostEcho({
     issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:26.000Z', body_sha256: parentBodyShaV1, labels: ['P0', 'parent'], sub_issues: { total: 4, completed: 1 } },
     prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
-    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
+    thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b\nSeat: advisor t10` }] },
     since_ms: clock,
+    advisor_terminal: 't10',
   })).toBe(false);
 
   const tick = advisorTimerTicker({
@@ -3582,39 +3724,54 @@ test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos
     },
   });
 
-  // Initial tick sends; advisor + orchestrator respond by posting advisor-plan & decision on parent #3799.
+  // Initial tick sends; advisor posts advisor-plan & decision on parent #3799 carrying Seat: advisor t10.
   expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
   parentUpdatedAt = '2026-12-03T10:00:35.000Z';
   parentComments = [
     ...parentComments,
-    { url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` },
-    { url: 'u3', created_at: '2026-12-03T10:00:35.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nRe: #3850` },
+    { url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b\nSeat: advisor t10` },
+    { url: 'u3', created_at: '2026-12-03T10:00:35.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nRe: #3850\nSeat: advisor t10` },
   ];
 
-  // 15m poll sees only self-posts -> suppressed cleanly (no early wake!).
+  // 15m poll sees only advisor-seat self-posts -> suppressed cleanly (no early wake!).
   clock += 15 * 60_000;
   expect(await tick(new Date(clock))).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
   expect(sent).toHaveLength(1);
 
-  // Body edit arriving 1s after internal decision post (inside 2s window) must NEVER be swallowed as a self-echo.
-  parentUpdatedAt = '2026-12-03T10:00:36.000Z';
-  parentBody = 'Parent #3799 spec v2';
+  // Independently posted owner decision (without Seat: advisor t10) wakes the timer as an external issue change.
+  parentUpdatedAt = '2026-12-03T10:16:00.000Z';
+  parentComments = [
+    ...parentComments,
+    { url: 'u-owner', created_at: '2026-12-03T10:16:00.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nDecision: ship #3850` },
+  ];
   clock += 15 * 60_000;
   expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
   expect(sent).toHaveLength(2);
   expect(sent[1]!.text).toContain('changed=#3799');
 
-  // External label edit within 1s of another self-post also wakes instead of being swallowed.
+  // Body edit arriving 1s after internal advisor decision post (inside 2s window) must NEVER be swallowed as a self-echo.
   parentComments = [
     ...parentComments,
-    { url: 'u4', created_at: '2026-12-03T10:30:20.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@c` },
+    { url: 'u3b', created_at: '2026-12-03T10:31:05.000Z', author_association: 'OWNER', body: `${DECISION_HEADER}\nRe: #3850\nSeat: advisor t10` },
   ];
-  parentUpdatedAt = '2026-12-03T10:30:21.000Z';
-  parentLabels = ['P0', 'parent'];
+  parentUpdatedAt = '2026-12-03T10:31:06.000Z';
+  parentBody = 'Parent #3799 spec v2';
   clock += 15 * 60_000;
   expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
   expect(sent).toHaveLength(3);
   expect(sent[2]!.text).toContain('changed=#3799');
+
+  // External label edit within 1s of another advisor self-post also wakes instead of being swallowed.
+  parentComments = [
+    ...parentComments,
+    { url: 'u4', created_at: '2026-12-03T10:47:20.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@c\nSeat: advisor t10` },
+  ];
+  parentUpdatedAt = '2026-12-03T10:47:21.000Z';
+  parentLabels = ['P0', 'parent'];
+  clock += 15 * 60_000;
+  expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
+  expect(sent).toHaveLength(4);
+  expect(sent[3]!.text).toContain('changed=#3799');
 });
 
 test('createAdvisorTimerWatchConfig and ingestAdvisorTimerBotEvent honor gh upstream over origin fork remote and fall back when gh fails (#3833 R2)', async () => {
@@ -3725,4 +3882,167 @@ test('createAdvisorTimerWatchConfig and ingestAdvisorTimerBotEvent honor gh upst
       data: { number: 12, url: 'https://github.com/alice/repo-harness/issues/12' },
     },
   })).toEqual({ ok: true, accepted: true, issue: 12, kind: 'issue.opened' });
+});
+
+test('GitHub events Worker -> Bot webhook handler -> rh board advisor-timer event --repo wakes cycle immediately on stdin pipe (#3833)', async () => {
+  const repo = createTempGitRepo('rh-autopilot-worker-e2e-');
+  expect(run('git', ['remote', 'add', 'origin', 'https://github.com/aimpact-inc/repo-harness.git'], repo).status).toBe(0);
+  const fakeGhBin = join(repo, 'fake-gh.sh');
+  writeFileSync(fakeGhBin, '#!/bin/sh\necho \'{"nameWithOwner":"aimpact-inc/repo-harness"}\'\n', { mode: 0o755 });
+
+  const { default: worker } = await import(join(import.meta.dir, '../assets/herdr/github-events/worker.mjs'));
+  const { assertBotEvent } = await import(join(import.meta.dir, '../assets/herdr/github-events/bot-event.mjs'));
+
+  const webhookSecret = 'worker-e2e-secret';
+  const botKey = 'bot-e2e-key';
+  const cliEntry = join(import.meta.dir, '../src/cli/index.ts');
+  const forwardResults: number[] = [];
+
+  // Reference Bot routine webhook receiver: validates Authorization + x-webhook-key + assertBotEvent,
+  // then pipes verified stdin into `rh board advisor-timer event --repo <repo>` from an unrelated cwd.
+  const botServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      if (request.headers.get('authorization') !== `Bearer ${botKey}` || request.headers.get('x-webhook-key') !== botKey) {
+        return new Response('unauthorized', { status: 401 });
+      }
+      const rawBody = await request.text();
+      const envelope = assertBotEvent(JSON.parse(rawBody));
+      const forwarded = spawnSync(
+        process.execPath,
+        [cliEntry, 'board', 'advisor-timer', 'event', '--repo', repo, '--json'],
+        {
+          cwd: tmpdir(),
+          input: JSON.stringify(envelope),
+          encoding: 'utf8',
+          env: { ...process.env, REPO_HARNESS_GH_BIN: fakeGhBin },
+          timeout: 15_000,
+        },
+      );
+      expect(forwarded.status, forwarded.stderr).toBe(0);
+      const parsed = JSON.parse(forwarded.stdout) as { ok: boolean; accepted: boolean; issue: number };
+      expect(parsed).toMatchObject({ ok: true, accepted: true });
+      forwardResults.push(parsed.issue);
+      return new Response('forwarded', { status: 200 });
+    },
+  });
+
+  const abort = new AbortController();
+  try {
+    let clock = Date.parse('2026-12-03T12:00:00.000Z');
+    startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, cadence_minutes: 60, now: new Date(clock) });
+    let openIssues = [{
+      number: 3799,
+      title: 'Parent #3799',
+      url: 'https://github.com/aimpact-inc/repo-harness/issues/3799',
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-02T09:00:00.000Z',
+      sub_issues: { total: 1, completed: 0 },
+    }];
+    const sent: Array<{ readonly terminal: string; readonly text: string }> = [];
+    const tick = advisorTimerTicker({
+      repository_id: 1186405141,
+      repo_root: repo,
+      host: fakeTimerHost(sent),
+      ports: {
+        readState: () => readAutopilotState(repo),
+        recordTick: now => recordAutopilotAdvisorTick({ repo_root: repo, now }),
+        readParents: () => ({
+          ...fakeParents([3799], clock),
+          open_issues: openIssues,
+        }),
+        readSeats,
+        readQuota: () => healthyQuotaReport(clock),
+        seatTerminals: () => ({
+          status: 'observed',
+          terminals: [fakeAdvisorTerminal('t10', 'idle', 'advisor')],
+        }),
+        isAdvisorInReset: () => false,
+      },
+    });
+    expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
+
+    const spoolSubscriber = createAdvisorTimerEventSpoolSubscriber({
+      repo_root: repo,
+      repository: 'aimpact-inc/repo-harness',
+      poll_backup_ms: 20,
+    });
+    clock += 1_000;
+    const cyclePromise = runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 60_000,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: abort.signal,
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    openIssues = [
+      ...openIssues,
+      {
+        number: 3870,
+        title: 'Webhook pushed issue #3870',
+        url: 'https://github.com/aimpact-inc/repo-harness/issues/3870',
+        created_at: new Date(clock).toISOString(),
+        updated_at: new Date(clock).toISOString(),
+        sub_issues: { total: 0, completed: 0 },
+      },
+    ];
+
+    const kv = new Map<string, string>();
+    const payload = JSON.stringify({
+      action: 'labeled',
+      sender: { login: 'alice' },
+      repository: { id: 1186405141, name: 'repo-harness', default_branch: 'main' },
+      issue: { number: 3870, title: 'Webhook pushed issue #3870', html_url: 'https://github.com/aimpact-inc/repo-harness/issues/3870' },
+      label: { name: 'ready' },
+    });
+    const workerRes = await worker.fetch(new Request('https://events.example/', {
+      method: 'POST',
+      body: payload,
+      headers: {
+        'x-github-event': 'issues',
+        'x-github-delivery': 'delivery-3870',
+        'x-hub-signature-256': `sha256=${createHmac('sha256', webhookSecret).update(payload).digest('hex')}`,
+      },
+    }), {
+      GITHUB_WEBHOOK_SECRET: webhookSecret,
+      BOT_WEBHOOK_URL: `http://127.0.0.1:${botServer.port}/webhook`,
+      BOT_WEBHOOK_KEY: botKey,
+      ORCHESTRATOR_LOGIN: 'coord-bot',
+      EVENTS_STATE: { get: async (key: string) => kv.get(key) ?? null, put: async (key: string, val: string) => { kv.set(key, val); } },
+      EVENTS_QUEUE: { send: async () => {} },
+    });
+    expect(workerRes.status).toBe(200);
+    expect(forwardResults).toEqual([3870]);
+
+    const firstCycleSleep = await Promise.race([
+      cyclePromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('advisor-timer cycle did not wake from forwarded webhook event within 3s')), 3_000)),
+    ]);
+    expect(firstCycleSleep).toMatchObject({ outcome: 'skipped', reason: 'not_due' });
+    clock += 100;
+    const woke = await runAdvisorTimerCycle({
+      repository_id: 1186405141,
+      repository: 'aimpact-inc/repo-harness',
+      tick,
+      log_path: advisorTimerLogPath(1186405141, { HOME: repo }),
+      refresh_ms: 10,
+      now: () => new Date(clock),
+      subscribeEvents: () => ({ close: () => {}, done: new Promise(() => {}) }),
+      subscribeIssueEvents: spoolSubscriber,
+      signal: abort.signal,
+    });
+    expect(woke).toMatchObject({ outcome: 'sent', terminal: 't10' });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.text).toContain('new=#3870');
+  } finally {
+    abort.abort();
+    botServer.stop(true);
+  }
 });

@@ -35,6 +35,7 @@ import {
   isAdvisorStallSkipReason,
   isOrchestratorSettled,
   isStandaloneIssueReadyAfterIntake,
+  isStandaloneMetadataEligible,
   isTimerSelfPostEcho,
   resolveLiveOrchestratorSeat,
   validateBotEventEnvelope,
@@ -52,10 +53,11 @@ import { isWorkerSeat, type SeatId, type SeatsConfigV1 } from '../../core/board/
 import {
   BOARD_PAGE,
   BoardSourceError,
-  decodeStandaloneOpenIssuesPage,
+  decodeStandaloneCandidateDetail,
+  decodeStandaloneOpenIssuesMetadataPage,
   type BoardCommentPageV1,
   type BoardOpenIssueSummaryV1,
-  type BoardStandaloneIssueCandidateV1,
+  type BoardStandaloneIssueMetadataV1,
 } from '../../core/board/source';
 import type { BoardParentsReadWithRepositoryV1 } from './parents';
 import { sha256Hex } from '../../core/evidence/sha256';
@@ -92,7 +94,7 @@ import { AttentionWatchError, startAttentionWatch } from './attention-watch';
 import { sleepFor } from './attention-window';
 import type { AutopilotStateReadV1 } from './autopilot-store';
 import { BoardCollectError, readGhJson, readIssueComments, readParent, type GhCallResult } from './collect';
-import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS } from './collect-github';
+import { BLOCKED_BY, COMMENTS } from './collect-github';
 import { readDefaultGitHubRepository } from './triage-apply';
 
 /**
@@ -127,24 +129,36 @@ export const ADVISOR_TIMER_EVENTS_RELATIVE_PATH = 'repo-harness/advisor-timer-ev
 export const ADVISOR_TIMER_EVENT_SPOOL_POLL_MS = 1_000;
 const STANDALONE_OPEN_PAGE_SIZE = 50;
 
-const OPEN_STANDALONE_ISSUES_QUERY = `query($owner: String!, $name: String!, $after: String) {
+/** Stage 1 lightweight metadata query (no comments or PR bodies) so oversized threads never blow one page read. */
+const OPEN_STANDALONE_METADATA_QUERY = `query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
     issues(states: OPEN, first: ${STANDALONE_OPEN_PAGE_SIZE}, after: $after, orderBy: { field: CREATED_AT, direction: ASC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        ${ISSUE_FIELDS}
+        number title url state
+        labels(first: ${BOARD_PAGE.labels}) { pageInfo { hasNextPage } nodes { name } }
         parent { number }
         subIssuesSummary { total }
-        ${COMMENTS}
         ${BLOCKED_BY}
-        timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: ${BOARD_PAGE.timeline}) {
-          pageInfo { hasPreviousPage }
-          nodes { ... on CrossReferencedEvent { source {
-            __typename
-            ... on PullRequest { state body repository { nameWithOwner } }
-          } } }
-        }
+      }
+    }
+  }
+}`;
+
+/** Stage 3 bounded per-candidate read: comments and cross-referenced open PR links for one surviving candidate issue. */
+const STANDALONE_CANDIDATE_DETAIL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issue(number: $number) {
+      number
+      ${COMMENTS}
+      timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: ${BOARD_PAGE.timeline}) {
+        pageInfo { hasPreviousPage }
+        nodes { ... on CrossReferencedEvent { source {
+          __typename
+          ... on PullRequest { state body repository { nameWithOwner } }
+        } } }
       }
     }
   }
@@ -395,27 +409,22 @@ export interface ScanReadyStandaloneIssuesInput {
 export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput): readonly number[] {
   if (input.open_issues.length > 0 && input.open_issues.every(issue => issue.sub_issues.total > 0)) return [];
   const [owner, name] = input.repository.split('/') as [string, string];
-  const candidates: BoardStandaloneIssueCandidateV1[] = [];
-  const openPrLinked = new Set<number>();
+  const candidates: BoardStandaloneIssueMetadataV1[] = [];
   const cursors = new Set<string>();
   let after: string | null = null;
   for (;;) {
     const response = readGhJson({ repo_root: input.repo_root, gh_runner: input.gh_runner }, [
       'api', 'graphql', '--hostname', 'github.com',
-      '-f', `query=${OPEN_STANDALONE_ISSUES_QUERY}`,
+      '-f', `query=${OPEN_STANDALONE_METADATA_QUERY}`,
       '-f', `owner=${owner}`,
       '-f', `name=${name}`,
       ...(after === null ? [] : ['-f', `after=${after}`]),
     ]) as { data?: unknown; errors?: unknown } | null;
     if (response === null || typeof response !== 'object' || response.errors !== undefined) {
-      throw new BoardSourceError('GitHub GraphQL returned errors for the standalone open issue read');
+      throw new BoardSourceError('GitHub GraphQL returned errors for the standalone open issue metadata read');
     }
-    const decoded = decodeStandaloneOpenIssuesPage(response.data, input.repository);
+    const decoded = decodeStandaloneOpenIssuesMetadataPage(response.data, input.repository);
     candidates.push(...decoded.candidates);
-    for (const body of decoded.open_pr_bodies) {
-      const { closes, refs } = bodyLinks(decoded.repository, body);
-      for (const issueNumber of [...closes, ...refs]) openPrLinked.add(issueNumber);
-    }
     if (!decoded.has_next_page) break;
     if (decoded.end_cursor === null || cursors.has(decoded.end_cursor)) {
       throw new BoardSourceError('the standalone open issue cursor is empty or repeats');
@@ -428,34 +437,63 @@ export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput)
     .map(terminal => terminal.labels.issue));
   const ready: number[] = [];
   for (const candidate of candidates) {
-    if (candidate.labels_truncated || candidate.blocked_by_truncated || candidate.timeline_truncated) continue;
-    let thread = candidate.comments;
-    if (thread.truncated) {
-      try {
-        thread = readIssueComments({ repo_root: input.repo_root, gh_runner: input.gh_runner }, input.repository, candidate.number);
-      } catch (error) {
-        if (error instanceof BoardCollectError || error instanceof BoardSourceError) continue;
-        throw error;
-      }
-    }
-    const parked = readParkedItem('issue', candidate.number, thread) !== null
-      || readMergeHold(thread, false).status !== 'none';
-    if (isStandaloneIssueReadyAfterIntake({
-      number: candidate.number,
+    if (candidate.state !== 'open') continue;
+    const hasLiveWorker = liveIssues.has(String(candidate.number));
+    if (!isStandaloneMetadataEligible({
       labels: candidate.labels,
       blocked_by: candidate.blocked_by,
-      comments: thread,
-      has_open_pr: openPrLinked.has(candidate.number),
-      has_live_worker: liveIssues.has(String(candidate.number)),
-      parked,
+      has_live_worker: hasLiveWorker,
       labels_truncated: candidate.labels_truncated,
       blocked_by_truncated: candidate.blocked_by_truncated,
-      timeline_truncated: candidate.timeline_truncated,
       seats: input.seats,
       quota: input.quota,
       overrides: input.overrides,
     })) {
-      ready.push(candidate.number);
+      continue;
+    }
+    try {
+      const detailResponse = readGhJson({ repo_root: input.repo_root, gh_runner: input.gh_runner }, [
+        'api', 'graphql', '--hostname', 'github.com',
+        '-f', `query=${STANDALONE_CANDIDATE_DETAIL_QUERY}`,
+        '-f', `owner=${owner}`,
+        '-f', `name=${name}`,
+        '-F', `number=${candidate.number}`,
+      ]) as { data?: unknown; errors?: unknown } | null;
+      if (detailResponse === null || typeof detailResponse !== 'object' || detailResponse.errors !== undefined) {
+        throw new BoardSourceError(`GitHub GraphQL returned errors for standalone candidate #${candidate.number}`);
+      }
+      const detail = decodeStandaloneCandidateDetail(detailResponse.data, input.repository, candidate.number);
+      if (detail.timeline_truncated) continue;
+      const hasOpenPr = detail.open_pr_bodies.some((body) => {
+        const { closes, refs } = bodyLinks(input.repository, body);
+        return closes.includes(candidate.number) || refs.includes(candidate.number);
+      });
+      if (hasOpenPr) continue;
+      const thread = detail.comments.truncated
+        ? readIssueComments({ repo_root: input.repo_root, gh_runner: input.gh_runner }, input.repository, candidate.number)
+        : detail.comments;
+      const parked = readParkedItem('issue', candidate.number, thread) !== null
+        || readMergeHold(thread, false).status !== 'none';
+      if (isStandaloneIssueReadyAfterIntake({
+        number: candidate.number,
+        labels: candidate.labels,
+        blocked_by: candidate.blocked_by,
+        comments: thread,
+        has_open_pr: false,
+        has_live_worker: hasLiveWorker,
+        parked,
+        labels_truncated: candidate.labels_truncated,
+        blocked_by_truncated: candidate.blocked_by_truncated,
+        timeline_truncated: detail.timeline_truncated,
+        seats: input.seats,
+        quota: input.quota,
+        overrides: input.overrides,
+      })) {
+        ready.push(candidate.number);
+      }
+    } catch (error) {
+      if (error instanceof BoardCollectError || error instanceof BoardSourceError) continue;
+      throw error;
     }
   }
   return ready.sort((left, right) => left - right);
@@ -564,6 +602,7 @@ export function advisorTimerTicker(input: {
 ) => Promise<AdvisorTimerTickResultV1> {
   let deferred: { readonly scheduleKey: string; readonly retryAtMs: number; readonly reason: string } | null = null;
   let lastSentAtMs: number | null = null;
+  let lastDeliveredAdvisorTerminal: string | null = null;
   let lastIssuePollAtMs: number | null = null;
   let pendingIssueChange = false;
   const deliveredIssueStamps = new Map<number, OpenIssueStampV1>();
@@ -636,6 +675,7 @@ export function advisorTimerTicker(input: {
           prior: deliveredIssueStamps.get(issueNumber),
           thread,
           since_ms: sinceMs,
+          advisor_terminal: lastDeliveredAdvisorTerminal,
         })) {
           deliveredIssueStamps.set(issueNumber, snapshotStampOf(issue));
           continue;
@@ -1082,12 +1122,14 @@ export function advisorTimerTicker(input: {
       lock.assertOwned();
       const delivered = deliverAutopilotTick(input.host, input.ports.recordTick, plan, now, deferMs, () => {
         lastSentAtMs = nowMs;
+        lastDeliveredAdvisorTerminal = plan.terminal;
         lastIssuePollAtMs = nowMs;
         pendingIssueChange = false;
         earlyTickAtMs = null;
         recordDeliveredIssueStamps(parents.open_issues);
       });
       if (delivered.outcome === 'sent' || delivered.outcome === 'unknown') {
+        lastDeliveredAdvisorTerminal = plan.terminal;
         lastIssuePollAtMs = nowMs;
         pendingIssueChange = false;
         recordDeliveredIssueStamps(parents.open_issues);

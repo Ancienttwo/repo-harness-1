@@ -13,6 +13,7 @@ import {
 } from './autopilot';
 import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from './board';
 import { CREDENTIALS_LABEL, ROUTE_LABEL_PREFIX } from './dispatch';
+import { canonicalSubjectKey, parsePlanEntrySubject } from './plan-block';
 import type { QuotaReport } from './quota';
 import { tierOf } from './review-rules';
 import type { SeatOverridesV1 } from './seat-overrides';
@@ -152,16 +153,27 @@ export function diffOpenIssuesSinceTick(
   return Object.freeze({ new_issues: sortAsc(created), changed_issues: sortAsc(changed) });
 }
 
+function hasAdvisorSeatTraceLine(body: string, expectedTerminal?: string | null): boolean {
+  const expected = expectedTerminal?.trim() ?? '';
+  for (const rawLine of body.replace(/\r\n/gu, '\n').split('\n')) {
+    const match = /^Seat:\s+advisor\s+(\S+)\s*$/u.exec(rawLine.trim());
+    if (match === null) continue;
+    if (expected === '' || match[1] === expected) return true;
+  }
+  return false;
+}
+
 /**
- * True when an open issue's post-tick `updated_at` bump came strictly from internal
- * `repo-harness advisor-plan` or `repo-harness decision` comment writes, with identical
- * title, body digest, labels, and sub-issue counts and no external edits or non-timer comments since `since_ms`.
+ * True when an issue's timestamp bump since `since_ms` is purely explained by recent advisor-seat protocol self-posts
+ * (`repo-harness advisor-plan` / `repo-harness decision` carrying a `Seat: advisor <terminal>` trace line) with unchanged
+ * title, body digest, labels, and sub-issue counts and no external edits or non-advisor-seat comments since `since_ms`.
  */
 export function isTimerSelfPostEcho(input: {
   readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'> & StampedOpenIssueFields;
   readonly prior?: OpenIssueStampV1;
   readonly thread: BoardCommentPageV1;
   readonly since_ms: number | null;
+  readonly advisor_terminal?: string | null;
 }): boolean {
   if (input.since_ms === null || !Number.isFinite(input.since_ms)) return false;
   if (input.thread.truncated || input.thread.comments.length === 0) return false;
@@ -180,6 +192,7 @@ export function isTimerSelfPostEcho(input: {
   for (const comment of recentComments) {
     const header = comment.body.split(/\r?\n/u, 1)[0]?.trim() ?? '';
     if (!SELF_ECHO_COMMENT_HEADERS.has(header)) return false;
+    if (!hasAdvisorSeatTraceLine(comment.body, input.advisor_terminal)) return false;
     const createdMs = Date.parse(comment.created_at);
     if (createdMs > latestSelfMs) latestSelfMs = createdMs;
   }
@@ -224,31 +237,27 @@ export function classifyBotIssueEvent(
   return extractBotIssueEventNumber(event, expectedRepository) !== null ? 'issue_changed' : null;
 }
 
-export interface StandaloneIssueReadinessInput {
-  readonly number: number;
+export { parsePlanEntrySubject } from './plan-block';
+
+export interface StandaloneCandidateMetadataInput {
   readonly labels: readonly string[];
   readonly blocked_by: readonly BoardIssueDependencyV1[];
-  readonly comments: BoardCommentPageV1;
-  readonly has_open_pr: boolean;
   readonly has_live_worker: boolean;
-  readonly parked: boolean;
   readonly labels_truncated?: boolean;
   readonly blocked_by_truncated?: boolean;
-  readonly timeline_truncated?: boolean;
   readonly seats: SeatsConfigV1;
   readonly quota: SeatAccountQuotas;
   readonly overrides?: SeatOverridesV1;
 }
 
-/** True when a non-I1/I2/deployment non-parent standalone issue has no blocker, claim, open PR, park, hold, deferred label, truncated edge, or exhausted route. */
-export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadinessInput): boolean {
-  if (input.labels_truncated === true || input.blocked_by_truncated === true || input.timeline_truncated === true) return false;
+/** True when standalone issue metadata passes label, blocker, worker-claim, tier, and route eligibility checks before per-candidate thread reads. */
+export function isStandaloneMetadataEligible(input: StandaloneCandidateMetadataInput): boolean {
+  if (input.labels_truncated === true || input.blocked_by_truncated === true) return false;
   if (input.labels.some(label => label === 'status:deferred' || label === CREDENTIALS_LABEL || isAutopilotParkCategory(label))) {
     return false;
   }
-  if (input.has_open_pr || input.has_live_worker || input.parked) return false;
+  if (input.has_live_worker) return false;
   if (input.blocked_by.some(blocker => blocker.state === 'open')) return false;
-  if (issueClaim(input.comments, input.number).status !== 'none') return false;
   try {
     tierOf(input.labels);
   } catch {
@@ -266,36 +275,33 @@ export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadines
   return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, input.seats, input.quota, undefined, undefined, input.overrides).id !== null);
 }
 
-/** Priority of an `[rh-notice] advisor-plan` notice in `orchestrator.md` §8.1 (`P1` with ready units and free slots, `P3` otherwise). */
+export interface StandaloneIssueReadinessInput extends StandaloneCandidateMetadataInput {
+  readonly number: number;
+  readonly comments: BoardCommentPageV1;
+  readonly has_open_pr: boolean;
+  readonly parked: boolean;
+  readonly timeline_truncated?: boolean;
+}
+
+/** True when a non-I1/I2/deployment non-parent standalone issue has no blocker, claim, open PR, park, hold, deferred label, truncated edge, or exhausted route. */
+export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadinessInput): boolean {
+  if (input.timeline_truncated === true || input.has_open_pr || input.parked) return false;
+  if (!isStandaloneMetadataEligible(input)) return false;
+  return issueClaim(input.comments, input.number).status === 'none';
+}
+
+/** Priority of an `[rh-notice] advisor-plan` notice in `orchestrator.md` §8.1 (`P1` with ready units and free observed slots, `P3` otherwise). */
 export function classifyAdvisorPlanPriority(input: {
   readonly ready_to_dispatch: readonly string[] | number;
   readonly busy: number;
   readonly target: number;
+  readonly capacity_observed?: boolean;
 }): 'P1' | 'P3' {
+  if (input.capacity_observed === false) return 'P3';
   const readyCount = typeof input.ready_to_dispatch === 'number'
     ? input.ready_to_dispatch
     : input.ready_to_dispatch.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry)).length;
   return readyCount > 0 && input.busy < input.target ? 'P1' : 'P3';
-}
-
-/** Parse leading subject issue reference(s) (`#N` or `[#a, #b]` / `[[#a, #b]]`) and whether explanatory reason text follows. */
-export function parsePlanEntrySubject(line: string): { readonly subjects: readonly number[]; readonly has_reason: boolean } {
-  const trimmed = line.trim().replace(/^(?:[-*]|\d+\.)\s+/u, '');
-  const bundleMatch = /^\[+\s*(#[1-9][0-9]*(?:\s*(?:,|\+|&)\s*#[1-9][0-9]*)*)\s*\]+/u.exec(trimmed);
-  let subjectSlice = '';
-  let rest = '';
-  if (bundleMatch !== null) {
-    subjectSlice = bundleMatch[1]!;
-    rest = trimmed.slice(bundleMatch[0].length);
-  } else {
-    const leadMatch = /^(#[1-9][0-9]*(?:\s*(?:,|\+|&)\s*#[1-9][0-9]*)*)(?=$|[\s:;—–\-()[\]])/u.exec(trimmed);
-    if (leadMatch === null) return { subjects: [], has_reason: false };
-    subjectSlice = leadMatch[1]!;
-    rest = trimmed.slice(leadMatch[0].length);
-  }
-  const subjects = [...subjectSlice.matchAll(/#([1-9][0-9]*)/gu)].map(match => Number(match[1]));
-  const cleanedReason = rest.replace(/[\s:;\-—–()[\]]+/gu, '');
-  return { subjects, has_reason: cleanedReason.length > 0 };
 }
 
 export interface AdvisorPlanValidationInput {
@@ -306,6 +312,11 @@ export interface AdvisorPlanValidationInput {
   readonly dispatchable_count?: number;
   readonly open_issues?: readonly number[];
   readonly open_issue_numbers?: readonly number[];
+  readonly parent_issue_numbers?: readonly number[];
+  readonly parent_sub_issue_numbers?: readonly number[];
+  readonly approved_units?: readonly (readonly number[])[];
+  readonly standalone_dispatchable_issues?: readonly number[];
+  readonly capacity_observed?: boolean;
   readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
   readonly target: number;
@@ -319,14 +330,21 @@ export type AdvisorPlanValidationResult =
   }
   | {
     readonly ok: false;
-    readonly reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons' | 'non_open_ready_issue';
+    readonly reason:
+      | 'status_only_plan_forbidden'
+      | 'missing_open_issue_reasons'
+      | 'non_open_ready_issue'
+      | 'parent_ready_issue'
+      | 'unapproved_ready_unit'
+      | 'non_dispatchable_standalone_issue';
     readonly detail: string;
     readonly missing_issues?: readonly number[];
     readonly non_open_issues?: readonly number[];
+    readonly invalid_issues?: readonly number[];
     readonly unavailable_scopes?: readonly string[];
   };
 
-/** Reject status-only or closed-issue Ready entries in advisor plans and require reasons for unused free capacity. */
+/** Reject status-only, closed/parent, or unapproved Ready entries in advisor plans and require reasons for unused free observed capacity. */
 export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorPlanValidationResult {
   const clean = (entries: readonly string[]) => entries.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry));
   const unavailableScopes = input.unavailable_scopes === undefined
@@ -337,9 +355,19 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
     ? ` (degraded context; unavailable scopes: ${unavailableScopes.join(', ')})`
     : '';
   const fail = (
-    reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons' | 'non_open_ready_issue',
+    reason:
+      | 'status_only_plan_forbidden'
+      | 'missing_open_issue_reasons'
+      | 'non_open_ready_issue'
+      | 'parent_ready_issue'
+      | 'unapproved_ready_unit'
+      | 'non_dispatchable_standalone_issue',
     detail: string,
-    extra: { readonly missing_issues?: readonly number[]; readonly non_open_issues?: readonly number[] } = {},
+    extra: {
+      readonly missing_issues?: readonly number[];
+      readonly non_open_issues?: readonly number[];
+      readonly invalid_issues?: readonly number[];
+    } = {},
   ): AdvisorPlanValidationResult => ({
     ok: false,
     reason,
@@ -353,8 +381,11 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
   if (readyEntries.some(entry => entry.subjects.length === 0)) {
     return fail('status_only_plan_forbidden', 'status-only plan is forbidden; every Ready to dispatch entry must name an explicit #N dispatch unit');
   }
-  if (input.open_issue_numbers !== undefined) {
-    const openSet = new Set(input.open_issue_numbers);
+  if (readyEntries.some(entry => new Set(entry.subjects).size !== entry.subjects.length)) {
+    return fail('unapproved_ready_unit', 'Ready to dispatch entry repeats an issue number');
+  }
+  const openSet = input.open_issue_numbers !== undefined ? new Set(input.open_issue_numbers) : null;
+  if (openSet !== null) {
     const nonOpen = [...new Set(readyEntries.flatMap(entry => entry.subjects).filter(num => !openSet.has(num)))]
       .sort((left, right) => left - right);
     if (nonOpen.length > 0) {
@@ -363,6 +394,57 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
         `Ready to dispatch references non-open or unknown issue(s): ${nonOpen.map(num => `#${num}`).join(', ')}`,
         { non_open_issues: Object.freeze(nonOpen) },
       );
+    }
+  }
+  if (input.parent_issue_numbers !== undefined) {
+    const parentSet = new Set(input.parent_issue_numbers);
+    const parentRefs = [...new Set(readyEntries.flatMap(entry => entry.subjects).filter(num => parentSet.has(num)))]
+      .sort((left, right) => left - right);
+    if (parentRefs.length > 0) {
+      return fail(
+        'parent_ready_issue',
+        `Ready to dispatch cannot dispatch open parent issue(s) directly: ${parentRefs.map(num => `#${num}`).join(', ')}`,
+        { invalid_issues: Object.freeze(parentRefs) },
+      );
+    }
+  }
+  const checksParentUnits = input.approved_units !== undefined || input.parent_sub_issue_numbers !== undefined;
+  const parentSubIssues = new Set<number>(input.parent_sub_issue_numbers ?? []);
+  const allowedUnitKeys = new Set<string>();
+  for (const unit of input.approved_units ?? []) {
+    for (const member of unit) parentSubIssues.add(member);
+    const fullKey = canonicalSubjectKey(unit);
+    if (fullKey !== '') allowedUnitKeys.add(fullKey);
+    if (openSet !== null) {
+      const openMembers = unit.filter(member => openSet.has(member));
+      if (openMembers.length > 0) allowedUnitKeys.add(canonicalSubjectKey(openMembers));
+    }
+  }
+  const standaloneDispatchable = input.standalone_dispatchable_issues !== undefined
+    ? new Set(input.standalone_dispatchable_issues)
+    : null;
+  for (const entry of readyEntries) {
+    const overlapsParent = entry.subjects.some(num => parentSubIssues.has(num));
+    if (overlapsParent) {
+      if (checksParentUnits && !allowedUnitKeys.has(canonicalSubjectKey(entry.subjects))) {
+        const sortedSubjects = [...entry.subjects].sort((left, right) => left - right);
+        return fail(
+          'unapproved_ready_unit',
+          `Ready to dispatch unit ${sortedSubjects.map(num => `#${num}`).join(', ')} does not match an approved parent plan unit`,
+          { invalid_issues: Object.freeze(sortedSubjects) },
+        );
+      }
+      continue;
+    }
+    if (standaloneDispatchable !== null) {
+      const nonDispatchable = entry.subjects.filter(num => !standaloneDispatchable.has(num)).sort((left, right) => left - right);
+      if (nonDispatchable.length > 0) {
+        return fail(
+          'non_dispatchable_standalone_issue',
+          `Ready to dispatch standalone issue(s) not ready for dispatch: ${nonDispatchable.map(num => `#${num}`).join(', ')}`,
+          { invalid_issues: Object.freeze(nonDispatchable) },
+        );
+      }
     }
   }
   const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])].map(parsePlanEntrySubject);
@@ -378,8 +460,9 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       );
     }
   }
-  const free = Math.max(0, input.target - input.busy);
-  if (free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {
+  const capacityObserved = input.capacity_observed !== false;
+  const free = capacityObserved ? Math.max(0, input.target - input.busy) : 0;
+  if (capacityObserved && free > 0 && ready.length === 0 && input.open_issues !== undefined && input.open_issues.length > 0) {
     const open = [...new Set(input.open_issues)].sort((left, right) => left - right);
     const missing = open.filter(issueNum =>
       !explanations.some(entry => entry.has_reason && entry.subjects.includes(issueNum)));
@@ -393,7 +476,12 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
   }
   return {
     ok: true,
-    priority: classifyAdvisorPlanPriority({ ready_to_dispatch: ready, busy: input.busy, target: input.target }),
+    priority: classifyAdvisorPlanPriority({
+      ready_to_dispatch: ready,
+      busy: input.busy,
+      target: input.target,
+      capacity_observed: capacityObserved,
+    }),
     ...scopesExtra,
   };
 }

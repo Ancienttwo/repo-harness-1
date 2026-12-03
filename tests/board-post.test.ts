@@ -873,16 +873,25 @@ describe('rh board post', () => {
     expect(context).toEqual({
       open_issues: [3801, 3850],
       open_issue_numbers: [3798, 3799, 3801, 3850],
+      parent_issue_numbers: [3798, 3799],
+      parent_sub_issue_numbers: [3801],
+      approved_units: [[3801]],
+      standalone_dispatchable_issues: [3850],
       dispatchable_issues: [3801, 3850],
+      capacity_observed: true,
       busy: 1,
       target: 5,
     });
 
     // Unrelated parent #3798 throwing BoardSourceError (e.g. >100 timeline cross-refs) is skipped; target parent #3799 still succeeds.
+    const observedEmptyHost = {
+      ...boardHostPorts(),
+      seatTerminals: () => ({ status: 'observed' as const, terminals: [] }),
+    };
     const partialContext = await buildAdvisorPlanPostContext({
       repo_root: '/tmp/unused',
       target: 3799,
-      host: boardHostPorts(),
+      host: observedEmptyHost,
       read_parents: () => ({
         repository_id: 42,
         parents: {
@@ -912,8 +921,13 @@ describe('rh board post', () => {
     expect(partialContext).toEqual({
       open_issues: [3801],
       open_issue_numbers: [3801],
+      parent_issue_numbers: [3798, 3799],
+      parent_sub_issue_numbers: [3801],
+      approved_units: [[3801]],
+      standalone_dispatchable_issues: [],
       dispatchable_issues: [3801],
       unavailable_scopes: ['parent #3798'],
+      capacity_observed: true,
       busy: 0,
       target: 5,
     });
@@ -922,7 +936,7 @@ describe('rh board post', () => {
     const targetFailedContext = await buildAdvisorPlanPostContext({
       repo_root: '/tmp/unused',
       target: 3799,
-      host: boardHostPorts(),
+      host: observedEmptyHost,
       read_parents: () => ({
         repository_id: 42,
         parents: {
@@ -946,8 +960,13 @@ describe('rh board post', () => {
     expect(targetFailedContext).toEqual({
       open_issues: [3850],
       open_issue_numbers: [3850],
+      parent_issue_numbers: [3799],
+      parent_sub_issue_numbers: [],
+      approved_units: [],
+      standalone_dispatchable_issues: [3850],
       dispatchable_issues: [3850],
       unavailable_scopes: ['parent #3799'],
+      capacity_observed: true,
       busy: 0,
       target: 5,
     });
@@ -956,7 +975,7 @@ describe('rh board post', () => {
     const standaloneFailedContext = await buildAdvisorPlanPostContext({
       repo_root: '/tmp/unused',
       target: 3850,
-      host: boardHostPorts(),
+      host: observedEmptyHost,
       read_parents: () => ({
         repository_id: 42,
         parents: {
@@ -981,10 +1000,146 @@ describe('rh board post', () => {
     expect(standaloneFailedContext).toEqual({
       open_issues: [3801, 3850],
       open_issue_numbers: [3801, 3850],
+      parent_issue_numbers: [3799],
+      parent_sub_issue_numbers: [3801],
+      approved_units: [[3801]],
       dispatchable_issues: [3801],
       unavailable_scopes: ['standalone'],
+      capacity_observed: true,
       busy: 0,
       target: 5,
     });
+
+    // Degraded terminals (hc unavailable) records 'terminals', sets capacity_observed=false, omits capacity/dispatchable readiness, and preserves approved_units.
+    const terminalsFailedContext = await buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3799,
+      host: {
+        ...boardHostPorts(),
+        seatTerminals: () => ({ status: 'unavailable', reason: 'hc_failed' }),
+      },
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [{ number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } }],
+        },
+        open_issues: [
+          { number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+          { number: 3801, title: 'Child #3801', url: 'https://github.com/o/r/issues/3801', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
+      }),
+      read_parent_board: ({ parent }) => ({ parent: parentBoards[parent]! }),
+      read_quota: async () => quota,
+      read_state: () => null,
+      scan_standalone: () => { throw new Error('must not read standalone when terminals are unavailable'); },
+    });
+    expect(terminalsFailedContext).toEqual({
+      open_issues: [3801],
+      open_issue_numbers: [3799, 3801],
+      parent_issue_numbers: [3799],
+      parent_sub_issue_numbers: [3801],
+      approved_units: [[3801]],
+      unavailable_scopes: ['terminals'],
+      capacity_observed: false,
+      busy: 0,
+      target: 5,
+    });
+
+    // Degraded quota records 'quota' in unavailable_scopes (alongside 'terminals' if also unavailable) without silently returning empty.
+    const quotaFailedContext = await buildAdvisorPlanPostContext({
+      repo_root: '/tmp/unused',
+      target: 3799,
+      host: observedEmptyHost,
+      read_parents: () => ({
+        repository_id: 42,
+        parents: {
+          protocol: BOARD_PARENTS_PROTOCOL,
+          kind: BOARD_PARENTS_KIND,
+          observed_at: observedAt,
+          repository: 'o/r',
+          parents: [{ number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } }],
+        },
+        open_issues: [
+          { number: 3799, title: 'Batch parent', url: 'https://github.com/o/r/issues/3799', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+          { number: 3801, title: 'Child #3801', url: 'https://github.com/o/r/issues/3801', created_at: observedAt, updated_at: observedAt, sub_issues: { total: 0, completed: 0 } },
+        ],
+      }),
+      read_parent_board: ({ parent }) => ({ parent: parentBoards[parent]! }),
+      read_quota: async () => { throw new Error('quota unavailable'); },
+      read_state: () => null,
+    });
+    expect(quotaFailedContext).toEqual({
+      open_issues: [3801],
+      open_issue_numbers: [3799, 3801],
+      parent_issue_numbers: [3799],
+      parent_sub_issue_numbers: [3801],
+      approved_units: [[3801]],
+      unavailable_scopes: ['quota'],
+      capacity_observed: true,
+      busy: 0,
+      target: 5,
+    });
+
+    // runBoardPost & CLI --json carry unavailable_scopes into both comment text (Unavailable scopes:) and receipt JSON while skipping free>0 checks on capacity_observed=false.
+    const degradedFake = fakePorts();
+    degradedFake.ports = {
+      ...degradedFake.ports,
+      advisor_plan_context: () => terminalsFailedContext,
+    };
+    const degradedPlan = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['none'], blocked: [] },
+    };
+    const degradedRes = runBoardPost({ target: 3799, kind: 'advisor-plan', fields: degradedPlan, dry_run: false }, degradedFake.ports, {});
+    expect(degradedRes.unavailable_scopes).toEqual(['terminals']);
+    expect(degradedRes.body).toContain('Unavailable scopes: terminals');
+    expect(parseAdvisorPlanComment({ url: DECISION, created_at: observedAt, author_association: 'OWNER', body: degradedRes.body })?.unavailable_scopes).toEqual(['terminals']);
+    const degradedCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(degradedPlan), '--json'], degradedFake.ports);
+    expect(degradedCli.exitCode, degradedCli.stderr).toBe(0);
+    expect(JSON.parse(degradedCli.stdout)).toEqual({
+      ok: true,
+      kind: 'advisor-plan',
+      url: expect.any(String),
+      unavailable_scopes: ['terminals'],
+    });
+
+    // Enforce approved_units, parent_issue_numbers, and standalone_dispatchable_issues in advisor-plan posting.
+    const strictFake = fakePorts();
+    strictFake.ports = {
+      ...strictFake.ports,
+      advisor_plan_context: () => ({
+        open_issues: [100, 101, 102, 200, 201],
+        open_issue_numbers: [3799, 100, 101, 102, 200, 201],
+        parent_issue_numbers: [3799],
+        parent_sub_issue_numbers: [100, 101, 102, 103],
+        approved_units: [[100, 101], [102]],
+        standalone_dispatchable_issues: [200],
+        dispatchable_issues: [100, 101, 200],
+        capacity_observed: true,
+        busy: 1,
+        target: 5,
+      }),
+    };
+    for (const invalidReady of [
+      ['#3799 — open parent directly'],
+      ['#100 — splits declared [100, 101] bundle'],
+      ['[[#100, #102]] — mixes approved units'],
+      ['[[#100, #200]] — crosses parent and standalone'],
+      ['#201 — blocked standalone'],
+    ]) {
+      const badPost = { ...ADVISOR_PLAN_FIELDS, block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: invalidReady } };
+      expect(() => runBoardPost({ target: 3799, kind: 'advisor-plan', fields: badPost, dry_run: false }, strictFake.ports, {})).toThrow(BoardPostFieldsError);
+    }
+    const validApproved = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#102 — approved unit capped out of dispatchable_issues', '[[#100, #101]] — full bundle', '#200 — ready standalone'] },
+    };
+    const validStrictRes = runBoardPost({ target: 3799, kind: 'advisor-plan', fields: validApproved, dry_run: true }, strictFake.ports, {});
+    expect(validStrictRes.unavailable_scopes).toBeUndefined();
+    expect(validStrictRes.body).not.toContain('Unavailable scopes:');
   });
 });

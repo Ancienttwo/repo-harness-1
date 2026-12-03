@@ -57,6 +57,11 @@ processes.
 
 The output gives the Worker URL and the App installations. With no
 installation, install the App on each repository from the printed link.
+`rh events install` does not edit the Bot routine webhook receiver; configure
+the Bot routine webhook on the timer host (`docs/reference-configs/herdr-notify.md`,
+Bot routine webhook) to forward verified `issue.opened`, `issue.ci_repair`,
+`issue.edited`, and `issue.labeled` envelopes on stdin to
+`rh board advisor-timer event --repo <checkout-path>`.
 
 ## Events
 
@@ -79,13 +84,14 @@ header, the CI conclusion and the workflow name.
 | `ci.pr` | Check run named exactly `Required / CI` completed. Other jobs and runs in progress are dropped | `pull_requests`, `url`, `head_sha`, `conclusion` |
 | `ci.main` | Workflow run from a push to the default branch completed. `Required / CI` does not run on push. Cancelled runs are dropped | `branch`, `workflow`, `url`, `head_sha`, `conclusion` |
 
-Where the GitHub events Worker runs, the Bot routine forwards
-`issue.opened`, `issue.ci_repair`, `issue.edited`, and `issue.labeled`
-`repo-harness.bot-event/v1` envelopes (with leaf `repository`, such as
-`"repo-harness"`, canonical UTC `ts`, and `data: { number, url }`) to
-`rh board advisor-timer event` to append onto the repository spool and wake
-`rh board advisor-timer --watch` immediately (otherwise the timer falls back
-to its 15-minute open-issues poll).
+Where the GitHub events Worker runs, the Bot routine webhook receiver verifies the
+request key and `assertBotEvent` and pipes `issue.opened`, `issue.ci_repair`,
+`issue.edited`, and `issue.labeled` `repo-harness.bot-event/v1` envelopes (with
+leaf `repository`, such as `"repo-harness"`, canonical UTC `ts`, and
+`data: { number, url }`) on stdin to
+`rh board advisor-timer event --repo <checkout-path>` on the timer host to
+append onto the repository spool and wake `rh board advisor-timer --watch`
+immediately (otherwise the timer falls back to its 15-minute open-issues poll).
 
 Issues, comments and reviews from the orchestrator login are dropped. All
 other deliveries get HTTP 204.
@@ -106,6 +112,10 @@ after 5 s counts as failed. Both can repeat an event.
    from a login that is not the orchestrator login. The Bot receives
    `issue.comment`.
 3. `wrangler tail repo-harness-github-events` shows Worker errors.
+4. Forward one verified `issue.opened` or `issue.edited` envelope from the Bot
+   routine receiver to `rh board advisor-timer event --repo <checkout-path> --json`
+   and confirm `{"ok":true,"accepted":true}` wakes `rh board advisor-timer --watch`
+   without waiting 15 minutes.
 
 ## Errors
 

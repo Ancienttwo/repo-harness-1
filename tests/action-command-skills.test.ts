@@ -686,7 +686,7 @@ describe("repo-harness action command skills", () => {
 
     expect(events).toContain("issue.edited");
     expect(events).toContain("issue.labeled");
-    expect(events).toContain("rh board advisor-timer event");
+    expect(events).toContain("rh board advisor-timer event --repo");
 
     expect(advisor).toContain("issue.opened");
     expect(advisor).toContain("issue.edited");
@@ -704,5 +704,7 @@ describe("repo-harness action command skills", () => {
     expect(orchestrator).toContain("**P3** otherwise");
     expect(orchestrator).toContain("Never hold non-I1/I2/deployment standalone issues for the owner");
     expect(orchestrator).toContain("rh board advisor-timer event");
+    expect(orchestrator).toContain("--issues <n>");
+    expect(orchestrator).toContain("honors a newer `advisor-plan`'s `ready_to_dispatch` order first");
   });
 });

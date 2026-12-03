@@ -102,6 +102,9 @@ const uniqueIssueNumberList = (value: unknown): string | null => {
 const findingList = (value: unknown): string | null => Array.isArray(value) && value.length > 0
   && value.every(entry => typeof entry === 'string' && entry.trim() !== '' && !entry.includes(','))
   ? null : 'not a non-empty list of finding ids, none with a comma';
+const unavailableScopesList = (value: unknown): string | null => Array.isArray(value)
+  && value.every(entry => typeof entry === 'string' && entry.trim() !== '' && !entry.includes(',') && !/[\r\n]/u.test(entry))
+  ? null : 'not a list of one-line scope names without commas';
 const baseline = (value: unknown): string | null => typeof value === 'string' && /^\S+@[0-9a-f]{7,40}$/u.test(value) ? null : 'not <branch>@<sha>';
 const commentUrl = (value: unknown): string | null => (typeof value === 'string' && commentId(value) !== null ? null : 'not a comment URL');
 
@@ -145,6 +148,7 @@ const KINDS: Readonly<Record<BoardPostKind, Readonly<Record<string, FieldSpec>>>
     merge_strategy: { required: true },
     source_verified: { required: true },
     supersedes: { required: false, refuse: commentUrl },
+    unavailable_scopes: { required: false, refuse: unavailableScopesList },
     block: { required: true },
   },
 };
@@ -269,7 +273,9 @@ export function decodePostFields(kindName: string, value: unknown): BoardPostFie
         applies_to: Object.freeze([...(appliesTo as readonly number[])]),
       }) };
     }
-    case 'advisor-plan':
+    case 'advisor-plan': {
+      const rawScopes = optional<readonly string[]>(value, 'unavailable_scopes', specs.unavailable_scopes!);
+      const unavailableScopes = rawScopes === null ? [] : [...new Set(rawScopes.map(entry => entry.trim()).filter(Boolean))];
       return { kind, fields: Object.freeze({
         baseline: text(value, 'baseline', specs.baseline!),
         summary: text(value, 'summary', specs.summary!),
@@ -277,8 +283,10 @@ export function decodePostFields(kindName: string, value: unknown): BoardPostFie
         merge_strategy: text(value, 'merge_strategy', specs.merge_strategy!),
         source_verified: text(value, 'source_verified', specs.source_verified!),
         supersedes: optional<string>(value, 'supersedes', specs.supersedes!),
+        ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: Object.freeze(unavailableScopes) }),
         block: advisorPlanBlock(value),
       }) };
+    }
   }
 }
 
@@ -366,9 +374,12 @@ export function checkPostBody(post: BoardPostFieldsV1, body: string): void {
     case 'advisor-plan': {
       const parsed = parseAdvisorPlanComment(posted(body, '2026-01-01T00:00:00Z'));
       const expectedSupersedes = post.fields.supersedes === null ? null : commentId(post.fields.supersedes);
+      const expectedScopes = post.fields.unavailable_scopes ?? [];
+      const actualScopes = parsed?.unavailable_scopes ?? [];
       if (parsed === null || parsed.baseline !== post.fields.baseline || parsed.summary !== post.fields.summary
         || parsed.bundle_audit !== post.fields.bundle_audit || parsed.merge_strategy !== post.fields.merge_strategy
         || parsed.source_verified !== post.fields.source_verified || parsed.supersedes !== expectedSupersedes
+        || actualScopes.join(',') !== expectedScopes.join(',')
         || JSON.stringify(parsed.block) !== JSON.stringify(post.fields.block)) {
         return disagree('the advisor-plan');
       }

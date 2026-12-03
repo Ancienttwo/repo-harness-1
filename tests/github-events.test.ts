@@ -291,6 +291,7 @@ describe('rh events install', () => {
       expect(issuedAt(hooks[0].authorization).iss).toBe(123);
       expect(issuedAt(hooks[0].authorization).iat).toBeGreaterThan(issuedAt(fixture.api[0].authorization).exp);
       expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('Installations: Ancienttwo.');
+      expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('rh board advisor-timer event --repo');
     } finally { publication.mockRestore(); stdout.mockRestore(); stderr.mockRestore(); fixture.cleanup(); }
   });
 

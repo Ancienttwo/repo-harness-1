@@ -353,7 +353,7 @@ module is in the title so that a list view shows the write scopes.
   each issue, never mixes `tier:high` with a lower tier, and never mixes
   `route:frontend` with another route; its route is the join of the
   member routes (one `important_*` makes it important, one `*_deep` makes
-  it deep). `--issues <a>,<b>,<c>` selects one declared unit by its exact
+  it deep). `--issues <n>` or `--issues <a>,<b>,<c>` selects one declared unit (singleton issue or bundle) by its exact
   issue set; any other set is refused with `not a plan unit; post the
   plan again with rh board post plan`. The claim is the worker's identity
   on the board, and the worker never posts one. Dispatch only after the
@@ -773,7 +773,9 @@ the board. It holds no state of its own, so it cannot drift from the board.
   non-I1/I2/deployment standalone workshop intake and `#3823` bundles via
   `rh board post decision` + `rh board triage-apply --manifest <path>` (§4.2),
   then run `rh board dispatch` for approved, ready units in the plan's listed
-  dispatch order without file conflicts up to the limit (§7). Never hold
+  dispatch order without file conflicts up to the limit (`rh board dispatch --parent <n>`
+  honors a newer `advisor-plan`'s `ready_to_dispatch` order first, and
+  `rh board dispatch --issues <unit>` accepts both singleton issues and bundles) (§7). Never hold
   non-I1/I2/deployment standalone issues for the owner. Act on ready reviews and
   merges, and if nothing can start log one line with the reason for every open
   issue. When auto-pilot is off, the plan starts no unattended dispatch or

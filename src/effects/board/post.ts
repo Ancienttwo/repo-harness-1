@@ -12,8 +12,13 @@ import { BoardCollectError, readGhJson, readIssueComments, runGhText, type GhInp
 export interface AdvisorPlanPostContextV1 {
   readonly open_issues: readonly number[];
   readonly open_issue_numbers?: readonly number[];
+  readonly parent_issue_numbers?: readonly number[];
+  readonly parent_sub_issue_numbers?: readonly number[];
+  readonly approved_units?: readonly (readonly number[])[];
+  readonly standalone_dispatchable_issues?: readonly number[];
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
+  readonly capacity_observed?: boolean;
   readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
   readonly target: number;
@@ -47,6 +52,8 @@ export interface BoardPostResultV1 {
   readonly body: string;
   /** The comment URL; null on a dry run. */
   readonly url: string | null;
+  /** Non-empty degraded context scopes observed during `advisor-plan` validation, if any. */
+  readonly unavailable_scopes?: readonly string[];
 }
 
 /** A kind that only one thread shape takes: `disposition` names a FAIL acceptance record of a pull request. */
@@ -105,6 +112,8 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
     throw new BoardCollectError(`board post ${post.kind}: #${input.target} is not a pull request; an acceptance disposition goes on a pull request`);
   }
   if (post.kind === 'plan') checkPlanSupersedes(post.fields, ports.comments(input.target));
+  let effectivePost: BoardPostFieldsV1 = post;
+  let unavailableScopes: readonly string[] | undefined;
   if (post.kind === 'advisor-plan') {
     const context = ports.advisor_plan_context?.(input.target) ?? null;
     const validation = validateAdvisorPlan({
@@ -116,18 +125,37 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
         : {
           open_issues: context.open_issues,
           ...(context.open_issue_numbers === undefined ? {} : { open_issue_numbers: context.open_issue_numbers }),
+          ...(context.parent_issue_numbers === undefined ? {} : { parent_issue_numbers: context.parent_issue_numbers }),
+          ...(context.parent_sub_issue_numbers === undefined ? {} : { parent_sub_issue_numbers: context.parent_sub_issue_numbers }),
+          ...(context.approved_units === undefined ? {} : { approved_units: context.approved_units }),
+          ...(context.standalone_dispatchable_issues === undefined ? {} : { standalone_dispatchable_issues: context.standalone_dispatchable_issues }),
           ...(context.dispatchable_issues === undefined ? {} : { dispatchable_issues: context.dispatchable_issues }),
           ...(context.dispatchable_count === undefined ? {} : { dispatchable_count: context.dispatchable_count }),
+          ...(context.capacity_observed === undefined ? {} : { capacity_observed: context.capacity_observed }),
           ...(context.unavailable_scopes === undefined ? {} : { unavailable_scopes: context.unavailable_scopes }),
           busy: context.busy,
           target: context.target,
         }),
     });
     if (!validation.ok) throw new BoardPostFieldsError('block', validation.detail);
+    const mergedScopes = [
+      ...new Set([
+        ...(post.fields.unavailable_scopes ?? []),
+        ...(validation.unavailable_scopes ?? []),
+      ].map(scope => scope.trim()).filter(Boolean)),
+    ];
+    if (mergedScopes.length > 0) {
+      unavailableScopes = Object.freeze(mergedScopes);
+      effectivePost = {
+        kind: 'advisor-plan',
+        fields: Object.freeze({ ...post.fields, unavailable_scopes: unavailableScopes }),
+      };
+    }
   }
   // The same `Seat:` trace that `board dispatch` writes. The parser checks the posted text, not a variant of it.
-  const body = withSeatLine(renderPostBody(post), env);
-  checkPostBody(post, body);
-  if (input.dry_run) return { kind: post.kind, body, url: null };
-  return { kind: post.kind, body, url: ports.comment(input.target, body) };
+  const body = withSeatLine(renderPostBody(effectivePost), env);
+  checkPostBody(effectivePost, body);
+  const scopesExtra = unavailableScopes === undefined ? {} : { unavailable_scopes: unavailableScopes };
+  if (input.dry_run) return { kind: effectivePost.kind, body, url: null, ...scopesExtra };
+  return { kind: effectivePost.kind, body, url: ports.comment(input.target, body), ...scopesExtra };
 }
