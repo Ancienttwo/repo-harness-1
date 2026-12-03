@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { bodyLinks, type BoardHostPortsV1, type BoardV1 } from '../../core/board/board';
-import { readMergeHold } from '../../core/board/merge';
+import { readMergeHold, type BoardMergeHoldV1 } from '../../core/board/merge';
 import {
   OWNER_DIGEST_EVENT_KIND,
   OWNER_DIGEST_LOCK_RELATIVE_PATH,
@@ -476,6 +476,7 @@ export interface BlockedTurnBoardClassifyPorts {
     readonly head_sha: string | null;
     readonly files: readonly string[] | null;
     readonly labels: readonly string[];
+    readonly linked_issues?: readonly number[];
   } | null;
   readonly read_issue_labels?: (repoRoot: string, issueNumber: number) => readonly string[];
 }
@@ -537,12 +538,23 @@ function defaultReadPullRequestMetadata(
   repoRoot: string,
   prNumber: number,
   ports: BlockedTurnBoardClassifyPorts,
-): { readonly head_sha: string | null; readonly files: readonly string[] | null; readonly labels: readonly string[] } | null {
+): {
+  readonly head_sha: string | null;
+  readonly files: readonly string[] | null;
+  readonly labels: readonly string[];
+  readonly linked_issues: readonly number[];
+} | null {
   const ghInput = { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner };
   const pr = readGhJson(ghInput, ['api', '--hostname', 'github.com', `repos/{owner}/{repo}/pulls/${prNumber}`]);
   if (!isRecord(pr)) return null;
   const head = isRecord(pr.head) && typeof pr.head.sha === 'string' ? pr.head.sha : null;
   const labels = extractLabelNames(pr.labels);
+  const repoFullName = isRecord(pr.base) && isRecord(pr.base.repo) && typeof pr.base.repo.full_name === 'string'
+    ? pr.base.repo.full_name
+    : '';
+  const body = typeof pr.body === 'string' ? pr.body : '';
+  const links = bodyLinks(repoFullName, body);
+  const linked_issues = [...new Set([...links.closes, ...links.refs])];
   const changedFilesCount = typeof pr.changed_files === 'number' ? pr.changed_files : null;
   let files: string[] | null = null;
   try {
@@ -562,7 +574,7 @@ function defaultReadPullRequestMetadata(
   } catch {
     files = null;
   }
-  return { head_sha: head, files, labels };
+  return { head_sha: head, files, labels, linked_issues };
 }
 
 function defaultResolveOpenPullRequest(
@@ -679,8 +691,14 @@ export function classifyBlockedTurnFromBoard(
   let prHold = null;
   let prFiles: readonly string[] | null | undefined = undefined;
   let prLabels: readonly string[] | undefined = undefined;
+  let linkedIssues: readonly number[] = [];
   if (prNumber !== null) {
-    let meta: { readonly head_sha: string | null; readonly files: readonly string[] | null; readonly labels: readonly string[] } | null = null;
+    let meta: {
+      readonly head_sha: string | null;
+      readonly files: readonly string[] | null;
+      readonly labels: readonly string[];
+      readonly linked_issues?: readonly number[];
+    } | null = null;
     try {
       meta = ports.read_pr ? ports.read_pr(repoRoot, prNumber) : defaultReadPullRequestMetadata(repoRoot, prNumber, ports);
     } catch {
@@ -689,20 +707,28 @@ export function classifyBlockedTurnFromBoard(
     if (meta !== null) {
       prFiles = meta.files;
       prLabels = meta.labels;
+      linkedIssues = meta.linked_issues ?? [];
     }
     const prComments = readComments(prNumber);
     if (prComments !== null) prHold = readMergeHold(prComments, false, meta?.head_sha ?? null);
   }
 
-  let issueHold = null;
-  let issueLabels: readonly string[] | undefined = undefined;
-  if (issueNumber !== null) {
-    const issueComments = readComments(issueNumber);
-    if (issueComments !== null) issueHold = readMergeHold(issueComments, false);
+  const issueNumbers = [...new Set([
+    ...(issueNumber === null ? [] : [issueNumber]),
+    ...linkedIssues.filter(number => Number.isSafeInteger(number) && number > 0),
+  ])];
+  const issueHolds: BoardMergeHoldV1[] = [];
+  const issueLabels: string[] = [];
+  for (const linkedIssueNumber of issueNumbers) {
+    const issueComments = readComments(linkedIssueNumber);
+    if (issueComments !== null) issueHolds.push(readMergeHold(issueComments, false));
     try {
-      issueLabels = ports.read_issue_labels ? ports.read_issue_labels(repoRoot, issueNumber) : defaultReadIssueLabels(repoRoot, issueNumber, ports);
+      const labels = ports.read_issue_labels
+        ? ports.read_issue_labels(repoRoot, linkedIssueNumber)
+        : defaultReadIssueLabels(repoRoot, linkedIssueNumber, ports);
+      issueLabels.push(...labels);
     } catch {
-      issueLabels = undefined;
+      // Label read failure on one linked issue does not discard holds/labels from sibling issues.
     }
   }
 
@@ -716,10 +742,10 @@ export function classifyBlockedTurnFromBoard(
     pr_hold: prHold,
     pr_files: prFiles,
     pr_labels: prLabels,
-    issue_hold: issueHold,
-    issue_labels: issueLabels,
+    issue_holds: issueHolds,
+    issue_labels: issueLabels.length > 0 ? issueLabels : undefined,
     parent_hold: parentHold,
-    issue_number: issueNumber,
+    issue_numbers: issueNumbers,
   });
 }
 

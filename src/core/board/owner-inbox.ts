@@ -1122,12 +1122,16 @@ function filesTouchI1OrI2(files: readonly string[] | null | undefined): boolean 
   return pathHighHits(files).some(hit => I1_I2_HIGH_SIGNALS.has(hit.signal));
 }
 
-function holdParkCategories(hold: BoardMergeHoldV1 | null | undefined, issueNumber?: number | null): AutopilotParkCategory[] {
+function holdParkCategories(
+  hold: BoardMergeHoldV1 | null | undefined,
+  issueNumbers?: readonly number[],
+): AutopilotParkCategory[] {
   if (hold == null || hold.status !== 'held') return [];
+  const targetSet = issueNumbers !== undefined && issueNumbers.length > 0 ? new Set(issueNumbers) : null;
   const categories: AutopilotParkCategory[] = [];
   for (const record of hold.holds) {
     if (record.park === undefined) continue;
-    if (record.issues !== null && issueNumber != null && !record.issues.includes(issueNumber)) continue;
+    if (record.issues !== null && targetSet !== null && !record.issues.some(number => targetSet.has(number))) continue;
     categories.push(record.park.category);
   }
   return categories;
@@ -1219,15 +1223,15 @@ export function classifyBoardBlockedContext(input: {
   readonly pr_hold?: BoardMergeHoldV1 | null;
   readonly pr_files?: readonly string[] | null;
   readonly pr_labels?: readonly string[];
-  readonly issue_hold?: BoardMergeHoldV1 | null;
+  readonly issue_holds?: readonly (BoardMergeHoldV1 | null | undefined)[];
   readonly issue_labels?: readonly string[];
   readonly parent_hold?: BoardMergeHoldV1 | null;
-  readonly issue_number?: number | null;
+  readonly issue_numbers?: readonly number[];
 }): BlockedBoardContextV1 | null {
   const categories = new Set<AutopilotParkCategory>([
     ...holdParkCategories(input.pr_hold),
-    ...holdParkCategories(input.issue_hold),
-    ...holdParkCategories(input.parent_hold, input.issue_number),
+    ...(input.issue_holds ?? []).flatMap(hold => holdParkCategories(hold)),
+    ...holdParkCategories(input.parent_hold, input.issue_numbers),
   ]);
   const touchesCredentials = hasCredentialLabel(input.pr_labels) || hasCredentialLabel(input.issue_labels);
   const touchesI1OrI2 = touchesCredentials

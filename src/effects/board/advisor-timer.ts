@@ -26,6 +26,7 @@ import {
 import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { busyRepositoryWorkerCount } from '../../core/board/desk';
 import { DispatchError, planDispatch } from '../../core/board/dispatch';
+import { OWNER_DIGEST_TIMES_ENV_KEY, OwnerInboxError, parseDigestTimes } from '../../core/board/owner-inbox';
 import type { BoardParentV1 } from '../../core/board/parents';
 import { seatAccountQuotas } from '../../core/board/seat-routing';
 import { BoardSourceError } from '../../core/board/source';
@@ -840,8 +841,15 @@ export function startAdvisorTimer(input: {
   readonly cli: readonly [string, ...string[]];
   readonly host: AdvisorTimerHostPortsV1;
   readonly digest_times?: readonly [string, string];
+  readonly env?: NodeJS.ProcessEnv;
 }): { readonly address: string; readonly started: boolean } {
   const refuse = (detail: string) => new AdvisorTimerError(`hc did not start the advisor timer: ${detail}`);
+  const envTimesRaw = (input.env ?? process.env)[OWNER_DIGEST_TIMES_ENV_KEY]?.trim();
+  const digestTimes = input.digest_times !== undefined
+    ? parseDigestTimes(input.digest_times)
+    : envTimesRaw !== undefined && envTimesRaw !== ''
+      ? parseDigestTimes(envTimesRaw)
+      : undefined;
   let commonDir: string;
   try {
     commonDir = resolveGitCommonDirectory(input.repo_root);
@@ -859,14 +867,14 @@ export function startAdvisorTimer(input: {
         'board',
         'advisor-timer',
         '--watch',
-        ...(input.digest_times === undefined ? [] : ['--times', input.digest_times.join(',')]),
+        ...(digestTimes === undefined ? [] : ['--times', digestTimes.join(',')]),
       ];
       const started = input.host.startTimer(input.repository_id, input.repo_root, argv);
       if (started.status === 'failed') throw refuse(started.detail);
       return { address: started.address, started: true };
     });
   } catch (error) {
-    if (error instanceof AdvisorTimerError) throw error;
+    if (error instanceof AdvisorTimerError || error instanceof OwnerInboxError) throw error;
     throw refuse(error instanceof Error ? error.message : String(error));
   }
 }

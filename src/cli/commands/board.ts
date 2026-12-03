@@ -44,6 +44,7 @@ import { agyReviewSource } from '../../effects/board/agy-review-session';
 import { ReviewPublishError } from '../../effects/review/review-publish';
 import { runBoardMerge, type BoardMergeResultV1 } from '../../effects/board/merge';
 import {
+  OWNER_DIGEST_TIMES_ENV_KEY,
   OwnerInboxError,
   buildMergeOutcomeUnknownNotifyEvent,
   parseDigestTimes,
@@ -529,10 +530,16 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .description('Start the resident advisor timer (--watch) of this repository in a new hc terminal, unless one is live')
     .option('--repository <id>', 'Numeric GitHub repository id (skip the GitHub read when already known)')
     .option('--times <HH:MM,HH:MM>', 'Two local owner digest times passed to the resident watcher (default REPO_HARNESS_OWNER_DIGEST_TIMES or 09:00,18:00)')
-    .action((options: { repository?: string; times?: string }) => {
+    .action((options: { repository?: string; times?: string }, command: Command) => {
       try {
         const repoRoot = process.cwd();
-        const digestTimes = options.times === undefined ? undefined : parseDigestTimes(options.times);
+        const rawTimes = options.times ?? command.parent?.opts<{ times?: string }>().times;
+        const envTimes = process.env[OWNER_DIGEST_TIMES_ENV_KEY]?.trim();
+        const digestTimes = rawTimes !== undefined
+          ? parseDigestTimes(rawTimes)
+          : envTimes !== undefined && envTimes !== ''
+            ? parseDigestTimes(envTimes)
+            : undefined;
         let repositoryId: number;
         if (options.repository !== undefined) {
           if (!/^[1-9][0-9]*$/u.test(options.repository)) throw new AdvisorTimerError('--repository must be a positive integer GitHub repository id');

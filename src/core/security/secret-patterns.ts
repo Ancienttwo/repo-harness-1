@@ -84,11 +84,11 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
   if (!allowQuoted) {
     return new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   }
-  const quotedKey = `(["'])${bare}\\1\\s*[:=]`;
-  const backtickKey = `\`${bare}(?:\`\\s*[:=]|[:=]\`)`;
-  const boldStarKey = `\\*\\*\`?${bare}\`?(?:\\*\\*\\s*[:=]|[:=]\\*\\*)`;
-  const boldUnderKey = `${keyBoundary}__\`?${bare}\`?(?:__\\s*[:=]|[:=]__)`;
-  return new RegExp(`(?:${quotedKey}|${backtickKey}|${boldStarKey}|${boldUnderKey}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  const preWrap = `[*\`~_"']{1,8}`;
+  const postWrap = `[*\`~_"']{0,8}`;
+  const postColonWrap = `[:=][*\`~_"']{1,6}(?=[ \\t]|$)`;
+  const wrappedKey = `${keyBoundary}${preWrap}${bare}(?:${postColonWrap}|${postWrap}\\s*[:=])`;
+  return new RegExp(`(?:${wrappedKey}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
 }
 
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {

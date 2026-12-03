@@ -910,18 +910,101 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(() => buildAdvisorTimerOwnerDigestRunner({ repo_root: repoRoot, host: unusedHost, env: {}, times: 'bad' })).toThrow(OwnerInboxError);
 
     const startedArgvs: (readonly string[])[] = [];
+    const fakeTimerHost = {
+      ...advisorTimerHostPorts(),
+      timers: () => ({ status: 'observed' as const, timers: [] }),
+      startTimer: (_repoId: number, _cwd: string, argv: readonly string[]) => { startedArgvs.push(argv); return { status: 'started' as const, address: 't-timer' }; },
+    };
     startAdvisorTimer({
       repository_id: 1,
       repo_root: repoRoot,
       cli: ['bun', 'rh'],
       digest_times: ['07:45', '19:30'],
-      host: {
-        ...advisorTimerHostPorts(),
-        timers: () => ({ status: 'observed', timers: [] }),
-        startTimer: (_repoId, _cwd, argv) => { startedArgvs.push(argv); return { status: 'started', address: 't-timer' }; },
-      },
+      host: fakeTimerHost,
     });
-    expect(startedArgvs).toEqual([['bun', 'rh', 'board', 'advisor-timer', '--watch', '--times', '07:45,19:30']]);
+    startAdvisorTimer({
+      repository_id: 1,
+      repo_root: repoRoot,
+      cli: ['bun', 'rh'],
+      env: { [OWNER_DIGEST_TIMES_ENV_KEY]: '08:15,19:45' },
+      host: fakeTimerHost,
+    });
+    startAdvisorTimer({
+      repository_id: 1,
+      repo_root: repoRoot,
+      cli: ['bun', 'rh'],
+      env: {},
+      host: fakeTimerHost,
+    });
+    expect(startedArgvs).toEqual([
+      ['bun', 'rh', 'board', 'advisor-timer', '--watch', '--times', '07:45,19:30'],
+      ['bun', 'rh', 'board', 'advisor-timer', '--watch', '--times', '08:15,19:45'],
+      ['bun', 'rh', 'board', 'advisor-timer', '--watch'],
+    ]);
+    expect(() => startAdvisorTimer({
+      repository_id: 1,
+      repo_root: repoRoot,
+      cli: ['bun', 'rh'],
+      env: { [OWNER_DIGEST_TIMES_ENV_KEY]: 'bogus' },
+      host: fakeTimerHost,
+    })).toThrow(OwnerInboxError);
+
+    // Commander parent/child `--times` and env fallback on `rh board advisor-timer [...] start`.
+    const runBoardTimerStart = async (args: readonly string[], envTimes?: string) => {
+      const cliArgvs: (readonly string[])[] = [];
+      let stdout = '';
+      let stderr = '';
+      const prevCwd = process.cwd();
+      const prevExit = process.exitCode;
+      const prevEnv = process.env[OWNER_DIGEST_TIMES_ENV_KEY];
+      const outSpy = spyOn(process.stdout, 'write').mockImplementation((chunk) => { stdout += String(chunk); return true; });
+      const errSpy = spyOn(process.stderr, 'write').mockImplementation((chunk) => { stderr += String(chunk); return true; });
+      process.exitCode = undefined;
+      if (envTimes === undefined) delete process.env[OWNER_DIGEST_TIMES_ENV_KEY];
+      else process.env[OWNER_DIGEST_TIMES_ENV_KEY] = envTimes;
+      try {
+        process.chdir(repoRoot);
+        const timerHost = {
+          ...advisorTimerHostPorts(),
+          timers: () => ({ status: 'observed' as const, timers: [] }),
+          startTimer: (_repoId: number, _cwd: string, argv: readonly string[]) => { cliArgvs.push(argv); return { status: 'started' as const, address: 't-cli' }; },
+        };
+        const program = new Command('rh').exitOverride();
+        program.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), timerHost));
+        await program.parseAsync(['node', 'rh', ...args]);
+        return { exitCode: process.exitCode ?? 0, stdout, stderr, cliArgvs };
+      } finally {
+        process.chdir(prevCwd);
+        if (prevEnv === undefined) delete process.env[OWNER_DIGEST_TIMES_ENV_KEY];
+        else process.env[OWNER_DIGEST_TIMES_ENV_KEY] = prevEnv;
+        process.exitCode = prevExit;
+        outSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    };
+
+    const parentFlag = await runBoardTimerStart(['board', 'advisor-timer', '--times', '09:30,21:00', 'start', '--repository', '1']);
+    expect(parentFlag.exitCode, parentFlag.stderr).toBe(0);
+    expect(parentFlag.cliArgvs[0]?.slice(-5)).toEqual(['board', 'advisor-timer', '--watch', '--times', '09:30,21:00']);
+
+    const childFlag = await runBoardTimerStart(['board', 'advisor-timer', 'start', '--times', '08:15,19:45', '--repository', '1']);
+    expect(childFlag.exitCode, childFlag.stderr).toBe(0);
+    expect(childFlag.cliArgvs[0]?.slice(-5)).toEqual(['board', 'advisor-timer', '--watch', '--times', '08:15,19:45']);
+
+    const envFallback = await runBoardTimerStart(['board', 'advisor-timer', 'start', '--repository', '1'], '08:30,20:15');
+    expect(envFallback.exitCode, envFallback.stderr).toBe(0);
+    expect(envFallback.cliArgvs[0]?.slice(-5)).toEqual(['board', 'advisor-timer', '--watch', '--times', '08:30,20:15']);
+
+    for (const [args, envVal] of [
+      [['board', 'advisor-timer', '--times', 'bogus', 'start', '--repository', '1'], undefined],
+      [['board', 'advisor-timer', 'start', '--times', 'bogus', '--repository', '1'], undefined],
+      [['board', 'advisor-timer', 'start', '--repository', '1'], 'bogus'],
+    ] as const) {
+      const bad = await runBoardTimerStart(args, envVal);
+      expect(bad.exitCode).toBe(2);
+      expect(JSON.parse(bad.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
+      expect(bad.cliArgvs).toEqual([]);
+    }
   });
 
   test('seatLabels adds repo-harness.notify=on when bound to issue, pr, or parent and omits it when unbound', () => {
@@ -1669,6 +1752,140 @@ describe('human-channel immediate push gating and urgent producers', () => {
       },
     );
     expect(siblingPrNotInherited).toBeNull();
+
+    // PR + parent review seat (no repo-harness.issue) reads linked issues from PR body via bodyLinks.
+    const classifyPrReviewSeat = (opts: {
+      readonly linkedIssueComments: readonly object[];
+      readonly linkedIssueLabels: ReadonlyArray<{ readonly name: string }>;
+      readonly parentComments?: readonly object[];
+    }) => classifyBlockedTurnFromBoard(
+      {
+        terminal: 't13',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '620', 'repo-harness.parent': '3800' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls/620') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                head: { sha: SHA },
+                base: { repo: { full_name: REPO } },
+                body: `Closes #520\nCloses other/repo#999`,
+                changed_files: 1,
+                labels: [],
+              }),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/620/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'src/core/board/owner-inbox.ts' }]]) };
+          }
+          if (endpoint.includes('/issues/620/comments')) return { status: 0, stdout: '[]' };
+          if (endpoint.includes('/issues/520/comments')) return { status: 0, stdout: JSON.stringify(opts.linkedIssueComments) };
+          if (endpoint === 'repos/{owner}/{repo}/issues/520') return { status: 0, stdout: JSON.stringify({ labels: opts.linkedIssueLabels }) };
+          if (endpoint.includes('/issues/3800/comments')) return { status: 0, stdout: JSON.stringify(opts.parentComments ?? []) };
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(classifyPrReviewSeat({
+      linkedIssueComments: [{
+        html_url: `https://github.com/${REPO}/issues/520#issuecomment-8201`,
+        created_at: '2026-12-03T01:00:00.000Z',
+        author_association: 'OWNER',
+        body: 'repo-harness merge hold\nCategory: owner_question\nNon-blocking: true\nReason: Confirm linked issue behavior.',
+      }],
+      linkedIssueLabels: [{ name: 'tier:medium' }],
+    })).toEqual({ owner_park_category: 'owner_question', touches_i1_or_i2: false });
+    expect(classifyPrReviewSeat({
+      linkedIssueComments: [],
+      linkedIssueLabels: [{ name: 'touches:credentials' }],
+    })).toEqual({ owner_park_category: null, touches_i1_or_i2: true });
+    expect(classifyPrReviewSeat({
+      linkedIssueComments: [],
+      linkedIssueLabels: [{ name: 'tier:medium' }],
+      parentComments: [{
+        html_url: `https://github.com/${REPO}/issues/3800#issuecomment-8202`,
+        created_at: '2026-12-03T01:00:00.000Z',
+        author_association: 'OWNER',
+        body: 'repo-harness merge hold\nCategory: deployment_request\nNon-blocking: true\nReason: Approve release.',
+      }],
+    })).toEqual({ owner_park_category: 'deployment_request', touches_i1_or_i2: false });
+    expect(classifyBoardBlockedContext({
+      parent_hold: {
+        status: 'held',
+        holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8203`, issues: [520], park: { category: 'deployment_request', reason: 'Scoped park.' } }],
+      },
+      issue_numbers: [521, 520],
+    })).toEqual({ owner_park_category: 'deployment_request', touches_i1_or_i2: false });
+    expect(classifyBoardBlockedContext({
+      parent_hold: {
+        status: 'held',
+        holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8203`, issues: [777], park: { category: 'deployment_request', reason: 'Unrelated sibling.' } }],
+      },
+      issue_numbers: [520],
+    })).toBeNull();
+
+    // Lead-issue bundled worker inspects holds and labels on EVERY linked issue of its PR (not only the lead issue).
+    const bundledWorkerSecondaryPark = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't14',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: '521',
+        labels: { 'repo-harness.issue': '521', 'repo-harness.pr': '621', 'repo-harness.parent': '3800' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls/621') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                head: { sha: SHA },
+                base: { repo: { full_name: REPO } },
+                body: 'Closes #521\nCloses #522',
+                changed_files: 1,
+                labels: [],
+              }),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/621/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'src/core/board/owner-inbox.ts' }]]) };
+          }
+          if (endpoint.includes('/issues/621/comments') || endpoint.includes('/issues/521/comments') || endpoint.includes('/issues/3800/comments')) {
+            return { status: 0, stdout: '[]' };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/issues/521') {
+            return { status: 0, stdout: JSON.stringify({ labels: [{ name: 'tier:medium' }] }) };
+          }
+          if (endpoint.includes('/issues/522/comments')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{
+                html_url: `https://github.com/${REPO}/issues/522#issuecomment-8204`,
+                created_at: '2026-12-03T01:00:00.000Z',
+                author_association: 'OWNER',
+                body: 'repo-harness merge hold\nCategory: owner_question\nNon-blocking: true\nReason: Bundled issue #522 needs owner decision.',
+              }]),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/issues/522') {
+            return { status: 0, stdout: JSON.stringify({ labels: [{ name: 'touches:credentials' }] }) };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(bundledWorkerSecondaryPark).toEqual({ owner_park_category: 'owner_question', touches_i1_or_i2: true });
   });
 
   test('splitHumanChannelText preserves every item URL, footer, and surrogate-pair unicode boundary inside channel limits', () => {
