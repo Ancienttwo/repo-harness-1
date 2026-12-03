@@ -373,21 +373,34 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD=#S3cret!')).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments('PASSWORD=foo\\ #bar')).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments('PASSWORD=foo\\\\ #inline')).toBe('PASSWORD=[REDACTED] #inline');
-      expect(redactSecretAssignments('PASSWORD="my secret pass" before release')).toBe('PASSWORD=[REDACTED] before release');
+      expect(redactSecretAssignments('PASSWORD="my secret pass"; before release')).toBe('PASSWORD=[REDACTED]; before release');
+      expect(redactSecretAssignments('PASSWORD="my secret pass" extra')).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments("PASSWORD='my #secret pass' # note")).toBe('PASSWORD=[REDACTED] # note');
       expect(containsSecret("PASSWORD='parents\\' house password'")).toBe(true);
       expect(redactSecretAssignments("PASSWORD='parents\\' house password'")).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments("PASSWORD='parents\\' house password' # note")).toBe('PASSWORD=[REDACTED] # note');
-      expect(redactSecretAssignments('PASSWORD="my \\"escaped\\" secret" API_KEY=none#Tok2')).toBe('PASSWORD=[REDACTED] API_KEY=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD="my \\"escaped\\" secret", API_KEY=none#Tok2')).toBe('PASSWORD=[REDACTED], API_KEY=[REDACTED]');
       expect(redactSecretAssignments('PASSWORD=my unquoted secret # inline note')).toBe('PASSWORD=[REDACTED] # inline note');
       expect(redactSecretAssignments('PASSWORD=none # inline note')).toBe('PASSWORD=none # inline note');
       expect(redactSecretAssignments('PASSWORD= # empty comment')).toBe('PASSWORD= # empty comment');
-      expect(redactSecretAssignments('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted');
+      expect(redactSecretAssignments('PASSWORD=""\nAPI_KEY=\'\'\nSECRET_TPL=``\nTOKEN=<unset>\nSECRET=redacted')).toBe('PASSWORD=""\nAPI_KEY=\'\'\nSECRET_TPL=``\nTOKEN=<unset>\nSECRET=redacted');
+      expect(containsSecret('PASSWORD = ``')).toBe(false);
+      expect(containsSecret('PASSWORD = `my #secret pass`')).toBe(true);
+      expect(redactSecretAssignments('PASSWORD = `my #secret pass` # note')).toBe('PASSWORD = [REDACTED] # note');
       expect(redactSecretAssignments('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}');
       expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
       expect(containsSecret('const PASSWORD\n  = "correct horse battery staple";')).toBe(true);
+      expect(containsSecret('PASSWORD = "%s" % "correct horse battery staple"')).toBe(true);
+      expect(containsSecret('PASSWORD = "{0}" -f "correct horse battery staple"')).toBe(true);
+      expect(containsSecret('PASSWORD = "" or "correct horse battery staple"')).toBe(true);
+      expect(containsSecret('PASSWORD = "{}".format("correct horse battery staple")')).toBe(true);
       expect(redactSecretAssignments('const PASSWORD = "" + "correct horse battery staple";')).toBe('const PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('PASSWORD = "%s" % "correct horse battery staple"')).toBe('PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('PASSWORD = "{0}" -f "correct horse battery staple"')).toBe('PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('PASSWORD = "" or "correct horse battery staple"')).toBe('PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('PASSWORD = "{}".format("correct horse battery staple")')).toBe('PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=""#secret')).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments('const PASSWORD\n  = "correct horse battery staple";')).toBe('const PASSWORD\n  = [REDACTED];');
       expect(redactSecretAssignments('const password\n  = "moss!river7";', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('const password\n  = [REDACTED];');
@@ -435,8 +448,14 @@ describe('notify relay', () => {
       const beforeAssign = f.calls.length;
       const digestBody = [
         'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
-        'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+        'Use PASSWORD="my secret pass"; TOKEN=\'my #secret pass\'',
         "Escaped PASSWORD='parents\\' house password'",
+        'Exprs PASSWORD = "%s" % "correct horse battery staple"',
+        'Ps PASSWORD = "{0}" -f "ps secret pass"',
+        'Py PASSWORD = "" or "py or secret"',
+        'Fmt PASSWORD = "{}".format("fmt secret pass")',
+        'Tpl PASSWORD = `tpl #secret pass`',
+        'Empty TPL_PASSWORD = ``',
         `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
         '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
         "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
@@ -460,7 +479,7 @@ describe('notify relay', () => {
           items: [{
             target_number: 3819,
             question: `Rotate PASSWORD=none#S3cret!, \`password\`: moss!river7, **password**: moss!river8, //registry.npmjs.org/:_authToken=hunterNpm1, ${longPgCredUrl}, and ${longHostTokenUrl}`,
-            recommendation: `Replace PASSWORD='my #secret pass' with PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}\n\`Authorization\`: Bearer md-bearer-7`,
+            recommendation: `Replace PASSWORD='my #secret pass'; use PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}\n\`Authorization\`: Bearer md-bearer-7`,
             url: longGithubUrl,
           }],
         },
@@ -474,12 +493,13 @@ describe('notify relay', () => {
         'none#S3cret!', 'S3cret!', 'foo\\ #bar', '#bar', 'my secret pass', 'secret pass', 'my #secret pass', '#secret',
         longPgUser, 'shortDbPass', 'db.internal.example', 'shortTok9', 'json secret', 'dXNlcjpzZWNyZXQ=', 'yaml secret pass', 'short-bearer',
         'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
-        "parents\\'", 'house password',
+        "parents\\'", 'house password', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }
       expect(assignWire).toContain('API_KEY=none # safe placeholder');
       expect(assignWire).toContain('PASSWORD=<unset>');
+      expect(assignWire).toContain('TPL_PASSWORD = ``');
       expect(assignWire).toContain(mediumProfileUrl);
       expect(assignWire).toContain(longGithubUrl);
       const assignBotData = assignCalls[0]!.body.data as { repository: string; items: Array<{ url: string }> };

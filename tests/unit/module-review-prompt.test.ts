@@ -256,11 +256,16 @@ test('graph containment has no inferred calls and folds each side after eight ne
 
 test('narrowed secret rules preserve absent values', () => {
   expect(containsSecret('tokens: null\nTOKEN: none\nAPI_KEY: ""')).toBe(false);
-  expect(containsSecret('PASSWORD=""\nPASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}')).toBe(false);
+  expect(containsSecret('PASSWORD=""\nPASSWORD="" # comment\nPASSWORD="" ;\nPASSWORD = ``\n{"password": ""}')).toBe(false);
   expect(containsSecret('API_KEY=sample-secret')).toBe(true);
   expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
   expect(containsSecret('const PASSWORD\n  = "correct horse battery staple";')).toBe(true);
   expect(containsSecret("PASSWORD='parents\\' house password'")).toBe(true);
+  expect(containsSecret('PASSWORD = "%s" % "correct horse battery staple"')).toBe(true);
+  expect(containsSecret('PASSWORD = "{0}" -f "correct horse battery staple"')).toBe(true);
+  expect(containsSecret('PASSWORD = "" or "correct horse battery staple"')).toBe(true);
+  expect(containsSecret('PASSWORD = "{}".format("correct horse battery staple")')).toBe(true);
+  expect(containsSecret('PASSWORD = `my #secret pass`')).toBe(true);
   expect(containsSecret('const PASSWORD = "" /* note */ + "secret";')).toBe(true);
   expect(containsSecret("PASSWORD = '' ?? \"secret\"")).toBe(true);
   expect(containsSecret('PASSWORD = "" || "secret"')).toBe(true);

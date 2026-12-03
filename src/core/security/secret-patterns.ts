@@ -55,7 +55,7 @@ const SECRET_ASSIGNMENT_CORE = '(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTI
 const SECRET_ASSIGNMENT_EXTENDED_CORE = '(?:API_KEY|API-KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL|AUTHORIZATION)';
 const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?<!\\w)((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)\\s*[:=][ \\t]*`, 'g');
 const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+$`, 'i');
-export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
+export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|``|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
 
 export interface RedactSecretAssignmentsOptions {
   readonly caseInsensitiveKeys?: boolean;
@@ -94,7 +94,7 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {
   let limit = lineEnd;
   let prevUnescapedSpace = false;
-  let quote: '"' | "'" | null = null;
+  let quote: '"' | "'" | '`' | null = null;
   for (let i = start; i < lineEnd; i += 1) {
     const ch = text[i];
     if (ch === '\\' && i + 1 < lineEnd) {
@@ -107,7 +107,7 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number)
       prevUnescapedSpace = false;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
       prevUnescapedSpace = false;
       continue;
@@ -128,33 +128,27 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number)
 }
 
 /**
- * True when a closed quoted assignment value continues as an expression on the same line
- * (for example `"" + "secret"`, `'' ?? "secret"`, `"" || 'secret'`, `"" && "secret"`,
- * `"" . "secret"`, `"" "secret"`, or directly concatenated characters).
+ * True only when a closed quoted assignment value terminates at a structural boundary
+ * (end of line, structural delimiter `, ; ) ] }`, or whitespace-preceded `#` comment).
+ * Any other trailing token or expression on the same line (such as `"" + "secret"`,
+ * `"%s" % "secret"`, `"{0}" -f "secret"`, `"" or "secret"`, or `"{}".format("secret")`)
+ * fails closed and extends through `scanUnquotedAssignmentEnd`.
  */
-function hasQuotedExpressionContinuation(text: string, afterQuote: number, lineEnd: number): boolean {
-  if (afterQuote >= lineEnd) return false;
-  const immediate = text[afterQuote]!;
-  if (!/[\s,;)\]}]/u.test(immediate)) return true;
-  if (immediate !== ' ' && immediate !== '\t') return false;
+function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number): boolean {
   let next = afterQuote;
   while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
-  if (next >= lineEnd) return false;
+  if (next >= lineEnd) return true;
   const ch = text[next]!;
-  if (ch === '+' || ch === '&' || ch === '"' || ch === "'" || ch === '`') return true;
-  if (ch === '.' && next + 1 < lineEnd) return true;
-  if (ch === '/' && text[next + 1] === '*') return true;
-  if (ch === '|' && text[next + 1] === '|') return true;
-  if (ch === '?' && (text[next + 1] === '?' || text[next + 1] === ' ' || text[next + 1] === '\t')) return true;
-  return false;
+  if (ch === ',' || ch === ';' || ch === ')' || ch === ']' || ch === '}') return true;
+  return ch === '#' && next > afterQuote;
 }
 
 /**
  * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
  * Distinguishes unescaped whitespace-preceded `#` comments from literal or escaped `#` characters
  * inside secrets (such as `PASSWORD=none#S3cret!`, `PASSWORD=#secret`, `PASSWORD=foo\ #bar`), and
- * captures complete single- or double-quoted values containing spaces or `#` (plus any directly
- * concatenated suffix or same-line expression continuation such as `"" + "secret"`).
+ * captures complete single-, double-, or backtick-quoted values containing spaces or `#` while
+ * failing closed whenever non-boundary tokens follow the closing quote on the same line.
  */
 function scanAssignmentValue(text: string, start: number, lineEnd: number): { readonly end: number; readonly value: string } {
   if (start >= lineEnd) return { end: start, value: '' };
@@ -162,7 +156,7 @@ function scanAssignmentValue(text: string, start: number, lineEnd: number): { re
   if (first === '#' && start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) {
     return { end: start, value: '' };
   }
-  if (first === '"' || first === "'") {
+  if (first === '"' || first === "'" || first === '`') {
     let closeIndex = -1;
     for (let i = start + 1; i < lineEnd; i += 1) {
       if (text[i] === '\\' && i + 1 < lineEnd) {
@@ -180,11 +174,11 @@ function scanAssignmentValue(text: string, start: number, lineEnd: number): { re
       return { end, value: text.slice(start, end) };
     }
     const afterQuote = closeIndex + 1;
-    if (hasQuotedExpressionContinuation(text, afterQuote, lineEnd)) {
-      const end = scanUnquotedAssignmentEnd(text, afterQuote, lineEnd);
-      return { end, value: text.slice(start, end) };
+    if (isQuotedValueBoundary(text, afterQuote, lineEnd)) {
+      return { end: afterQuote, value: text.slice(start, afterQuote) };
     }
-    return { end: afterQuote, value: text.slice(start, afterQuote) };
+    const end = scanUnquotedAssignmentEnd(text, afterQuote, lineEnd);
+    return { end, value: text.slice(start, end) };
   }
   const end = scanUnquotedAssignmentEnd(text, start, lineEnd);
   return { end, value: text.slice(start, end) };
