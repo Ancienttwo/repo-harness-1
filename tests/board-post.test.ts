@@ -25,7 +25,7 @@ import * as collectModule from '../src/effects/board/collect';
 import { BoardCollectError } from '../src/effects/board/collect';
 import type { BoardV1 } from '../src/core/board/board';
 import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL } from '../src/core/board/parents';
-import { runBoardPost, type BoardPostPorts } from '../src/effects/board/post';
+import { gitHubPostPorts, runBoardPost, type BoardPostPorts } from '../src/effects/board/post';
 import { TRIAGE_MANIFEST_SCHEMA_VERSION } from '../src/core/board/triage-apply';
 import type { TriageApplyPorts } from '../src/effects/board/triage-apply';
 import { assertBoardPostSeat, assertBoardWriteSeat, BoardWriteSeatError, buildAdvisorPlanPostContext, buildBoardCommand } from '../src/cli/commands/board';
@@ -718,24 +718,73 @@ describe('rh board post', () => {
     expect(explainedCli.exitCode, explainedCli.stderr).toBe(0);
     expect(contextFake.writes).toHaveLength(2);
 
-    // Offline --dry-run with default gitHubPostPorts skips live buildAdvisorPlanPostContext (no gh call required).
-    const dryStdout: string[] = [];
-    const dryStderr: string[] = [];
+    // --dry-run builds and enforces the same advisor_plan_context as apply, writing nothing while failing closed on invalid Ready units.
+    const validReady = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — next ready unit'] },
+    };
+    const writesBeforeDry = contextFake.writes.length;
+    const dryOk = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(validReady), '--dry-run', '--json'], contextFake.ports);
+    expect(dryOk.exitCode, dryOk.stderr).toBe(0);
+    expect(JSON.parse(dryOk.stdout)).toEqual({ ok: true, kind: 'advisor-plan', url: null });
+    expect(contextFake.writes).toHaveLength(writesBeforeDry);
+
+    const dryNonOpen = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(nonOpenReady), '--dry-run', '--json'], contextFake.ports);
+    expect(dryNonOpen.exitCode).toBe(2);
+    expect(JSON.parse(dryNonOpen.stderr)).toMatchObject({ ok: false, error: 'board_post_fields_invalid' });
+    expect(contextFake.writes).toHaveLength(writesBeforeDry);
+
+    // Default gitHubPostPorts branch also runs advisorPlanContext on --dry-run identically to apply (zero gh writes).
+    let dryContextCalls = 0;
     const dryProgram = new Command().name('rh');
-    dryProgram.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts()));
-    const dryOut = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => { dryStdout.push(String(chunk)); return true; });
-    const dryErr = spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => { dryStderr.push(String(chunk)); return true; });
-    const prevDryExit = process.exitCode;
-    process.exitCode = 0;
-    try {
-      await dryProgram.parseAsync(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(ADVISOR_PLAN_FIELDS), '--dry-run', '--json'], { from: 'user' });
-      expect(process.exitCode, dryStderr.join('')).toBe(0);
-      expect(JSON.parse(dryStdout.join(''))).toEqual({ ok: true, kind: 'advisor-plan', url: null });
-    } finally {
-      dryOut.mockRestore();
-      dryErr.mockRestore();
-      process.exitCode = prevDryExit;
-    }
+    dryProgram.addCommand(buildBoardCommand(
+      boardHostPorts(),
+      attentionHostPorts(),
+      advisorTimerHostPorts(),
+      gitHubPostPorts,
+      undefined,
+      async () => {
+        dryContextCalls += 1;
+        return {
+          open_issues: [100, 101],
+          open_issue_numbers: [3799, 100, 101, 102],
+          parent_issue_numbers: [3799],
+          approved_units: [[100, 101], [102]],
+          dispatchable_issues: [100, 101],
+          busy: 1,
+          target: 5,
+        };
+      },
+    ));
+    const runDefaultDry = async (file: string) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const out = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => { stdout.push(String(chunk)); return true; });
+      const err = spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => { stderr.push(String(chunk)); return true; });
+      const prevDryExit = process.exitCode;
+      process.exitCode = 0;
+      try {
+        await dryProgram.parseAsync(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', file, '--dry-run', '--json'], { from: 'user' });
+        return { exitCode: process.exitCode, stdout: stdout.join(''), stderr: stderr.join('') };
+      } finally {
+        out.mockRestore();
+        err.mockRestore();
+        process.exitCode = prevDryExit;
+      }
+    };
+    const defaultDryOk = await runDefaultDry(fieldsFile({
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['[[#100, #101]] — approved unit'] },
+    }));
+    expect(defaultDryOk.exitCode, defaultDryOk.stderr).toBe(0);
+    expect(JSON.parse(defaultDryOk.stdout)).toEqual({ ok: true, kind: 'advisor-plan', url: null });
+    const defaultDrySplit = await runDefaultDry(fieldsFile({
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — unapproved split'] },
+    }));
+    expect(defaultDrySplit.exitCode).toBe(2);
+    expect(JSON.parse(defaultDrySplit.stderr)).toMatchObject({ ok: false, error: 'board_post_fields_invalid' });
+    expect(dryContextCalls).toBe(2);
 
     const missingSubjectFake = fakePorts();
     missingSubjectFake.ports = {

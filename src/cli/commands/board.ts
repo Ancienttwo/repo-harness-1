@@ -456,7 +456,12 @@ function runTriageCommand(
 
 export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: AttentionHostPortsV1, advisorTimerHost: AdvisorTimerHostPortsV1,
   postPorts: (repo_root: string) => BoardPostPorts = gitHubPostPorts,
-  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot)): Command {
+  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot),
+  advisorPlanContext: (args: {
+    readonly repo_root: string;
+    readonly target: number;
+    readonly host: BoardHostPortsV1;
+  }) => Promise<AdvisorPlanPostContextV1> = buildAdvisorPlanPostContext): Command {
   const board = new Command('board')
     .description('Read a parent issue board, or list the parents and seats of this repository')
     .option('--parent <number>', 'Parent issue number')
@@ -796,10 +801,9 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
         const repoRoot = process.cwd();
         const basePorts = postPorts(repoRoot);
         const ports: BoardPostPorts = kind === 'advisor-plan'
-          && options.dryRun !== true
           && basePorts.advisor_plan_context === undefined
           && postPorts === gitHubPostPorts
-          ? await buildAdvisorPlanPostContext({ repo_root: repoRoot, target, host }).then(context => ({
+          ? await advisorPlanContext({ repo_root: repoRoot, target, host }).then(context => ({
             ...basePorts,
             advisor_plan_context: () => context,
           }))
