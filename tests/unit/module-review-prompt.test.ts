@@ -1439,6 +1439,120 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(r2ConfinedPacketDoc).toContain("Set your 'password' to 'abc\\'secret'.");
     expect(r2ConfinedPacketDoc).toContain('- password field is required');
 
+    // PRRT_kwDORrcbFc6_awnb: preserve multiline double-quoted passwords across same-depth blank lines while stopping lazy cutoffs.
+    for (const [label, raw, expected, secrets] of [
+      [
+        'unfenced blank line inside multiline double-quoted password',
+        'machine example.invalid\nlogin alice\npassword "synthetic-first\n\nsynthetic-tail"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'unfenced double blank line inside multiline double-quoted password',
+        'machine example.invalid\nlogin alice\npassword "synthetic-first\n\n\nsynthetic-tail"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'post-blank stanza blank line inside multiline double-quoted password',
+        'machine ex\nlogin alice\n\npassword "synthetic-first\n\nsynthetic-tail"',
+        'machine ex\nlogin alice\n\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'explicit blockquote blank line inside multiline double-quoted password',
+        '> machine example.invalid\n> login alice\n> password "synthetic-first\n> \n> synthetic-tail"',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'list-blockquote blank line inside multiline double-quoted password',
+        '- > machine example.invalid\n  > login alice\n  > password "synthetic-first\n  > \n  > synthetic-tail"',
+        '- > machine example.invalid\n  > login alice\n  > password [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'cutoff negative: unquoted blank line exits blockquote unclosed quote',
+        '> machine example.invalid\n> login alice\n> password "unclosed\n\nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\n\nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'cutoff negative: explicit empty blockquote line stops lazy transition to later prose quote',
+        '> machine example.invalid\n> login alice\n> password "unclosed\n> \nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\n> \nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'cutoff negative: lazy continuation line terminated by blank line',
+        '> machine example.invalid\n> login alice\n> password "unclosed\nlazy-line\n\nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\nlazy-line\n\nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'soundness after lazy cutoff: non-lazy depth 0 memo stays unpoisoned',
+        '> machine ex\n> login a\n> password "unclosed\nlazy\n\nmachine ex2\nlogin b\npassword "first\n\ntail"',
+        '> machine ex\n> login a\n> password [REDACTED]\nlazy\n\nmachine ex2\nlogin b\npassword [REDACTED]',
+        ['unclosed', 'first', 'tail'],
+      ],
+    ] as const) {
+      const actual = redactReviewInputText(raw);
+      for (const secret of secrets) expect(actual, label).not.toContain(secret);
+      expect(actual, label).toBe(expected);
+    }
+
+    const r3SameDepthBlankPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Same-depth blank line in double-quoted password',
+          body: [
+            '## Goal',
+            '> machine ex.invalid',
+            '> login alice',
+            '> password "unclosed-issue',
+            'lazy-line',
+            '',
+            'machine ex2.invalid',
+            'login bob',
+            'password "issue-first',
+            '',
+            'issue-tail"',
+            '',
+            'later "issue-prose" stays intact',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> machine pr.invalid',
+          '> login carol',
+          '> password "pr-first',
+          '> ',
+          '> pr-tail"',
+          '',
+          '> machine pr2.invalid',
+          '> login dave',
+          '> password "pr-unclosed',
+          '> ',
+          'later "pr-prose" stays intact',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['unclosed-issue', 'issue-first', 'issue-tail', 'pr-first', 'pr-tail', 'pr-unclosed']) {
+      expect(r3SameDepthBlankPacketDoc).not.toContain(s);
+    }
+    expect(r3SameDepthBlankPacketDoc).toContain('later "issue-prose" stays intact');
+    expect(r3SameDepthBlankPacketDoc).toContain('later "pr-prose" stays intact');
+
     // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
     const tTilde0 = performance.now();
     expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));

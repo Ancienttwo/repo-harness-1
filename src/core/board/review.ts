@@ -1187,31 +1187,34 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
     nextLineDepth: number,
   ): OuterTokenSpan => {
     const startAbs = absLineStart(lines, startLine, startDepth) + startCol;
-    const memoUntil = noCloseUntilLineByDepth.get(startDepth) ?? -1;
+    const memoKey = (depth: number, lazy: boolean): number => (lazy ? -1 - depth : depth);
+    const memoUntil = noCloseUntilLineByDepth.get(memoKey(startDepth, false)) ?? -1;
     if (startLine >= memoUntil) {
       let m = startLine;
       let c = startCol + 1;
       let curDepth = startDepth;
+      let inLazyContinuation = false;
       let prevBlank = false;
       const visitedSegments: Array<readonly [number, number]> = [];
       while (m < lineCount) {
         const lineMeta = lines[m]!;
         if (m > startLine) {
           const baseDepth = m === startLine + 1 ? nextLineDepth : curDepth;
-          if (lineMeta.isBlankAtMaxDepth && lineMeta.maxQuoteDepth <= baseDepth) break;
+          if (inLazyContinuation && lineMeta.isBlankAtMaxDepth && lineMeta.maxQuoteDepth <= baseDepth) break;
           if (lineMeta.maxQuoteDepth < baseDepth) {
-            if (prevBlank) break;
-            visitedSegments.push([curDepth, m]);
+            if (prevBlank || lineMeta.isBlankAtMaxDepth) break;
+            visitedSegments.push([memoKey(curDepth, inLazyContinuation), m]);
             curDepth = lineMeta.maxQuoteDepth;
-            const memoM = noCloseUntilLineByDepth.get(curDepth) ?? -1;
+            inLazyContinuation = true;
+            const memoM = noCloseUntilLineByDepth.get(memoKey(curDepth, true)) ?? -1;
             if (m < memoM) {
               curDepth = -1;
               break;
             }
           } else if (baseDepth !== curDepth) {
-            visitedSegments.push([curDepth, m]);
+            visitedSegments.push([memoKey(curDepth, inLazyContinuation), m]);
             curDepth = baseDepth;
-            const memoM = noCloseUntilLineByDepth.get(curDepth) ?? -1;
+            const memoM = noCloseUntilLineByDepth.get(memoKey(curDepth, inLazyContinuation)) ?? -1;
             if (m < memoM) {
               curDepth = -1;
               break;
@@ -1244,11 +1247,11 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         c = 0;
       }
       if (curDepth !== -1) {
-        visitedSegments.push([curDepth, m]);
+        visitedSegments.push([memoKey(curDepth, inLazyContinuation), m]);
       }
-      for (const [segDepth, segEnd] of visitedSegments) {
-        const prev = noCloseUntilLineByDepth.get(segDepth) ?? -1;
-        if (segEnd > prev) noCloseUntilLineByDepth.set(segDepth, segEnd);
+      for (const [key, segEnd] of visitedSegments) {
+        const prev = noCloseUntilLineByDepth.get(key) ?? -1;
+        if (segEnd > prev) noCloseUntilLineByDepth.set(key, segEnd);
       }
     }
     const lineStr = strippedLineText(text, lines, startLine, startDepth);
