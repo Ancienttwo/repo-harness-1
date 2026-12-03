@@ -62,6 +62,7 @@ const YAML_NODE_TAG = '!(?:<[^>\\s]+>|![^\\s,\\[\\]{}]+|[^\\s,\\[\\]{}<>]+)?';
 const YAML_NODE_PROPERTIES = `(?:${YAML_NODE_ANCHOR}(?:[ \\t]+${YAML_NODE_TAG})?|${YAML_NODE_TAG}(?:[ \\t]+${YAML_NODE_ANCHOR})?)`;
 const YAML_BLOCK_SCALAR_HEADER = new RegExp(`^(?:${YAML_NODE_PROPERTIES}[ \\t]+)?[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`);
 const YAML_NODE_PROPERTIES_ONLY_LINE = new RegExp(`^${YAML_NODE_PROPERTIES}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`);
+const YAML_NODE_PROPERTIES_QUOTED_PREFIX = new RegExp(`^${YAML_NODE_PROPERTIES}[ \\t]+(?=["'\`])`);
 const SIBLING_KEY_LINE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_-]*:[ \t]+|[A-Z_][A-Z0-9_]*=)/;
 const DIGEST_FIELD_PREFIX = /^   (?:Question|Recommendation|Default): /;
 const DIGEST_STRUCTURAL_LINE = /^(?:   (?:Question|Recommendation|Default|Deadline|URL): |[1-9][0-9]*\. \[(?:high_security_uncertain|deployment_request|owner_question|blocking_hold|release_set_go)\] (?:parent|issue|PR) #[1-9][0-9]* \(parent #[1-9][0-9]*\)$|Reply in one message in the orchestrator or advisor pane\.)/;
@@ -393,6 +394,12 @@ function scanAssignmentValue(
       if (cont.end > lineEnd) {
         return { start, end: cont.end, value: text.slice(start, cont.end) };
       }
+    } else if (first === '&' || first === '!') {
+      const quotedPrefix = YAML_NODE_PROPERTIES_QUOTED_PREFIX.exec(restOfLine);
+      if (quotedPrefix !== null) {
+        const quoted = scanQuotedAssignment(text, start + quotedPrefix[0].length, lineEnd, notificationProse, quoteState);
+        return { start, end: quoted.end, value: text.slice(start, quoted.end) };
+      }
     }
   }
   if (first === '"' || first === "'" || first === '`') {
@@ -410,22 +417,6 @@ function lineEndAt(text: string, from: number): number {
   return text.length;
 }
 
-function detectCurlOuterQuote(text: string, curlStart: number): '"' | "'" | null {
-  let pos = curlStart;
-  while (pos > 0) {
-    const ch = text[pos - 1]!;
-    if (ch === '"' || ch === "'") {
-      return pos >= 2 && text[pos - 2] === '\\' ? null : ch;
-    }
-    if (/[^\s"'`;|&()]/.test(ch)) {
-      pos -= 1;
-      continue;
-    }
-    break;
-  }
-  return null;
-}
-
 interface CurlQuoteIndex {
   readonly scopeEnd: number;
   readonly outerQuote: '"' | "'" | null;
@@ -433,6 +424,17 @@ interface CurlQuoteIndex {
   readonly lastSingle: number;
   readonly lastEscDouble: number;
   readonly lastEscSingle: number;
+}
+
+function isOuterQuoteTerminator(
+  text: string,
+  pos: number,
+  lineEnd: number,
+  outerQuote: '"' | "'" | null,
+): boolean {
+  if (outerQuote === null || text[pos] !== outerQuote) return false;
+  const next = pos + 1 < lineEnd ? text[pos + 1] : undefined;
+  return next === undefined || next === ' ' || next === '\t' || next === ',' || next === '}' || next === ']' || next === ')' || next === ';';
 }
 
 function buildCurlQuoteIndex(
@@ -460,7 +462,7 @@ function buildCurlQuoteIndex(
       i += 2;
       continue;
     }
-    if (outerQuote !== null && ch === outerQuote) {
+    if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) {
       scopeEnd = i;
       break;
     }
@@ -498,11 +500,12 @@ function isEscapedQuoteOpener(
   text: string,
   pos: number,
   limit: number,
+  outerQuote: '"' | "'" | null,
   quoteIndex: CurlQuoteIndex,
 ): '"' | "'" | null {
-  if (text[pos] !== '\\' || pos + 1 >= limit) return null;
+  if (outerQuote === null || text[pos] !== '\\' || pos + 1 >= limit) return null;
   const q = text[pos + 1]!;
-  if (q !== '"' && q !== "'") return null;
+  if (q !== outerQuote) return null;
   const after = pos + 2 < limit ? text[pos + 2] : undefined;
   if (after === undefined || after === ',' || after === '}' || after === ']') return null;
   const lastEsc = q === '"' ? quoteIndex.lastEscDouble : quoteIndex.lastEscSingle;
@@ -528,7 +531,7 @@ function scanShellArgEnd(
         if (next === escapedQuote) escapedQuote = null;
         continue;
       }
-      if (outerQuote !== null && ch === outerQuote) break;
+      if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) break;
       i += 1;
       continue;
     }
@@ -537,13 +540,17 @@ function scanShellArgEnd(
         i += 2;
         continue;
       }
-      if (outerQuote !== null && ch === outerQuote) break;
+      if (ch === quote) {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) break;
       i += 1;
-      if (ch === quote) quote = null;
       continue;
     }
-    if (outerQuote !== null && ch === outerQuote) break;
-    const escOpener = isEscapedQuoteOpener(text, i, lineEnd, quoteIndex);
+    if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) break;
+    const escOpener = isEscapedQuoteOpener(text, i, lineEnd, outerQuote, quoteIndex);
     if (escOpener !== null) {
       escapedQuote = escOpener;
       i += 2;
@@ -596,7 +603,7 @@ function decodeShellWord(
         i += 2;
         continue;
       }
-      if (outerQuote !== null && ch === outerQuote) break;
+      if (isOuterQuoteTerminator(text, i, end, outerQuote)) break;
       decoded += ch;
       rawOffsets.push(pendingQuoteStart ?? i);
       pendingQuoteStart = null;
@@ -611,20 +618,21 @@ function decodeShellWord(
         i += 2;
         continue;
       }
-      if (outerQuote !== null && ch === outerQuote) break;
       if (ch === quote) {
         quote = null;
         pendingQuoteStart = null;
-      } else {
-        decoded += ch;
-        rawOffsets.push(pendingQuoteStart ?? i);
-        pendingQuoteStart = null;
+        i += 1;
+        continue;
       }
+      if (isOuterQuoteTerminator(text, i, end, outerQuote)) break;
+      decoded += ch;
+      rawOffsets.push(pendingQuoteStart ?? i);
+      pendingQuoteStart = null;
       i += 1;
       continue;
     }
-    if (outerQuote !== null && ch === outerQuote) break;
-    const escOpener = isEscapedQuoteOpener(text, i, end, quoteIndex);
+    if (isOuterQuoteTerminator(text, i, end, outerQuote)) break;
+    const escOpener = isEscapedQuoteOpener(text, i, end, outerQuote, quoteIndex);
     if (escOpener !== null) {
       escapedQuote = escOpener;
       if (pendingQuoteStart === null) pendingQuoteStart = i;
@@ -698,15 +706,40 @@ function visitCurlBasicAuth(
 ): void {
   const curl = new RegExp(CURL_COMMAND_START.source, 'gi');
   let lineEnd = -1;
+  let quoteLineStart = 0;
+  let quoteLineEnd = -1;
+  let quotePos = 0;
+  let activeQuote: '"' | "'" | null = null;
   let quoteIndex: CurlQuoteIndex | null = null;
   let match: RegExpExecArray | null;
   while ((match = curl.exec(text)) !== null) {
-    const outerQuote = detectCurlOuterQuote(text, match.index);
     let i = match.index + match[0].length;
     if (i > lineEnd) {
       lineEnd = lineEndAt(text, i);
       quoteIndex = null;
     }
+    if (match.index > quoteLineEnd) {
+      quoteLineStart = lineStartAt(text, match.index);
+      quoteLineEnd = lineEnd;
+      quotePos = quoteLineStart;
+      activeQuote = null;
+    }
+    while (quotePos < match.index) {
+      const qch = text[quotePos]!;
+      if (qch === '\\' && quotePos + 1 < match.index && activeQuote !== "'") {
+        quotePos += 2;
+        continue;
+      }
+      if (activeQuote !== null) {
+        if (qch === activeQuote) activeQuote = null;
+      } else if (qch === '"') {
+        activeQuote = '"';
+      } else if (qch === "'" && (quotePos === quoteLineStart || !/[A-Za-z0-9_]/.test(text[quotePos - 1]!))) {
+        activeQuote = "'";
+      }
+      quotePos += 1;
+    }
+    const outerQuote = activeQuote;
     if (quoteIndex === null || i >= quoteIndex.scopeEnd || quoteIndex.outerQuote !== outerQuote) {
       quoteIndex = buildCurlQuoteIndex(text, i, lineEnd, outerQuote);
     }
@@ -721,9 +754,12 @@ function visitCurlBasicAuth(
         continue;
       }
       if (ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') break;
-      if (outerQuote !== null && ch === outerQuote) break;
+      if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) break;
       if (outerQuote === null && (ch === '"' || ch === "'") && isUncapturedEnclosingQuote(text, i, lineEnd, ch, quoteIndex)) {
         break;
+      }
+      if (i >= quoteIndex.scopeEnd) {
+        quoteIndex = buildCurlQuoteIndex(text, i, lineEnd, outerQuote);
       }
       const tokenEnd = scanShellArgEnd(text, i, lineEnd, outerQuote, quoteIndex);
       if (tokenEnd <= i) {
@@ -747,9 +783,13 @@ function visitCurlBasicAuth(
         }
         if (nextVal.valueStart < lineEnd) {
           const valCh = text[nextVal.valueStart]!;
-          if (valCh === ';' || valCh === '|' || valCh === '`' || valCh === '&' || valCh === ')' || (outerQuote !== null && valCh === outerQuote)) {
+          if (valCh === ';' || valCh === '|' || valCh === '`' || valCh === '&' || valCh === ')'
+            || isOuterQuoteTerminator(text, nextVal.valueStart, lineEnd, outerQuote)) {
             i = nextVal.valueStart;
             continue;
+          }
+          if (nextVal.valueStart >= quoteIndex.scopeEnd) {
+            quoteIndex = buildCurlQuoteIndex(text, nextVal.valueStart, lineEnd, outerQuote);
           }
           const valueEnd = scanShellArgEnd(text, nextVal.valueStart, lineEnd, outerQuote, quoteIndex);
           i = valueEnd;

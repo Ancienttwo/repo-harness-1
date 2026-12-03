@@ -526,6 +526,8 @@ describe('notify relay', () => {
           'password: &shared !!str |-\n  demo_secret_yaml3\n  demo_secret_yaml4\nvisible: ok',
           'password: &shared\n  demo_secret_yaml5\nvisible: ok',
           'password: !!str\n  demo_secret_yaml6\nvisible: ok',
+          'password: &shared "demo_secret_yaml8\n  demo_secret_yaml9"\nvisible: ok',
+          "password: !!str 'demo_secret_yaml10\n  demo_secret_yaml11'\nvisible: ok",
           '   Question: password: &shared !!str |-\n  demo_secret_yaml7\n   Recommendation: none',
           '1. [owner_question] issue #101 (parent #3800)\n   Question: PASSWORD="unclosedLine1\nunclosedLine2\n   Recommendation: none\n2. [owner_question] issue #102 (parent #3800)\n   Question: Choose "A" or "B"\n   Recommendation: none',
           'no_auth=true',
@@ -554,6 +556,8 @@ describe('notify relay', () => {
         'Question: Rotate PASSWORD=\nRecommendation: Keep unset.',
         '   Question: password: [REDACTED]\n   Recommendation: none',
         '   Question: PASSWORD =\n  [REDACTED]\n   Recommendation: none',
+        'password: [REDACTED]\nvisible: ok',
+        'password: [REDACTED]\nvisible: ok',
         'password: [REDACTED]\nvisible: ok',
         'password: [REDACTED]\nvisible: ok',
         'password: [REDACTED]\nvisible: ok',
@@ -607,6 +611,10 @@ describe('notify relay', () => {
         ['curl --us\\er alice:demo_secret_kappa https://svc.example/', 'curl --us\\er [REDACTED] https://svc.example/'],
         ['{"cmd": "curl \\"--user\\" \'alice:\'\\"demo_secret_lambda\\""}', '{"cmd": "curl \\"--user\\" [REDACTED]"}'],
         ['{"cmd": "curl --data foo:\\"bar --user alice:demo_secret_mu", "other": "foo:\\"baz"}', '{"cmd": "curl --data foo:\\"bar --user [REDACTED]", "other": "foo:\\"baz"}'],
+        ['curl --data foo:\\"bar --user alice:demo_secret_nu --data baz:\\"qux', 'curl --data foo:\\"bar --user [REDACTED] --data baz:\\"qux'],
+        ['curl --data foo:\\"bar --user alice:demo_secret_xi --header "X-Test: \\"1\\""', 'curl --data foo:\\"bar --user [REDACTED] --header "X-Test: \\"1\\""'],
+        ['Error: missing " before; curl --user "alice:demo_secret_omicron" https://svc.example/', 'Error: missing " before; curl --user [REDACTED] https://svc.example/'],
+        ['Error: missing " before; curl -H "Accept: application/json" --user alice:demo_secret_pi https://svc.example/', 'Error: missing " before; curl -H "Accept: application/json" --user [REDACTED] https://svc.example/'],
       ] as const) {
         expect(containsSecret(curlIn)).toBe(true);
         expect(replaceSecrets(curlIn)).toBe(curlOut);
