@@ -94,7 +94,7 @@ describe('GitHub events Worker', () => {
     expect(run.sent.map((event) => [event.kind, event.data.number])).toEqual([['issue.edited', 21], ['issue.labeled', 22]]);
     for (const event of run.sent) {
       assertBotEvent(event);
-      expect(validateBotEventEnvelope(event)).toMatchObject({ ok: true });
+      expect(await validateBotEventEnvelope(event)).toMatchObject({ ok: true });
     }
   });
 

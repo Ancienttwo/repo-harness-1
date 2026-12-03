@@ -1,4 +1,4 @@
-import { BOT_EVENT_PROTOCOL, assertBotEvent, type BotEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
+import type { BotEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { isRecord } from '../evidence/is-record';
 import { AdvisorSeatError, resolveAdvisorSeat } from './advisor-seat';
 import { advisorTurnState } from './advisor-turn-state';
@@ -51,15 +51,18 @@ const EMPTY_ENTRY_PATTERN = /^(?:none|n\/a|-)$/iu;
 export type ValidatedBotEventEnvelopeV1 = BotEvent;
 
 /**
- * Validate one `repo-harness.bot-event/v1` envelope by delegating to the canonical
- * `assertBotEvent` validator (`assets/herdr/github-events/bot-event.mjs`).
+ * Validate one `repo-harness.bot-event/v1` envelope by lazily delegating to the canonical
+ * `assertBotEvent` validator (`assets/herdr/github-events/bot-event.mjs`) without eagerly
+ * loading peer-runtime assets during core CLI startup.
  */
-export function validateBotEventEnvelope(value: unknown):
+export async function validateBotEventEnvelope(value: unknown): Promise<
   | { readonly ok: true; readonly event: ValidatedBotEventEnvelopeV1 }
-  | { readonly ok: false; readonly field: string } {
+  | { readonly ok: false; readonly field: string }
+> {
   if (!isRecord(value)) return { ok: false, field: 'envelope' };
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return { ok: false, field: 'envelope' };
+  const { assertBotEvent } = await import('../../../assets/herdr/github-events/bot-event.mjs');
   try {
     return { ok: true, event: assertBotEvent(value) };
   } catch (error) {
@@ -193,7 +196,8 @@ export function extractBotIssueEventNumber(
   expectedRepository?: string,
 ): number | null {
   if (!isRecord(event)) return null;
-  if (event.protocol !== BOT_EVENT_PROTOCOL || event.source !== 'github') return null;
+  const expectedProtocol: ValidatedBotEventEnvelopeV1['protocol'] = 'repo-harness.bot-event/v1';
+  if (event.protocol !== expectedProtocol || event.source !== 'github') return null;
   if (typeof event.kind !== 'string' || !BOT_ISSUE_EVENT_KINDS.has(event.kind)) return null;
   if (!isRecord(event.data) || !Number.isSafeInteger(event.data.number) || (event.data.number as number) < 1) return null;
   if (expectedRepository !== undefined) {

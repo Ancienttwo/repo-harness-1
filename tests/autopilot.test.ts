@@ -2326,7 +2326,7 @@ test('advisor-timer wakes <1s from hcEvents with reconnect/fallback, emits capac
   }
 });
 
-test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriority, and validateAdvisorPlan enforce #3833 rules', () => {
+test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriority, and validateAdvisorPlan enforce #3833 rules', async () => {
   const sinceIso = '2026-12-02T10:00:00.500Z';
   const sinceMs = Date.parse(sinceIso);
   expect(diffOpenIssuesSinceTick([], sinceMs)).toEqual({ new_issues: [], changed_issues: [] });
@@ -2378,7 +2378,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     changed_issues: [50, 51, 53, 54],
   });
 
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     repository: 'repo-harness',
@@ -2386,7 +2386,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833, url: 'https://github.com/aimpact-inc/repo-harness/issues/3833' },
   })).toMatchObject({ ok: true });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     repository: 'aimpact-inc/repo-harness',
@@ -2394,7 +2394,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'repository' });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     repository: 'repo-harness',
@@ -2402,7 +2402,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'ts' });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'wrong/v1',
     source: 'github',
     repository: 'repo-harness',
@@ -2410,10 +2410,10 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'protocol' });
-  expect(validateBotEventEnvelope(null)).toEqual({ ok: false, field: 'envelope' });
-  expect(validateBotEventEnvelope([])).toEqual({ ok: false, field: 'envelope' });
-  expect(validateBotEventEnvelope(new Date())).toEqual({ ok: false, field: 'envelope' });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope(null)).toEqual({ ok: false, field: 'envelope' });
+  expect(await validateBotEventEnvelope([])).toEqual({ ok: false, field: 'envelope' });
+  expect(await validateBotEventEnvelope(new Date())).toEqual({ ok: false, field: 'envelope' });
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'webhook',
     repository: 'repo-harness',
@@ -2421,7 +2421,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'source' });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     repository: 'repo-harness',
@@ -2429,7 +2429,7 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ts: '2026-12-02T10:00:00.000Z',
     data: { number: 3833 },
   })).toEqual({ ok: false, field: 'kind' });
-  expect(validateBotEventEnvelope({
+  expect(await validateBotEventEnvelope({
     protocol: 'repo-harness.bot-event/v1',
     source: 'github',
     repository: 'repo-harness',
@@ -3054,7 +3054,7 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
   expect(existsSync(spoolPath)).toBe(false);
 
   // Pre-seed one historical line before subscribing: subscriber must start at EOF and NOT replay stale events.
-  expect(ingestAdvisorTimerBotEvent({
+  expect(await ingestAdvisorTimerBotEvent({
     repo_root: repo,
     payload: {
       protocol: 'repo-harness.bot-event/v1',
@@ -3217,7 +3217,7 @@ test('createAdvisorTimerWatchConfig wires spool subscribe_issue_events, rh board
         sub_issues: { total: 0, completed: 0 },
       },
     ];
-    expect(ingestAdvisorTimerBotEvent({
+    expect(await ingestAdvisorTimerBotEvent({
       repo_root: repo,
       payload: {
         protocol: 'repo-harness.bot-event/v1',
@@ -3639,7 +3639,7 @@ test('createAdvisorTimerWatchConfig and ingestAdvisorTimerBotEvent honor gh upst
   expect(ghCalls).toContainEqual(['repo', 'view', '--json', 'nameWithOwner']);
 
   // Ingest accepts upstream URL and rejects/ignores fork origin URL.
-  expect(ingestAdvisorTimerBotEvent({
+  expect(await ingestAdvisorTimerBotEvent({
     repo_root: forkRepo,
     gh_runner: upstreamGhRunner,
     payload: {
@@ -3652,7 +3652,7 @@ test('createAdvisorTimerWatchConfig and ingestAdvisorTimerBotEvent honor gh upst
     },
   })).toEqual({ ok: true, accepted: true, issue: 3864, kind: 'issue.opened' });
 
-  expect(ingestAdvisorTimerBotEvent({
+  expect(await ingestAdvisorTimerBotEvent({
     repo_root: forkRepo,
     gh_runner: upstreamGhRunner,
     payload: {
@@ -3713,7 +3713,7 @@ test('createAdvisorTimerWatchConfig and ingestAdvisorTimerBotEvent honor gh upst
     advisor_timer_host: advisorTimerHostPorts(),
     gh_runner: failingGhRunner,
   }).repository).toBe('alice/repo-harness');
-  expect(ingestAdvisorTimerBotEvent({
+  expect(await ingestAdvisorTimerBotEvent({
     repo_root: singleOriginRepo,
     gh_runner: failingGhRunner,
     payload: {

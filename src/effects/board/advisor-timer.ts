@@ -203,13 +203,13 @@ function assertSafeSpoolFile(target: string): void {
  * advisor-timer event spool (#3833). Malformed JSON or invalid envelopes fail closed; unrelated
  * event kinds or repositories return `{ ok: true, accepted: false, reason: 'ignored' }` without writing.
  */
-export function ingestAdvisorTimerBotEvent(input: {
+export async function ingestAdvisorTimerBotEvent(input: {
   readonly repo_root: string;
   readonly payload: string | unknown;
   readonly repository?: string;
   readonly gh_bin?: string;
   readonly gh_runner?: (args: readonly string[]) => GhCallResult;
-}): AdvisorTimerBotEventIngestResult {
+}): Promise<AdvisorTimerBotEventIngestResult> {
   let parsed: unknown;
   if (typeof input.payload === 'string') {
     try {
@@ -220,7 +220,7 @@ export function ingestAdvisorTimerBotEvent(input: {
   } else {
     parsed = input.payload;
   }
-  const checked = validateBotEventEnvelope(parsed);
+  const checked = await validateBotEventEnvelope(parsed);
   if (!checked.ok) {
     throw new AdvisorTimerError(`invalid repo-harness.bot-event/v1 envelope: ${checked.field}`);
   }

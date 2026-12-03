@@ -541,11 +541,11 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
   advisorTimer.command('event')
     .description('Validate and append one pushed repo-harness.bot-event/v1 GitHub issue event to the advisor-timer spool (takes --payload and --json)')
     .option('--payload <json>', 'JSON repo-harness.bot-event/v1 payload (defaults to reading stdin)')
-    .action((_options: { payload?: string }, command: Command) => {
+    .action(async (_options: { payload?: string }, command: Command) => {
       const options = command.optsWithGlobals<BoardOptions & { payload?: string }>();
       try {
         const rawPayload = options.payload ?? readFileSync(0, 'utf8');
-        const result = ingestAdvisorTimerBotEvent({ repo_root: process.cwd(), payload: rawPayload });
+        const result = await ingestAdvisorTimerBotEvent({ repo_root: process.cwd(), payload: rawPayload });
         if (options.json === true) process.stdout.write(`${JSON.stringify(result)}\n`);
         else process.stdout.write(result.accepted ? `Accepted ${result.kind} for #${result.issue}.\n` : `Ignored event (${result.reason}).\n`);
       } catch (error) {
