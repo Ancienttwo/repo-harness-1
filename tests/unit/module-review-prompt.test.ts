@@ -10,7 +10,7 @@ import { sha256Hex } from '../../src/core/evidence/sha256';
 import type { JsonValue } from '../../src/core/evidence/types';
 import { canonicalize } from '../../src/core/evidence/canonical-json';
 import { redactMcpText } from '../../src/cli/mcp/redaction';
-import { extractIssueReviewSections, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
+import { extractIssueReviewSections, redactReviewInputText, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
 import { containsSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { MODULE_DOC, MODULE_FLOW, MODULE_ID, MODULE_NODE, fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository, projectionCheckResult } from '../helpers/module-repository';
 
@@ -815,5 +815,19 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     ].join('\n'));
     expect(extracted.Goal).toContain('Top goal.');
     expect(extracted.Acceptance).toBe('- Real item.');
+
+    // Line-wrapped `.netrc` password and linear-time scan over repeated quoted `login` tokens (`O(n)`).
+    const wrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n  wrapped-netrc-secret');
+    expect(wrapped).toBe('machine example.invalid\nlogin example-user\npassword\n  [REDACTED]');
+    expect(wrapped).not.toContain('wrapped-netrc-secret');
+    expect(redactReviewInputText('default settings leave login enabled\npassword field is required')).toBe(
+      'default settings leave login enabled\npassword field is required',
+    );
+    const adversarial = `machine "example.invalid" ${'login "test" '.repeat(500)}note`;
+    const t0 = performance.now();
+    const adversarialOut = redactReviewInputText(adversarial);
+    const elapsedMs = performance.now() - t0;
+    expect(adversarialOut).toBe(adversarial);
+    expect(elapsedMs).toBeLessThan(100);
   });
 });

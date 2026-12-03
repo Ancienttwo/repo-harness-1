@@ -400,15 +400,216 @@ export function extractIssueReviewSections(body: string): Readonly<Record<(typeo
   };
 }
 
-const STANDALONE_NETRC_PASSWORD_LINE = /^([ \t]*(?:default[ \t]+)?password[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)((?:[ \t]+(?:machine|default|login|account|macdef)\b.*)?[ \t]*(?:[ \t]#.*)?)$/u;
-const INLINE_NETRC_PASSWORD_FIELD = /((?:^|[\s`:])(?:(?:machine|login|account)[ \t]+(?!password\b)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)|(?:^|[\n])[ \t]*default)(?:[ \t]+(?:(?:machine|login|account|macdef)[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)|default))*[ \t]+password[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)(?=(?:[ \t]+(?:machine|default|login|account|macdef)\b|[ \t]+#|[ \t]*(?:`|$)))/gu;
+const NETRC_KEYWORDS = new Set(['machine', 'default', 'login', 'account', 'macdef', 'password']);
+const NETRC_DEFAULT_FOLLOWERS = new Set(['login', 'password', 'account', 'machine', 'macdef']);
+const NETRC_ARG_KEYWORDS = new Set(['machine', 'login', 'account', 'macdef']);
 
+function isHorizWs(ch: string): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+function isLineBreak(ch: string): boolean {
+  return ch === '\n' || ch === '\r';
+}
+
+function scanQuotedNetrcToken(text: string, start: number): { readonly end: number; readonly token: string } {
+  const quote = text[start]!;
+  let j = start + 1;
+  while (j < text.length && text[j] !== quote && !isLineBreak(text[j]!)) j++;
+  if (j < text.length && text[j] === quote) j++;
+  return { end: j, token: text.slice(start, j) };
+}
+
+function scanNetrcValueToken(text: string, start: number): { readonly end: number; readonly token: string; readonly quoted: boolean } {
+  const ch = text[start];
+  if (ch === '"' || ch === "'") {
+    const q = scanQuotedNetrcToken(text, start);
+    return { ...q, quoted: true };
+  }
+  let j = start;
+  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== '`') j++;
+  return { end: j, token: text.slice(start, j), quoted: false };
+}
+
+function scanNetrcWordToken(text: string, start: number): { readonly end: number; readonly token: string; readonly quoted: boolean } {
+  const ch = text[start];
+  if (ch === '"' || ch === "'") {
+    const q = scanQuotedNetrcToken(text, start);
+    return { ...q, quoted: true };
+  }
+  if (ch === ':') {
+    return { end: start + 1, token: ':', quoted: false };
+  }
+  let j = start;
+  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== '`' && text[j] !== ':') j++;
+  return { end: j, token: text.slice(start, j), quoted: false };
+}
+
+function skipHorizWhitespace(text: string, start: number): number {
+  let j = start;
+  while (j < text.length && isHorizWs(text[j]!)) j++;
+  return j;
+}
+
+function isStandalonePasswordSuffixValid(text: string, valueEnd: number): boolean {
+  const after = skipHorizWhitespace(text, valueEnd);
+  if (after >= text.length || isLineBreak(text[after]!) || text[after] === '`') return true;
+  if (after === valueEnd) return false;
+  if (text[after] === '#') return true;
+  const next = scanNetrcWordToken(text, after);
+  if (next.quoted || (next.token !== 'login' && next.token !== 'account' && next.token !== 'machine' && next.token !== 'default' && next.token !== 'macdef')) {
+    return false;
+  }
+  const afterKw = skipHorizWhitespace(text, next.end);
+  return afterKw >= text.length || isLineBreak(text[afterKw]!) || afterKw > next.end;
+}
+
+/** Single-pass linear-time (`O(n)`) `.netrc` password redactor avoiding nested regex backtracking. */
 function redactNetrcPasswordFields(text: string): string {
-  return text.split('\n').map((line) => {
-    let redacted = line.replace(STANDALONE_NETRC_PASSWORD_LINE, '$1[REDACTED]$2');
-    redacted = redacted.replace(INLINE_NETRC_PASSWORD_FIELD, '$1[REDACTED]');
-    return redacted;
-  }).join('\n');
+  const redactions: Array<readonly [number, number]> = [];
+  let inStanza = false;
+  let stanzaEndsAtEol = false;
+  let expectValue: 'none' | 'consume' | 'redact' = 'none';
+  let pendingDefault = false;
+  let pendingEntryKeyword = false;
+  let atLineStart = true;
+  let atBacktickStart = false;
+  let afterColon = false;
+  let afterDelimiter = true;
+  let lineHasContent = false;
+
+  const resetAll = () => {
+    inStanza = false;
+    stanzaEndsAtEol = false;
+    expectValue = 'none';
+    pendingDefault = false;
+    pendingEntryKeyword = false;
+  };
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (isLineBreak(ch)) {
+      i += ch === '\r' && text[i + 1] === '\n' ? 2 : 1;
+      if (!lineHasContent || stanzaEndsAtEol) resetAll();
+      atLineStart = true;
+      atBacktickStart = false;
+      afterColon = false;
+      afterDelimiter = true;
+      lineHasContent = false;
+      continue;
+    }
+    if (isHorizWs(ch)) {
+      i = skipHorizWhitespace(text, i);
+      afterDelimiter = true;
+      continue;
+    }
+    if (ch === '`') {
+      while (i < text.length && text[i] === '`') i++;
+      resetAll();
+      atLineStart = false;
+      atBacktickStart = true;
+      afterColon = false;
+      afterDelimiter = true;
+      lineHasContent = true;
+      continue;
+    }
+    if (ch === '#' && afterDelimiter) {
+      while (i < text.length && !isLineBreak(text[i]!)) i++;
+      lineHasContent = true;
+      continue;
+    }
+    if (expectValue !== 'none' || pendingEntryKeyword) {
+      const val = scanNetrcValueToken(text, i);
+      i = val.end;
+      lineHasContent = true;
+      atLineStart = false;
+      atBacktickStart = false;
+      afterColon = false;
+      afterDelimiter = false;
+      if (expectValue === 'redact') {
+        redactions.push([i - val.token.length, i]);
+        expectValue = 'none';
+      } else if (expectValue === 'consume') {
+        expectValue = 'none';
+      } else {
+        pendingEntryKeyword = false;
+        if (!val.quoted && NETRC_KEYWORDS.has(val.token)) {
+          resetAll();
+        } else {
+          inStanza = true;
+        }
+      }
+      continue;
+    }
+    const wasLineStart = atLineStart;
+    const wasLineOrBacktick = atLineStart || atBacktickStart;
+    const wasLineBacktickOrColon = wasLineOrBacktick || afterColon;
+    const wasBoundary = afterDelimiter;
+    const tok = scanNetrcWordToken(text, i);
+    i = tok.end;
+    lineHasContent = true;
+    atLineStart = false;
+    atBacktickStart = false;
+    afterDelimiter = false;
+    if (!tok.quoted && tok.token === ':') {
+      afterColon = true;
+      afterDelimiter = true;
+      continue;
+    }
+    afterColon = false;
+    if (pendingDefault) {
+      pendingDefault = false;
+      if (!tok.quoted && NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
+        inStanza = true;
+        stanzaEndsAtEol = false;
+        expectValue = tok.token === 'password' ? 'redact' : 'consume';
+        continue;
+      }
+    }
+    if (inStanza) {
+      if (!tok.quoted && tok.token === 'password') {
+        expectValue = 'redact';
+        continue;
+      }
+      if (!tok.quoted && NETRC_ARG_KEYWORDS.has(tok.token)) {
+        expectValue = 'consume';
+        continue;
+      }
+      if (!tok.quoted && tok.token === 'default') {
+        continue;
+      }
+      resetAll();
+      continue;
+    }
+    if (!tok.quoted && tok.token === 'machine' && wasBoundary) {
+      inStanza = true;
+      stanzaEndsAtEol = !wasLineBacktickOrColon;
+      expectValue = 'consume';
+    } else if (!tok.quoted && tok.token === 'default' && wasLineOrBacktick) {
+      pendingDefault = true;
+    } else if (!tok.quoted && (tok.token === 'login' || tok.token === 'account') && wasLineOrBacktick) {
+      pendingEntryKeyword = true;
+    } else if (!tok.quoted && tok.token === 'password' && wasLineStart) {
+      const valueStart = skipHorizWhitespace(text, i);
+      if (valueStart > i && valueStart < text.length && !isLineBreak(text[valueStart]!) && text[valueStart] !== '#' && text[valueStart] !== '`') {
+        const val = scanNetrcValueToken(text, valueStart);
+        if (isStandalonePasswordSuffixValid(text, val.end)) {
+          redactions.push([valueStart, val.end]);
+          i = val.end;
+        }
+      }
+    }
+  }
+  if (redactions.length === 0) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of redactions) {
+    parts.push(text.slice(cursor, start), '[REDACTED]');
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
 }
 
 /** Redact credential assignments (including case-insensitive keys such as `demo_secret_*`), `.netrc` password fields, and secret token literals. */
