@@ -20,6 +20,26 @@ const roots: string[] = [];
 function repo(options: Parameters<typeof moduleRepository>[0] = {}): string { const root = moduleRepository(options); roots.push(root); return root; }
 afterEach(() => { roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
 
+// A sample repeats calls over >= 5ms so timer quantization does not skew fast inputs.
+function timedCall(fn: () => void): number {
+  const start = performance.now();
+  let calls = 0;
+  do { fn(); calls++; } while (performance.now() - start < 5);
+  return (performance.now() - start) / calls;
+}
+
+// Load only slows runs down, so compare the fastest sample of each side across >= 3 pairs (up to 3s).
+function lowestScalingRatio(runSmall: () => void, runLarge: () => void): number {
+  const start = performance.now();
+  let fastestSmall = Infinity, fastestLarge = Infinity, ratio = Infinity;
+  for (let pairs = 1; pairs <= 3 || (ratio >= 8 && performance.now() - start < 3000); pairs++) {
+    fastestSmall = Math.min(fastestSmall, timedCall(runSmall));
+    fastestLarge = Math.min(fastestLarge, timedCall(runLarge));
+    ratio = fastestLarge / fastestSmall;
+  }
+  return ratio;
+}
+
 describe('committed module review prompt', () => {
   test('reads schema-valid facts, real flow evidence, section 3 and document metadata deterministically', () => {
     const root = repo();
@@ -351,30 +371,11 @@ test('each formerly quadratic secret rule stays linear from a 64 KiB to a 256 Ki
     const text = row.run + row.sample, redact = row.redact ?? replaceSecrets;
     return { bare: containsSecret(row.run), unchanged: redact(row.run) === row.run, matched: containsSecret(text), replaced: redact(text) };
   };
-  // A sample repeats the calls until it is well above the timer resolution, and returns the time of one call.
-  const timed = (row: ReturnType<typeof makeRows>[number]) => {
-    const start = performance.now();
-    let calls = 0;
-    do { exercise(row); calls++; } while (performance.now() - start < 5);
-    return (performance.now() - start) / calls;
-  };
-  // Load only adds time, so the fastest sample of each size is the closest to the true time. A pair of samples repeats at least 3 times,
-  // then until the ratio is under the bound or three seconds have passed.
-  const lowestRatio = (timeSmall: () => number, timeMedium: () => number) => {
-    const start = performance.now();
-    let fastestSmall = Infinity, fastestMedium = Infinity, ratio = Infinity;
-    for (let pairs = 1; pairs <= 3 || (ratio >= 8 && performance.now() - start < 3000); pairs++) {
-      fastestSmall = Math.min(fastestSmall, timeSmall());
-      fastestMedium = Math.min(fastestMedium, timeMedium());
-      ratio = fastestMedium / fastestSmall;
-    }
-    return ratio;
-  };
   // A linear rule takes 4 times as long on 4 times the text; a quadratic rule takes 16 times. Load on the runner scales both sizes alike.
   // The pair stays far below 384 KiB: past a size that depends on the row (384 to 1024 KiB) the regex engine changes mode and the time steps up about 8 times, with no change in order.
   const small = makeRows(64 * 1024), medium = makeRows(256 * 1024);
   makeRows(1024 * 1024).forEach((row, index) => {
-    expect(lowestRatio(() => timed(small[index]!), () => timed(medium[index]!))).toBeLessThan(8);
+    expect(lowestScalingRatio(() => exercise(small[index]!), () => exercise(medium[index]!))).toBeLessThan(8);
     const result = exercise(row);
     expect(result.bare).toBe(false);
     expect(result.unchanged).toBe(true);
@@ -1857,31 +1858,33 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(sections.Do).toBe('- Do item.');
     expect(sections.Acceptance).toBe('- Fast extraction item.');
 
-    // PRRT_kwDORrcbFc6_bZtg (F5): deeply nested block containers and 2000-line staircases stay bounded and keep sections verbatim.
-    for (const [label, prefix, budgetMs] of [
-      ['nested list markers (- )', '- '.repeat(8000), 500],
-      ['nested blockquotes (> )', '> '.repeat(8000), 500],
-      ['200-level indented staircase', Array.from({ length: 200 }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n'), 500],
-      ['2000-line staircase (- a\\n  - b)', '- a\n  - b\n'.repeat(1000), 1000],
+    // PRRT_kwDORrcbFc6_bZtg (F5): deeply nested block containers and 2000-line staircases scale linearly and keep sections verbatim.
+    const heavyIssueBody = (prefix: string) => [
+      prefix,
+      '',
+      '## Goal',
+      'Exact goal text.',
+      '',
+      '## Do',
+      '- Exact do text.',
+      '',
+      '## Acceptance',
+      '- Exact acceptance text.',
+      '',
+      '## Out of scope',
+      '- Exact out of scope text.',
+    ].join('\n');
+    const staircase = (levels: number) => Array.from({ length: levels }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n');
+    for (const [label, smallPrefix, largePrefix] of [
+      ['nested list markers (- )', '- '.repeat(2000), '- '.repeat(8000)],
+      ['nested blockquotes (> )', '> '.repeat(2000), '> '.repeat(8000)],
+      ['indented staircase', staircase(100), staircase(200)],
+      ['alternating nested list (- a\\n  - b)', '- a\n  - b\n'.repeat(250), '- a\n  - b\n'.repeat(1000)],
     ] as const) {
-      const heavyBody = [
-        prefix,
-        '',
-        '## Goal',
-        'Exact goal text.',
-        '',
-        '## Do',
-        '- Exact do text.',
-        '',
-        '## Acceptance',
-        '- Exact acceptance text.',
-        '',
-        '## Out of scope',
-        '- Exact out of scope text.',
-      ].join('\n');
-      const tStart = performance.now();
-      const heavySections = extractIssueReviewSections(heavyBody);
-      expect(performance.now() - tStart, label).toBeLessThan(budgetMs);
+      const smallBody = heavyIssueBody(smallPrefix);
+      const largeBody = heavyIssueBody(largePrefix);
+      expect(lowestScalingRatio(() => extractIssueReviewSections(smallBody), () => extractIssueReviewSections(largeBody)), label).toBeLessThan(8);
+      const heavySections = extractIssueReviewSections(largeBody);
       expect(heavySections.Goal, label).toBe('Exact goal text.');
       expect(heavySections.Do, label).toBe('- Exact do text.');
       expect(heavySections.Acceptance, label).toBe('- Exact acceptance text.');
@@ -1917,5 +1920,39 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(nestedSections.Goal).toBe('Top-level 3-space ATX goal.');
     expect(nestedSections.Do).toBe('- Top-level Setext do.');
     expect(nestedSections.Acceptance).toBeNull();
+
+    // Flattening nested list continuations must never fabricate top-level Setext headings or flush sections early.
+    const noFalseSetextFlush = [
+      '## Goal',
+      'Goal start.',
+      '',
+      '- a',
+      '  - b',
+      '  ## Fake',
+      '---',
+      'After nested fake heading.',
+      '',
+      '  - a',
+      '---',
+      'Goal end.',
+      '',
+      '## Acceptance',
+      '- Real acceptance.',
+    ].join('\n');
+    const flushChecked = extractIssueReviewSections(noFalseSetextFlush);
+    expect(flushChecked.Goal).toBe([
+      'Goal start.',
+      '',
+      '- a',
+      '  - b',
+      '  ## Fake',
+      '---',
+      'After nested fake heading.',
+      '',
+      '  - a',
+      '---',
+      'Goal end.',
+    ].join('\n'));
+    expect(flushChecked.Acceptance).toBe('- Real acceptance.');
   });
 });

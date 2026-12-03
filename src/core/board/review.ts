@@ -384,6 +384,7 @@ const MAX_ISSUE_SECTION_INDENT_COLS = 4;
 function boundIssueSectionBlockNesting(normalized: string): string {
   const out: string[] = [];
   let changed = false;
+  let inList = false;
   let lineStart = 0;
   while (lineStart <= normalized.length) {
     const nl = normalized.indexOf('\n', lineStart);
@@ -395,10 +396,13 @@ function boundIssueSectionBlockNesting(normalized: string): string {
       contentStart++;
     }
     let cut = -1;
-    if (indentCols >= MAX_ISSUE_SECTION_INDENT_COLS && contentStart < lineEnd) {
+    if (contentStart >= lineEnd) {
+      inList = false;
+    } else if (indentCols >= MAX_ISSUE_SECTION_INDENT_COLS) {
       cut = contentStart;
     } else {
       let markers = 0;
+      let firstWasList = false;
       let pos = lineStart;
       while (pos < lineEnd && markers < MAX_ISSUE_SECTION_CONTAINER_DEPTH) {
         let spaces = 0;
@@ -407,6 +411,7 @@ function boundIssueSectionBlockNesting(normalized: string): string {
         if (cur >= lineEnd) break;
         const ch = normalized[cur]!;
         let afterMarker = -1;
+        let isListMarker = false;
         if (ch === '>') {
           const after = cur + 1;
           afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
@@ -414,6 +419,7 @@ function boundIssueSectionBlockNesting(normalized: string): string {
           const after = cur + 1;
           if (after >= lineEnd || normalized[after] === ' ' || normalized[after] === '\t') {
             afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
+            isListMarker = true;
           }
         } else if (ch >= '0' && ch <= '9') {
           let dEnd = cur;
@@ -422,15 +428,22 @@ function boundIssueSectionBlockNesting(normalized: string): string {
             const after = dEnd + 1;
             if (after >= lineEnd || normalized[after] === ' ' || normalized[after] === '\t') {
               afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
+              isListMarker = true;
             }
           }
         }
         if (afterMarker === -1) break;
+        if (markers === 0) firstWasList = isListMarker;
         markers++;
         pos = afterMarker;
       }
-      if (markers >= MAX_ISSUE_SECTION_CONTAINER_DEPTH && pos < lineEnd) {
+      if (inList && indentCols >= 2 && firstWasList) {
+        cut = contentStart;
+      } else if (markers >= MAX_ISSUE_SECTION_CONTAINER_DEPTH && pos < lineEnd) {
         cut = pos;
+      }
+      if (indentCols < 2) {
+        inList = firstWasList;
       }
     }
     if (cut !== -1) {
