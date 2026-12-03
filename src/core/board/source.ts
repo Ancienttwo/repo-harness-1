@@ -14,7 +14,9 @@ import { GITHUB_NAME_PATTERN, GITHUB_OWNER_PATTERN } from './github-repository';
 import { commentId, field, type BoardCommentPageV1, type BoardCommentV1 } from './protocol-comments';
 import {
   blockedBy,
+  blockedByEntries,
   comments,
+  connectionNodes,
   count,
   fail,
   int,
@@ -282,18 +284,29 @@ export function decodePullRequestsRead(data: unknown, numbers: readonly number[]
   });
 }
 
-/** One open issue of the parent list read, with its sub-issue counts. */
-export interface BoardOpenIssueReadV1 {
+/** One open issue of the parent list read, with its creation/update times, body/labels, optional parent issue number, and sub-issue counts. */
+export interface BoardOpenIssueSummaryV1 {
   readonly number: number;
   readonly title: string;
   readonly url: string;
+  readonly created_at: string;
   readonly updated_at: string;
+  readonly body?: string;
+  readonly labels?: readonly string[];
+  readonly parent_number?: number | null;
   readonly sub_issues: { readonly total: number; readonly completed: number };
 }
 
 export interface BoardOpenIssuesReadV1 {
   readonly repository: { readonly database_id: number; readonly name_with_owner: string };
-  readonly issues: readonly BoardOpenIssueReadV1[];
+  readonly issues: readonly BoardOpenIssueSummaryV1[];
+}
+
+function normalizeOpenIssueLabels(rawLabels: unknown, label: string): readonly string[] | undefined {
+  if (rawLabels === undefined) return undefined;
+  const names = nodes(rawLabels, `${label}.labels`, 'hasNextPage').map((entry, index) =>
+    str(obj(entry, `${label}.labels[${index}]`).name, `${label}.labels[${index}].name`));
+  return Object.freeze([...new Set(names)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
 }
 
 /**
@@ -316,16 +329,169 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
       const label = `page ${at} issues[${index}]`;
       const node = obj(entry, label);
       const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
+      const body = node.body === undefined ? undefined : str(node.body, `${label}.body`);
+      const labels = normalizeOpenIssueLabels(node.labels, label);
+      const parentNumber = node.parent === undefined
+        ? undefined
+        : node.parent === null
+          ? null
+          : int(obj(node.parent, `${label}.parent`).number, `${label}.parent.number`);
       return Object.freeze({
         number: int(node.number, `${label}.number`),
         title: str(node.title, `${label}.title`),
         url: str(node.url, `${label}.url`),
+        created_at: time(node.createdAt, `${label}.createdAt`),
         updated_at: time(node.updatedAt, `${label}.updatedAt`),
+        ...(body === undefined ? {} : { body }),
+        ...(labels === undefined ? {} : { labels }),
+        ...(parentNumber === undefined ? {} : { parent_number: parentNumber }),
         sub_issues: Object.freeze({ total: count(summary.total, `${label}.subIssuesSummary.total`), completed: count(summary.completed, `${label}.subIssuesSummary.completed`) }),
       });
     });
   });
   return Object.freeze({ repository: Object.freeze(repository!), issues: Object.freeze(issues) });
+}
+
+export interface BoardStandaloneIssueMetadataV1 {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly state: 'open' | 'closed';
+  readonly labels: readonly string[];
+  readonly blocked_by: readonly BoardIssueDependencyV1[];
+  readonly labels_truncated: boolean;
+  readonly blocked_by_truncated: boolean;
+}
+
+export interface BoardStandaloneOpenIssuesMetadataPageV1 {
+  readonly repository: string;
+  readonly has_next_page: boolean;
+  readonly end_cursor: string | null;
+  readonly candidates: readonly BoardStandaloneIssueMetadataV1[];
+}
+
+export interface BoardStandaloneCandidateDetailV1 {
+  readonly number: number;
+  readonly comments: BoardCommentPageV1;
+  readonly open_pr_bodies: readonly string[];
+  readonly timeline_truncated: boolean;
+}
+
+function decodeOpenCrossReferencedPrBodies(
+  timelineNode: unknown,
+  label: string,
+  expectedRepository: string,
+): { readonly open_pr_bodies: readonly string[]; readonly timeline_truncated: boolean } {
+  const timelineConn = connectionNodes(timelineNode, `${label}.timelineItems`, 'hasPreviousPage', true);
+  const openPrBodies: string[] = [];
+  for (const item of timelineConn.items) {
+    if (item === null) continue;
+    const source = (item as Json).source as Json | undefined;
+    if (source == null) continue;
+    const pr = obj(source, `${label}.timelineItems.source`);
+    if (str(pr.__typename, `${label}.timelineItems.source.__typename`) !== 'PullRequest') continue;
+    if (pr.state === 'CLOSED' || pr.state === 'MERGED') continue;
+    if (pr.state !== 'OPEN') fail(`${label}.timelineItems.source has an invalid pull request state`);
+    const prRepo = str(obj(pr.repository, `${label}.pullRequest.repository`).nameWithOwner, `${label}.pullRequest.repository.nameWithOwner`);
+    if (prRepo.toLowerCase() === expectedRepository.toLowerCase()) openPrBodies.push(str(pr.body, `${label}.pullRequest.body`));
+  }
+  return Object.freeze({
+    open_pr_bodies: Object.freeze(openPrBodies),
+    timeline_truncated: timelineConn.truncated,
+  });
+}
+
+function decodeStandaloneNodeMetadata(
+  node: Json,
+  label: string,
+  repository: string,
+): BoardStandaloneIssueMetadataV1 | null {
+  if (node.parent !== null) {
+    int(obj(node.parent, `${label}.parent`).number, `${label}.parent.number`);
+    return null;
+  }
+  const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
+  if (count(summary.total, `${label}.subIssuesSummary.total`) > 0) return null;
+  const labelsConn = connectionNodes(node.labels, `${label}.labels`, 'hasNextPage', true);
+  const blockedByConn = connectionNodes(node.blockedBy, `${label}.blockedBy`, 'hasNextPage', true);
+  return Object.freeze({
+    number: int(node.number, `${label}.number`),
+    title: str(node.title, `${label}.title`),
+    url: str(node.url, `${label}.url`),
+    state: issueState(node.state, `${label}.state`),
+    labels: Object.freeze(labelsConn.items.map((rawLabel, labelIndex) => str(obj(rawLabel, `${label}.labels[${labelIndex}]`).name, `${label}.labels[${labelIndex}].name`))),
+    blocked_by: blockedByEntries(blockedByConn.items, `${label}.blockedBy`, repository),
+    labels_truncated: labelsConn.truncated,
+    blocked_by_truncated: blockedByConn.truncated,
+  });
+}
+
+function decodeStandaloneIssuesConnection(data: unknown, expectedRepository: string): {
+  readonly repository: string;
+  readonly has_next_page: boolean;
+  readonly end_cursor: string | null;
+  readonly raw_nodes: readonly unknown[];
+} {
+  const repo = obj(obj(data, 'standalone open issues data').repository, 'repository');
+  const repository = str(repo.nameWithOwner, 'repository.nameWithOwner');
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    fail(`repository is ${repository}, expected ${expectedRepository}`);
+  }
+  const connection = obj(repo.issues, 'repository.issues');
+  const pageInfo = obj(connection.pageInfo, 'repository.issues.pageInfo');
+  if (typeof pageInfo.hasNextPage !== 'boolean') fail('repository.issues.pageInfo.hasNextPage is not a boolean');
+  let endCursor: string | null = null;
+  if (pageInfo.hasNextPage) {
+    if (typeof pageInfo.endCursor !== 'string' || pageInfo.endCursor === '') fail('repository.issues.pageInfo.endCursor is not a cursor');
+    endCursor = pageInfo.endCursor;
+  }
+  return {
+    repository,
+    has_next_page: pageInfo.hasNextPage,
+    end_cursor: endCursor,
+    raw_nodes: nodes(connection, 'repository.issues', null),
+  };
+}
+
+/** Decode one lightweight GraphQL metadata page of open non-parent standalone issue candidates (`advisor-timer` Stage 1). */
+export function decodeStandaloneOpenIssuesMetadataPage(data: unknown, expectedRepository: string): BoardStandaloneOpenIssuesMetadataPageV1 {
+  const { repository, has_next_page, end_cursor, raw_nodes } = decodeStandaloneIssuesConnection(data, expectedRepository);
+  const candidates: BoardStandaloneIssueMetadataV1[] = [];
+  raw_nodes.forEach((entry, index) => {
+    const label = `repository.issues[${index}]`;
+    const meta = decodeStandaloneNodeMetadata(obj(entry, label), label, repository);
+    if (meta !== null) candidates.push(meta);
+  });
+  return Object.freeze({
+    repository,
+    has_next_page,
+    end_cursor,
+    candidates: Object.freeze(candidates),
+  });
+}
+
+/** Decode one bounded per-candidate GraphQL comment + cross-referenced PR link read (`advisor-timer` Stage 3). */
+export function decodeStandaloneCandidateDetail(
+  data: unknown,
+  expectedRepository: string,
+  expectedNumber: number,
+): BoardStandaloneCandidateDetailV1 {
+  const repo = obj(obj(data, 'standalone candidate detail data').repository, 'repository');
+  const repository = str(repo.nameWithOwner, 'repository.nameWithOwner');
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    fail(`repository is ${repository}, expected ${expectedRepository}`);
+  }
+  const label = `repository.issue(#${expectedNumber})`;
+  const node = obj(repo.issue, label);
+  const issueNumber = int(node.number, `${label}.number`);
+  if (issueNumber !== expectedNumber) fail(`${label}.number is ${issueNumber}, expected ${expectedNumber}`);
+  const timeline = decodeOpenCrossReferencedPrBodies(node.timelineItems, label, repository);
+  return Object.freeze({
+    number: issueNumber,
+    comments: comments(node.comments, `${label}.comments`),
+    open_pr_bodies: timeline.open_pr_bodies,
+    timeline_truncated: timeline.timeline_truncated,
+  });
 }
 
 const REFS = /(?<![A-Za-z0-9_])refs?\s*:?\s*#([1-9][0-9]*)/giu;
@@ -443,6 +609,7 @@ export interface AdvisorPlanCommentFieldsV1 {
   readonly merge_strategy: string;
   readonly source_verified: string;
   readonly supersedes: string | null;
+  readonly unavailable_scopes?: readonly string[];
   readonly block: AdvisorPlanBlockV1;
 }
 
@@ -455,6 +622,7 @@ export interface AdvisorPlanCommentV1 {
   readonly merge_strategy: string;
   readonly source_verified: string;
   readonly supersedes: string | null;
+  readonly unavailable_scopes?: readonly string[];
   readonly block: AdvisorPlanBlockV1;
 }
 
@@ -516,6 +684,7 @@ export function decodeAdvisorPlanBlock(commentBody: string): AdvisorPlanBlockV1 
 }
 
 export function renderAdvisorPlanComment(fields: AdvisorPlanCommentFieldsV1): string {
+  const unavailableScopes = fields.unavailable_scopes?.map(scope => scope.trim()).filter(Boolean) ?? [];
   return [
     ADVISOR_PLAN_HEADER,
     `Baseline: ${fields.baseline}`,
@@ -524,6 +693,7 @@ export function renderAdvisorPlanComment(fields: AdvisorPlanCommentFieldsV1): st
     `Merge strategy: ${fields.merge_strategy}`,
     `Source verified: ${fields.source_verified}`,
     ...(fields.supersedes === null ? [] : [`Supersedes: ${fields.supersedes}`]),
+    ...(unavailableScopes.length === 0 ? [] : [`Unavailable scopes: ${unavailableScopes.join(', ')}`]),
     '', '```json', JSON.stringify(fields.block), '```',
   ].join('\n');
 }
@@ -537,6 +707,7 @@ export function parseAdvisorPlanComment(comment: BoardCommentV1): AdvisorPlanCom
   const mergeStrategy = field(comment.body, 'Merge strategy');
   const sourceVerified = field(comment.body, 'Source verified');
   const rawSupersedes = field(comment.body, 'Supersedes');
+  const rawUnavailableScopes = field(comment.body, 'Unavailable scopes');
   if (
     baseline === null || !PROTOCOL_BASELINE.test(baseline)
     || summary === null || summary === ''
@@ -548,6 +719,10 @@ export function parseAdvisorPlanComment(comment: BoardCommentV1): AdvisorPlanCom
   }
   const supersedes = rawSupersedes === null ? null : commentId(rawSupersedes);
   if (rawSupersedes !== null && supersedes === null) return null;
+  const unavailableScopes = rawUnavailableScopes === null
+    ? []
+    : rawUnavailableScopes.split(',').map(scope => scope.trim()).filter(Boolean);
+  if (rawUnavailableScopes !== null && unavailableScopes.length === 0) return null;
   try {
     const block = decodeAdvisorPlanBlock(comment.body);
     return Object.freeze({
@@ -559,6 +734,7 @@ export function parseAdvisorPlanComment(comment: BoardCommentV1): AdvisorPlanCom
       merge_strategy: mergeStrategy,
       source_verified: sourceVerified,
       supersedes,
+      ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: Object.freeze(unavailableScopes) }),
       block,
     });
   } catch (error) {

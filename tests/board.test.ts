@@ -2131,7 +2131,7 @@ test('parent list: one paginated issue read and one hc list give the open parent
   // open parent, because the recorded seat terminals name it.
   const pages = JSON.parse(fixture('open-issues.graphql.json'));
   const repository = pages[0].data.repository;
-  repository.issues.nodes.push({ number: 1474, title: 'herdr-core 迁移：退役 classic herdr CLI（G37）', url: 'https://github.com/Ancienttwo/repo-harness/issues/1474', updatedAt: '2026-11-02T23:00:00Z', subIssuesSummary: { total: 9, completed: 2 } });
+  repository.issues.nodes.push({ number: 1474, title: 'herdr-core 迁移：退役 classic herdr CLI（G37）', url: 'https://github.com/Ancienttwo/repo-harness/issues/1474', createdAt: '2026-11-02T22:00:00Z', updatedAt: '2026-11-02T23:00:00Z', subIssuesSummary: { total: 9, completed: 2 } });
   const calls: (readonly string[])[] = [];
   const answer = (value: unknown) => (args: readonly string[]): GhAnswer => { calls.push(args); return { status: 0, stdout: JSON.stringify(value) }; };
   const list = replayParents(answer(pages));
@@ -2144,8 +2144,88 @@ test('parent list: one paginated issue read and one hc list give the open parent
     gh_runner: (args) => { withRepoCalls.push(args); return { status: 0, stdout: JSON.stringify(pages) }; },
     host: boardHostPorts({ env: { PATH: '/bin:/usr/bin', FIXTURES } }),
   });
-  expect(withRepo).toEqual({ repository_id: repository.databaseId, parents: list });
+  expect(withRepo.repository_id).toBe(repository.databaseId);
+  expect(withRepo.parents).toEqual(list);
+  expect(withRepo.open_issues).toHaveLength(repository.issues.nodes.length);
+  expect(withRepo.open_issues?.find(issue => issue.number === 1474)).toEqual({
+    number: 1474,
+    title: 'herdr-core 迁移：退役 classic herdr CLI（G37）',
+    url: 'https://github.com/Ancienttwo/repo-harness/issues/1474',
+    created_at: '2026-11-02T22:00:00Z',
+    updated_at: '2026-11-02T23:00:00Z',
+    sub_issues: { total: 9, completed: 2 },
+  });
   expect(withRepoCalls).toHaveLength(1);
+  // Present body and labels in OPEN_ISSUES_QUERY decode to body and sorted unique labels, and fail closed when labels truncate.
+  const enrichedPages = JSON.parse(fixture('open-issues.graphql.json'));
+  const enrichedNode = enrichedPages[0].data.repository.issues.nodes[0];
+  enrichedNode.body = 'Issue specification v2';
+  enrichedNode.labels = { pageInfo: { hasNextPage: false }, nodes: [{ name: 'P1' }, { name: 'bug' }, { name: 'P1' }] };
+  enrichedNode.parent = { number: 1651 };
+  const siblingNode = enrichedPages[0].data.repository.issues.nodes[1];
+  siblingNode.parent = null;
+  const withRichRepo = collectBoardParentsWithRepository({
+    repo_root: withRepoRoot,
+    now: () => REPLAY_NOW,
+    gh_runner: () => ({ status: 0, stdout: JSON.stringify(enrichedPages) }),
+    host: boardHostPorts({ env: { PATH: '/bin:/usr/bin', FIXTURES } }),
+  });
+  expect(withRichRepo.open_issues?.find(issue => issue.number === enrichedNode.number)).toMatchObject({
+    number: enrichedNode.number,
+    body: 'Issue specification v2',
+    labels: ['P1', 'bug'],
+    parent_number: 1651,
+  });
+  expect(withRichRepo.open_issues?.find(issue => issue.number === siblingNode.number)?.parent_number).toBeNull();
+
+  const truncatedLabelsPages = JSON.parse(fixture('open-issues.graphql.json'));
+  truncatedLabelsPages[0].data.repository.issues.nodes[0].labels = { pageInfo: { hasNextPage: true }, nodes: [{ name: 'P1' }] };
+  expect(() => collectBoardParentsWithRepository({
+    repo_root: withRepoRoot,
+    now: () => REPLAY_NOW,
+    gh_runner: () => ({ status: 0, stdout: JSON.stringify(truncatedLabelsPages) }),
+    host: boardHostPorts({ env: { PATH: '/bin:/usr/bin', FIXTURES } }),
+  })).toThrow(BoardSourceError);
+
+  // Large --slurp payload (>2 MiB across 40 open issues x 52 KB bodies) via stdout file redirect avoids spawnSync ENOBUFS (#3833).
+  const largeBody = 'L'.repeat(52 * 1024);
+  const largeNodes = Array.from({ length: 40 }, (_, index) => ({
+    number: 5000 + index,
+    title: `Large issue #${5000 + index}`,
+    body: largeBody,
+    url: `https://github.com/Ancienttwo/repo-harness/issues/${5000 + index}`,
+    createdAt: '2026-11-02T22:00:00Z',
+    updatedAt: '2026-11-02T23:00:00Z',
+    labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:medium' }] },
+    subIssuesSummary: { total: 0, completed: 0 },
+  }));
+  const largePayloadPath = join(withRepoRoot, 'large-open-issues.json');
+  writeFileSync(largePayloadPath, JSON.stringify([{
+    data: {
+      repository: {
+        databaseId: repository.databaseId,
+        nameWithOwner: repository.nameWithOwner,
+        issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: largeNodes },
+      },
+    },
+  }]));
+  const largeGhBin = join(withRepoRoot, 'fake-large-gh');
+  writeFileSync(largeGhBin, `#!${process.execPath}\nimport { readFileSync } from 'node:fs';\nprocess.stdout.write(readFileSync(${JSON.stringify(largePayloadPath)}, 'utf8'));\n`, { mode: 0o755 });
+  const prevGhBin = process.env.REPO_HARNESS_GH_BIN;
+  process.env.REPO_HARNESS_GH_BIN = largeGhBin;
+  try {
+    const largeRead = collectBoardParentsWithRepository({
+      repo_root: withRepoRoot,
+      now: () => REPLAY_NOW,
+      host: boardHostPorts({ env: { PATH: '/bin:/usr/bin', FIXTURES } }),
+    });
+    expect(largeRead.open_issues).toHaveLength(40);
+    expect(largeRead.open_issues?.[39]?.body).toHaveLength(52 * 1024);
+    expect(largeRead.open_issues?.[39]?.labels).toEqual(['tier:medium']);
+  } finally {
+    if (prevGhBin === undefined) delete process.env.REPO_HARNESS_GH_BIN;
+    else process.env.REPO_HARNESS_GH_BIN = prevGhBin;
+  }
   expect('repository_id' in list).toBe(false);
   // The operator-web fixture is this list.
   expect(list).toEqual(decodeBoardParents(boardParentsFixture));

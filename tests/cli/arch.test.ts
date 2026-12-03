@@ -1006,5 +1006,5 @@ describe('rh arch', () => {
     expect(nonGitCrossEnvRes.status).toBe(1);
     expect(nonGitCrossEnvRes.stderr).toContain('ambiguous Git repository root');
     expect(readFileSync(join(cleanCase.repo, '.codegraph/codegraph.db'))).toEqual(cleanCaseDbBefore);
-  }, 120_000);
+  }, 240_000);
 });

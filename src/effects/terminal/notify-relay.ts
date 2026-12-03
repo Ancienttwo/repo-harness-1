@@ -216,7 +216,11 @@ function toJsonValue(value: unknown): JsonValue {
  * structural fields (`sha`, `repository`, short enum IDs, exact GitHub permalinks on `url`); all free-text
  * fields (`question`, `recommendation`, `default_action`, `text`, `message`, etc.) take full redaction.
  */
-function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly string[]): Record<string, unknown> {
+function redactNotifyData(
+  data: Record<string, unknown>,
+  knownSecrets: readonly string[],
+  redactText: (raw: string) => string = raw => redactNotifyText(raw, knownSecrets),
+): Record<string, unknown> {
   const walk = (value: JsonValue, path: readonly string[]): JsonValue => {
     if (typeof value === 'string') {
       const key = path[path.length - 1];
@@ -228,7 +232,7 @@ function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly 
       if (isTypedNotifyEntropyExemptLeaf(key, value)) {
         return scrubResidualSecrets(redactSecretValue(value, knownSecrets, { entropyExempt: true }));
       }
-      return redactNotifyText(value, knownSecrets);
+      return redactText(value);
     }
     if (Array.isArray(value)) return value.map((item, index) => walk(item, [...path, String(index)]));
     if (value !== null && typeof value === 'object') {
@@ -356,8 +360,16 @@ export async function postNotifyEventDetailed(
     return Object.freeze({ status: 'not_configured', succeeded_channels: Object.freeze([]), failed_channels: Object.freeze([]) });
   }
   const knownSecrets = notifyKnownSecrets(env, config);
-  const safeData = redactNotifyData(event.data, knownSecrets);
-  const safeText = redactNotifyText(event.text, knownSecrets);
+  const redactedTextCache = new Map<string, string>();
+  const redactTextCached = (raw: string): string => {
+    const cached = redactedTextCache.get(raw);
+    if (cached !== undefined) return cached;
+    const redacted = redactNotifyText(raw, knownSecrets);
+    if (redactedTextCache.size < 64) redactedTextCache.set(raw, redacted);
+    return redacted;
+  };
+  const safeData = redactNotifyData(event.data, knownSecrets, redactTextCached);
+  const safeText = redactTextCached(event.text);
   let envelope: unknown;
   try {
     envelope = botEvent({ source: 'herdr', repository: event.repository, kind: event.kind, ts: new Date().toISOString(), data: safeData });

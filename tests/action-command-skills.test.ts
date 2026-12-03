@@ -677,4 +677,39 @@ describe("repo-harness action command skills", () => {
     expect(skill).toContain("rh board advisor-timer start");
     expect(skill).toContain("Never call `rh publication merge`");
   });
+
+  test("advisor, orchestrator, and events references enforce #3833 tick intake, advisor-plan priority, and plan completeness", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const advisor = flat(readFileSync(join(SKILLS_ROOT, "repo-harness-issue-flow", "references", "advisor.md"), "utf-8"));
+    const orchestrator = flat(readFileSync(join(SKILLS_ROOT, "repo-harness-issue-flow", "references", "orchestrator.md"), "utf-8"));
+    const events = flat(readFileSync(join(SKILLS_ROOT, "repo-harness-issue-flow", "references", "events.md"), "utf-8"));
+
+    expect(events).toContain("issue.edited");
+    expect(events).toContain("issue.labeled");
+    expect(events).toContain("rh board advisor-timer event --repo");
+
+    expect(advisor).toContain("issue.opened");
+    expect(advisor).toContain("issue.edited");
+    expect(advisor).toContain("issue.labeled");
+    expect(advisor).toContain("rh board advisor-timer event");
+    expect(advisor).toContain("15-minute fallback open-issue");
+    expect(advisor).toContain("Status-only plans are forbidden");
+    expect(advisor).toContain("for EVERY open issue why it cannot start");
+    expect(advisor).toContain("`#3819` owner inbox");
+    expect(advisor).toContain("#3823");
+    expect(advisor).toContain("never pause them for the owner");
+
+    expect(orchestrator).toContain("`[rh-notice] advisor-plan`: **P1** when `Ready to dispatch` is non-empty and busy workers < target");
+    expect(orchestrator).toContain("`rh board dispatch` for the listed units in that same turn");
+    expect(orchestrator).toContain("**P3** otherwise");
+    expect(orchestrator).toContain("Never hold non-I1/I2/deployment standalone issues for the owner");
+    expect(orchestrator).toContain("rh board advisor-timer event");
+    expect(orchestrator).toContain("--issues <n>");
+    expect(orchestrator).toContain("exact open-member list of a partially closed bundle");
+    expect(orchestrator).toContain("honors an `advisor-plan`'s `ready_to_dispatch` order only when the active coordinator `plan` carries `Adopts: <advisor-plan URL>`");
+    expect(orchestrator).toContain('\"adopts\": \"<advisor-plan URL>\"');
+    expect(advisor).toContain("optional `adopts`: `<advisor-plan URL>`");
+    const templates = flat(readFileSync(join(SKILLS_ROOT, "repo-harness-issue-flow", "references", "templates.md"), "utf-8"));
+    expect(templates).toContain("Adopts: <advisor-plan URL>");
+  });
 });

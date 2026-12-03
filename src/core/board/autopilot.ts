@@ -113,7 +113,13 @@ export interface AutopilotStatusDocumentV1 {
 }
 
 export type AdvisorParentsAuthorityV1 =
-  | { readonly status: 'observed'; readonly repository: string; readonly parents: readonly number[] }
+  | {
+      readonly status: 'observed';
+      readonly repository: string;
+      readonly parents: readonly number[];
+      readonly new_issues?: readonly number[];
+      readonly changed_issues?: readonly number[];
+    }
   | { readonly status: 'unavailable'; readonly reason: string };
 
 export type AutopilotQuotaAuthorityV1 =
@@ -283,18 +289,20 @@ export function advisorTickCadenceMinutes(state: AutopilotStateV1): number {
   return isAutopilotEnabled(state) ? state.cadence_minutes : DEFAULT_ADVISOR_OFF_CADENCE_MINUTES;
 }
 
+/** Epoch-ms timestamp of the newest stamped or confirmed advisor tick, or null when none has been recorded/sent yet. */
+export function lastAdvisorTickAtMs(state: AutopilotStateV1, lastSentAtMs: number | null = null): number | null {
+  const stampedMs = state.last_advisor_tick_at === null ? null : Date.parse(state.last_advisor_tick_at);
+  if (stampedMs === null) return lastSentAtMs;
+  return lastSentAtMs === null ? stampedMs : Math.max(stampedMs, lastSentAtMs);
+}
+
 /** Next epoch-ms instant when the advisor tick becomes due (0 when no tick has been stamped or sent yet). */
 export function nextAdvisorTickAtMs(
   state: AutopilotStateV1,
   lastSentAtMs: number | null = null,
   intervalMs = advisorTickCadenceMinutes(state) * 60_000,
 ): number {
-  const stampedMs = state.last_advisor_tick_at === null ? null : Date.parse(state.last_advisor_tick_at);
-  const lastMs = stampedMs === null
-    ? lastSentAtMs
-    : lastSentAtMs === null
-      ? stampedMs
-      : Math.max(stampedMs, lastSentAtMs);
+  const lastMs = lastAdvisorTickAtMs(state, lastSentAtMs);
   if (lastMs === null) return 0;
   return lastMs + intervalMs;
 }
@@ -311,9 +319,10 @@ export function formatBoardWorkerCapacity(capacity: BoardWorkerCapacityV1): stri
 
 /**
  * Single-line timer trigger sent to the label-resolved live advisor terminal.
- * Names the repository and open parents (or "none"), requires the four plan parts with GitHub Board as
- * the single source of truth (typed comments on the active parent or owning issue, zero local plan files),
- * routes non-I1/I2/deployment standalone issues into the workshop pool via orch-adv dual sign-off,
+ * Names the repository, open parents (or "none"), and any new/changed open issues since the last tick,
+ * forbids status-only plans when dispatchable work exists (requiring an explicit dispatch order and
+ * per-issue blockers for every open issue when free slots go unused), routes non-I1/I2/deployment
+ * standalone issues into workshop intake + #3823 bundling in the same tick via orch-adv dual sign-off,
  * sends pointer-only `[rh-notice] advisor-plan <repository id> <comment-url>` to the live orchestrator
  * after the `advisor.md` §1 target check, and emits auto-pilot targets and council limits only while auto-pilot is on.
  */
@@ -321,24 +330,35 @@ export function formatAdvisorTimerTickMessage(input: {
   readonly repository_id: number;
   readonly repository: string;
   readonly parents: readonly number[];
+  readonly new_issues?: readonly number[];
+  readonly changed_issues?: readonly number[];
   readonly now: Date;
   readonly state: AutopilotStateV1;
 }): string {
   assertValidDate(input.now, 'now', failAutopilot);
-  const openParents = input.parents.length === 0 ? 'none' : input.parents.map(num => `#${num}`).join(', ');
+  const formatRefs = (issues: readonly number[] | undefined): string | null =>
+    issues === undefined || issues.length === 0 ? null : issues.map(num => `#${num}`).join(', ');
+  const openParents = formatRefs(input.parents) ?? 'none';
+  const newIssues = formatRefs(input.new_issues);
+  const changedIssues = formatRefs(input.changed_issues);
+  const deltaSegment = [
+    newIssues === null ? null : `new=${newIssues}`,
+    changedIssues === null ? null : `changed=${changedIssues}`,
+  ].filter(Boolean).join(' ');
+  const deltaPart = deltaSegment === '' ? '' : ` ${deltaSegment}`;
   const enabled = isAutopilotEnabled(input.state);
   const cadence = advisorTickCadenceMinutes(input.state);
   const header = enabled
-    ? `[rh-autopilot] tick repository=${input.repository} (${input.repository_id}) parents=${openParents} cadence=${cadence}m target_workers=${input.state.target_parallel_workers} target_ci=${input.state.target_parallel_ci}: `
-    : `[rh-advisor-timer] tick repository=${input.repository} (${input.repository_id}) parents=${openParents} cadence=${cadence}m: `;
-  const body = `Read open issues (batch parents and standalone open issues), open PRs, CI/review state, \`rh quota\`, read-only archctx refactor recommendations, and parked items. `
-    + `Prepare a dispatch plan (a status report alone is not a result) with four parts: `
-    + `(1) Ready to dispatch: issue, seat from the route line, tier, file scope and conflict check, and batch or standalone intake status (route non-I1/I2/deployment open standalone issues into the workshop pool via orch-adv dual sign-off); `
+    ? `[rh-autopilot] tick repository=${input.repository} (${input.repository_id}) parents=${openParents}${deltaPart} cadence=${cadence}m target_workers=${input.state.target_parallel_workers} target_ci=${input.state.target_parallel_ci}: `
+    : `[rh-advisor-timer] tick repository=${input.repository} (${input.repository_id}) parents=${openParents}${deltaPart} cadence=${cadence}m: `;
+  const body = `Read open issues (batch parents and standalone open issues, including any new/changed issues above), open PRs, CI/review state, \`rh quota\`, read-only archctx refactor recommendations, and parked items. `
+    + `Prepare a dispatch plan (status-only plans are forbidden whenever any dispatchable work exists; the plan must carry an explicit dispatch order) with four parts: `
+    + `(1) Ready to dispatch: explicit dispatch order with issue/unit, seat from the route line, tier, file scope and conflict check, and batch or standalone intake status (route non-I1/I2/deployment open standalone issues into workshop intake + #3823 bundling in this same tick via orch-adv dual sign-off so the orchestrator signs off decision + triage-apply and dispatches in the same turn, never pause them for owner sign-off); `
     + `(2) Blocked: each item and its reason; `
     + `(3) Ready to review or merge; `
     + `(4) Needs the owner (I1 credentials, I2 irreversible deletion, or production deployment only). `
     + `GitHub Board is the single source of truth: post or update the dispatch plan and triage proposals as typed comments on the active parent or owning issue (write no local plan file), then resolve the live orchestrator by labels (\`hc ls --label repo-harness.repository=${input.repository_id} --label repo-harness.seat=orchestrator\`), run the target check of \`advisor.md\` §1 first (send nothing when it fails), and send pointer-only \`[rh-notice] advisor-plan ${input.repository_id} <comment-url>\`. `
-    + `If nothing can start, still post the board comment with the reason for each blocked item and send its pointer notice (subject to the target check). `;
+    + `If nothing can start while free slots exist and Ready to dispatch is empty, still post the board comment listing for EVERY open issue why it cannot start and send its pointer notice (subject to the target check). `;
   const tail = enabled
     ? `Soft target: up to ${input.state.target_parallel_workers} parallel workers and ${input.state.target_parallel_ci} CI runs when disjoint ready issues exist; no synthetic issues; council default max ${input.state.council_max_members_default} member(s).`
     : `Auto-pilot is off: this plan starts no unattended dispatch or merge, and work in an approved batch follows the normal dispatch rule.`;
@@ -401,6 +421,8 @@ export function planAdvisorTimerTick(input: {
     repository_id: input.repository_id,
     repository: input.parents.repository,
     parents: input.parents.parents,
+    ...(input.parents.new_issues !== undefined ? { new_issues: input.parents.new_issues } : {}),
+    ...(input.parents.changed_issues !== undefined ? { changed_issues: input.parents.changed_issues } : {}),
     now: input.now,
     terminals: input.terminals,
     advisor_in_reset: input.advisor_in_reset,

@@ -154,7 +154,7 @@ after each claim or status change.
   Without named slots, one plan unit (one issue, or a bundle of issues of
   one module and write scope declared in the plan block `merge_order`) is
   one writer, under one bundle claim (`rh board dispatch`, or
-  `--issues <a>,<b>,<c>` for one declared unit).
+  `--issues <n>` / `--issues <a>,<b>,<c>` for one declared unit).
 - **PR dependencies** are base branches. A PR that needs another PR's
   unmerged code sets its base to that PR's branch. A PR to issue link is
   `Closes #<issue>` or `Refs #<issue>` in the PR body.

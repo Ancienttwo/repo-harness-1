@@ -43,9 +43,24 @@ export function time(value: unknown, label: string): string {
   return value;
 }
 
-export function nodes(connection: unknown, label: string, more: 'hasNextPage' | 'hasPreviousPage' | null): unknown[] {
+export function connectionNodes(
+  connection: unknown,
+  label: string,
+  more: 'hasNextPage' | 'hasPreviousPage',
+  allowTruncated = false,
+): { readonly items: unknown[]; readonly truncated: boolean } {
   const value = obj(connection, label);
-  if (more !== null && obj(value.pageInfo, `${label}.pageInfo`)[more] !== false) fail(`${label} has more pages than one read returns`);
+  const pageInfo = obj(value.pageInfo, `${label}.pageInfo`);
+  const hasMore = pageInfo[more];
+  if (!allowTruncated && hasMore !== false) fail(`${label} has more pages than one read returns`);
+  if (typeof hasMore !== 'boolean') fail(`${label}.pageInfo.${more} is not a boolean`);
+  if (!Array.isArray(value.nodes)) fail(`${label}.nodes is not an array`);
+  return { items: value.nodes, truncated: hasMore };
+}
+
+export function nodes(connection: unknown, label: string, more: 'hasNextPage' | 'hasPreviousPage' | null): unknown[] {
+  if (more !== null) return connectionNodes(connection, label, more, false).items;
+  const value = obj(connection, label);
   if (!Array.isArray(value.nodes)) fail(`${label}.nodes is not an array`);
   return value.nodes;
 }
@@ -102,8 +117,8 @@ export function repositoryName(value: unknown, label: string): string {
   return name;
 }
 
-export function blockedBy(connection: unknown, label: string, repository: string): readonly BoardIssueDependencyV1[] {
-  return Object.freeze(nodes(connection, label, 'hasNextPage').map((edge, at) => {
+export function blockedByEntries(items: readonly unknown[], label: string, repository: string): readonly BoardIssueDependencyV1[] {
+  return Object.freeze(items.map((edge, at) => {
     const blocker = obj(edge, `${label}[${at}]`);
     const target = blocker.repository === undefined ? repository : repositoryName(blocker.repository, `${label}[${at}].repository`);
     return Object.freeze({
@@ -111,4 +126,8 @@ export function blockedBy(connection: unknown, label: string, repository: string
       ...(target.toLowerCase() === repository.toLowerCase() ? {} : { repository: target }),
     });
   }));
+}
+
+export function blockedBy(connection: unknown, label: string, repository: string): readonly BoardIssueDependencyV1[] {
+  return blockedByEntries(nodes(connection, label, 'hasNextPage'), label, repository);
 }

@@ -1554,7 +1554,7 @@ describe('human-channel immediate push gating and urgent producers', () => {
     const prevExit = process.exitCode;
     try {
       const boardProgram = new Command().name('rh');
-      boardProgram.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts(), undefined, undefined, notify));
+      boardProgram.addCommand(buildBoardCommand(boardHostPorts(), attentionHostPorts(), advisorTimerHostPorts(), undefined, undefined, undefined, notify));
       process.exitCode = 0;
       await boardProgram.parseAsync(['board', '--parent', '3800', 'merge', '--pr', '401'], { from: 'user' });
       expect(process.exitCode).toBe(5);

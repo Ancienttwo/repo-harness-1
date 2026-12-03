@@ -597,6 +597,7 @@ export function buildProgram(): Command {
     advisorTimerHostPorts({ startTimeoutMs: ADVISOR_TIMER_START_TIMEOUT_MS }),
     undefined,
     undefined,
+    undefined,
     peerRuntimeNotify,
   ));
   program.addCommand(buildFleetCommand());
