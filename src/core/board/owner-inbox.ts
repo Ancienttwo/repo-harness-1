@@ -1119,13 +1119,10 @@ function filesTouchI1OrI2(files: readonly string[] | null | undefined): boolean 
   return pathHighHits(files).some(hit => I1_I2_HIGH_SIGNALS.has(hit.signal));
 }
 
-function prFilesTouchI1OrI2(
-  files: readonly string[] | null | undefined,
-  touchesCredentials = false,
-): boolean {
+function prFilesTouchI1OrI2(files: readonly string[] | null | undefined): boolean {
   if (files == null) return false;
   return filesTouchI1OrI2(files)
-    || autopilotParkRequirements(files, touchesCredentials).some(park => park.category === 'high_security_uncertain');
+    || autopilotParkRequirements(files, false).some(park => park.category === 'high_security_uncertain');
 }
 
 function holdParkCategories(
@@ -1133,7 +1130,7 @@ function holdParkCategories(
   issueNumbers?: readonly number[],
 ): AutopilotParkCategory[] {
   if (hold == null || hold.status !== 'held') return [];
-  const targetSet = issueNumbers !== undefined && issueNumbers.length > 0 ? new Set(issueNumbers) : null;
+  const targetSet = issueNumbers !== undefined ? new Set(issueNumbers) : null;
   const categories: AutopilotParkCategory[] = [];
   for (const record of hold.holds) {
     if (record.park === undefined) continue;
@@ -1148,6 +1145,7 @@ export function findingTouchesI1OrI2(board: BoardV1, finding: Pick<BoardFindingV
   const issueSet = new Set(finding.issues);
   const prSet = new Set(finding.pull_requests);
   const itemsByNumber = new Map(board.items.map(item => [item.number, item] as const));
+  const linkedIssueNumbers = new Set(issueSet);
   for (const item of board.items) {
     if (!issueSet.has(item.number)) continue;
     if (hasCredentialLabel(item.labels)) return true;
@@ -1157,17 +1155,18 @@ export function findingTouchesI1OrI2(board: BoardV1, finding: Pick<BoardFindingV
     const linked = prSet.has(pr.number)
       || (pr.state === 'open' && [...pr.closes, ...pr.refs].some(number => issueSet.has(number)));
     if (!linked) continue;
+    for (const number of pr.closes) linkedIssueNumbers.add(number);
+    for (const number of pr.refs) linkedIssueNumbers.add(number);
     if (pr.autopilot_merge?.required_park?.category === 'high_security_uncertain') return true;
     if (holdParkCategories(pr.merge_hold).includes('high_security_uncertain')) return true;
     const prLinkedItems = [...pr.closes, ...pr.refs]
       .map(number => itemsByNumber.get(number))
       .filter((item): item is BoardItemV1 => item !== undefined);
-    const touchesCredentials = prLinkedItems.some(item => hasCredentialLabel(item.labels));
-    if (touchesCredentials) return true;
+    if (prLinkedItems.some(item => hasCredentialLabel(item.labels))) return true;
     if (prLinkedItems.some(item => holdParkCategories(item.merge_hold).includes('high_security_uncertain'))) return true;
-    if (prFilesTouchI1OrI2(pr.files, touchesCredentials)) return true;
+    if (prFilesTouchI1OrI2(pr.files)) return true;
   }
-  return false;
+  return holdParkCategories(board.merge_hold, [...linkedIssueNumbers]).includes('high_security_uncertain');
 }
 
 /** Build the dotted `attention.finding` notify event payload for an urgent new attention finding. */
@@ -1249,7 +1248,7 @@ export function classifyBoardBlockedContext(input: {
   const touchesCredentials = hasCredentialLabel(input.pr_labels) || hasCredentialLabel(input.issue_labels);
   const touchesI1OrI2 = touchesCredentials
     || categories.has('high_security_uncertain')
-    || prFilesTouchI1OrI2(input.pr_files, touchesCredentials);
+    || prFilesTouchI1OrI2(input.pr_files);
   const ownerParkCategory = PARK_CATEGORY_PRECEDENCE.find(category => categories.has(category)) ?? null;
   if (ownerParkCategory === null && !touchesI1OrI2) return null;
   return Object.freeze({

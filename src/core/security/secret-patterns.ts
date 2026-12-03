@@ -55,11 +55,15 @@ export const SECRET_TOKEN_PATTERNS = [
 const SECRET_ASSIGNMENT_CORE = '(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS|DATABASE_?URL|POSTGRES_?URL|MONGODB_?URI|REDIS_?URL)';
 const SECRET_ASSIGNMENT_EXTENDED_CORE = '(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS|DATABASE[_-]?URL|POSTGRES[_-]?URL|MONGODB[_-]?URI|REDIS[_-]?URL|AUTHORIZATION)';
 const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?<!\\w)((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)\\s*[:=][ \\t]*`, 'g');
-const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+$`, 'i');
+const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?:(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+|_AUTH)$`, 'i');
 export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|``|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
 const YAML_BLOCK_SCALAR_HEADER = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 const SIBLING_KEY_LINE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_-]*:[ \t]+|[A-Z_][A-Z0-9_]*=)/;
-const CURL_COMMAND_START = /\bcurl(?=[ \t])/gi;
+const DIGEST_FIELD_PREFIX = /^   (?:Question|Recommendation|Default): /;
+const DIGEST_STRUCTURAL_LINE = /^(?:   (?:Question|Recommendation|Default|Deadline|URL): |[1-9][0-9]*\. \[(?:high_security_uncertain|deployment_request|owner_question|blocking_hold|release_set_go)\] (?:parent|issue|PR) #[1-9][0-9]* \(parent #[1-9][0-9]*\)$|Reply in one message in the orchestrator or advisor pane\.)/;
+const CURL_COMMAND_START = /(?<![A-Za-z0-9_-])curl(?=[ \t])/gi;
+const CURL_NOARG_SHORT_FLAG_CHAR = /[46#BfgGiIjJklLMnNOpqRsSvVZ]/;
+const CURL_VALUE_LONG_FLAGS = ['--user', '--proxy-user', '--oauth2-bearer'] as const;
 
 export interface RedactSecretAssignmentsOptions {
   readonly caseInsensitiveKeys?: boolean;
@@ -73,31 +77,45 @@ export function isSecretFieldName(key: string): boolean {
   return SECRET_FIELD_NAME_PATTERN.test(key);
 }
 
+const ASSIGNMENT_HEADER_CACHE = new Map<string, RegExp>();
+
 function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): RegExp {
   const caseInsensitive = options.caseInsensitiveKeys === true;
   const allowQuoted = options.allowQuotedKeys === true;
   if (!caseInsensitive && !allowQuoted) {
     return new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
   }
+  const cacheKey = `${caseInsensitive ? 'i' : 'c'}:${allowQuoted ? 'q' : 'b'}`;
+  const cached = ASSIGNMENT_HEADER_CACHE.get(cacheKey);
+  if (cached !== undefined) {
+    return new RegExp(cached.source, cached.flags);
+  }
   const core = caseInsensitive ? SECRET_ASSIGNMENT_EXTENDED_CORE : SECRET_ASSIGNMENT_CORE;
   const keyClass = caseInsensitive ? '[A-Za-z0-9_-]' : '[A-Z0-9_]';
-  const bare = `(?=${keyClass}*${core})${keyClass}+`;
+  const matchedBare = `(?=${keyClass}*${core})${keyClass}+`;
+  const bare = caseInsensitive ? `(?:${matchedBare}|_AUTH)` : matchedBare;
   // Negative lookbehind prevents rescanning inside long runs of key characters (such as `'-'.repeat(65536)`,
   // `'a'.repeat(65536)`, or `'_'.repeat(65536)`) while allowing bare keys right after punctuation/backticks
   // (for example `.npmrc` `//registry.npmjs.org/:_authToken=...` or inline `` `_authToken=...` ``).
   const keyBoundary = caseInsensitive ? '(?<![A-Za-z0-9_-])' : '(?<!\\w)';
   const labelTarget = caseInsensitive
-    ? `(?:${bare}|(?:API|ACCESS|SECRET|AUTH|PRIVATE)[ \\t]+KEY|(?:DATABASE|POSTGRES|REDIS)[ \\t]+URL|MONGODB[ \\t]+URI)`
+    ? `(?:${bare}|(?:API|ACCESS|SECRET|AUTH|PRIVATE)[ \\t]+KEY|PASS[ \\t]+PHRASE|(?:DATABASE|POSTGRES|REDIS)[ \\t]+URL|MONGODB[ \\t]+URI)`
     : bare;
   const bareAssign = `${keyBoundary}${allowQuoted ? labelTarget : bare}\\s*[:=]`;
+  let compiled: RegExp;
   if (!allowQuoted) {
-    return new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+    compiled = new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  } else {
+    const labelPrefix = '(?:[A-Za-z0-9_-]+[ \\t]+){0,3}';
+    // Avoid re-entering wrapper runs (`~~~...`, `***...`, `"""...`, `` ```... ``) at every character.
+    const wrapperBoundary = `${keyBoundary}(?<![*~_\`"'])`;
+    const emphasisAfterColon = `${wrapperBoundary}[*~_]{1,6}${labelPrefix}${labelTarget}[:=][*~_]{1,6}(?=[ \\t\\r\\n"'\`]|$)`;
+    const backtickAfterColon = `${wrapperBoundary}[*~_]{0,4}\`${labelPrefix}${labelTarget}[:=]\`[*~_]{0,4}(?=[ \\t\\r\\n"'\`]|$)`;
+    const wrappedBeforeColon = `${wrapperBoundary}[*\`~_"']{1,8}${labelPrefix}${labelTarget}[*\`~_"']{0,8}\\s*[:=]`;
+    compiled = new RegExp(`(?:${emphasisAfterColon}|${backtickAfterColon}|${wrappedBeforeColon}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   }
-  const labelPrefix = '(?:[A-Za-z0-9_-]+[ \\t]+){0,3}';
-  const emphasisAfterColon = `${keyBoundary}[*~_]{1,6}${labelPrefix}${labelTarget}[:=][*~_]{1,6}(?=[ \\t\\r\\n"'\`]|$)`;
-  const backtickAfterColon = `${keyBoundary}[*~_]{0,4}\`${labelPrefix}${labelTarget}[:=]\`[*~_]{0,4}(?=[ \\t\\r\\n"'\`]|$)`;
-  const wrappedBeforeColon = `${keyBoundary}[*\`~_"']{1,8}${labelPrefix}${labelTarget}[*\`~_"']{0,8}\\s*[:=]`;
-  return new RegExp(`(?:${emphasisAfterColon}|${backtickAfterColon}|${wrappedBeforeColon}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  ASSIGNMENT_HEADER_CACHE.set(cacheKey, compiled);
+  return new RegExp(compiled.source, compiled.flags);
 }
 
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number, notificationProse = false): number {
@@ -178,12 +196,37 @@ function lineIndentWidth(text: string, lineStart: number, lineEnd: number): numb
   return i - lineStart;
 }
 
-function scanYamlBlockScalarEnd(text: string, headerLineStart: number, headerLineEnd: number): number {
-  const headerIndent = lineIndentWidth(text, headerLineStart, headerLineEnd);
+function isDigestBoundaryLine(text: string, lineStart: number, lineEnd: number): boolean {
+  return DIGEST_STRUCTURAL_LINE.test(text.slice(lineStart, lineEnd));
+}
+
+function headerIndentWidth(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  notificationProse: boolean,
+): number {
+  if (notificationProse) {
+    const prefix = DIGEST_FIELD_PREFIX.exec(text.slice(lineStart, lineEnd));
+    if (prefix !== null) {
+      return lineIndentWidth(text, lineStart + prefix[0].length, lineEnd);
+    }
+  }
+  return lineIndentWidth(text, lineStart, lineEnd);
+}
+
+function scanYamlBlockScalarEnd(
+  text: string,
+  headerLineStart: number,
+  headerLineEnd: number,
+  notificationProse: boolean,
+): number {
+  const headerIndent = headerIndentWidth(text, headerLineStart, headerLineEnd, notificationProse);
   let pos = nextLineStartAt(text, headerLineEnd);
   let lastContentEnd = headerLineEnd;
   while (pos < text.length) {
     const end = lineEndAt(text, pos);
+    if (notificationProse && isDigestBoundaryLine(text, pos, end)) break;
     const indent = lineIndentWidth(text, pos, end);
     if (pos + indent === end) {
       pos = nextLineStartAt(text, end);
@@ -214,6 +257,104 @@ function setUnclosedQuoteFrom(state: QuoteScanState, quote: '"' | "'" | '`', pos
   else state.unclosedBacktickFrom = Math.min(state.unclosedBacktickFrom, pos);
 }
 
+function scanNextLineContinuation(
+  text: string,
+  start: number,
+  lineEnd: number,
+  matchIndex: number,
+  quoteState?: QuoteScanState,
+): { readonly start: number; readonly end: number; readonly value: string } {
+  if (lineEnd >= text.length) return { start, end: start, value: '' };
+  const nextStart = nextLineStartAt(text, lineEnd);
+  if (nextStart >= text.length) return { start, end: start, value: '' };
+  const nextEnd = lineEndAt(text, nextStart);
+  if (isDigestBoundaryLine(text, nextStart, nextEnd)) return { start, end: start, value: '' };
+  const headerIndent = headerIndentWidth(text, lineStartAt(text, matchIndex), lineEnd, true);
+  const nextIndent = lineIndentWidth(text, nextStart, nextEnd);
+  const nextContentStart = nextStart + nextIndent;
+  if (nextContentStart >= nextEnd) return { start, end: start, value: '' };
+  const nextTrimmed = text.slice(nextContentStart, nextEnd);
+  if (nextIndent <= headerIndent && SIBLING_KEY_LINE_PATTERN.test(nextTrimmed)) {
+    return { start, end: start, value: '' };
+  }
+  const firstLine = scanAssignmentValue(text, nextContentStart, nextEnd, nextStart, true, quoteState);
+  const firstChar = text[firstLine.start];
+  const closedQuoteOnNextLine = (firstChar === '"' || firstChar === "'" || firstChar === '`')
+    && firstLine.value.length >= 2
+    && firstLine.value[firstLine.value.length - 1] === firstChar;
+  if (
+    firstLine.end > nextEnd
+    || closedQuoteOnNextLine
+    || ABSENT_ASSIGNMENT_VALUE.test(firstLine.value)
+    || nextIndent <= headerIndent
+  ) {
+    return firstLine;
+  }
+  let end = firstLine.end;
+  let pos = nextLineStartAt(text, nextEnd);
+  while (pos < text.length) {
+    const curEnd = lineEndAt(text, pos);
+    if (isDigestBoundaryLine(text, pos, curEnd)) break;
+    const curIndent = lineIndentWidth(text, pos, curEnd);
+    if (pos + curIndent === curEnd || curIndent <= headerIndent) break;
+    if (curIndent <= nextIndent && SIBLING_KEY_LINE_PATTERN.test(text.slice(pos + curIndent, curEnd))) break;
+    end = curEnd;
+    pos = nextLineStartAt(text, curEnd);
+  }
+  return end === firstLine.end ? firstLine : { start: firstLine.start, end, value: text.slice(firstLine.start, end) };
+}
+
+function scanQuotedAssignment(
+  text: string,
+  start: number,
+  lineEnd: number,
+  notificationProse: boolean,
+  quoteState?: QuoteScanState,
+): { readonly start: number; readonly end: number; readonly value: string } {
+  const quote = text[start] as '"' | "'" | '`';
+  const searchLimit = notificationProse
+    ? (quoteState !== undefined && start >= getUnclosedQuoteFrom(quoteState, quote) ? lineEnd : text.length)
+    : lineEnd;
+  let closeIndex = -1;
+  let stoppedAtDigestBoundary = -1;
+  for (let i = start + 1; i < searchLimit; i += 1) {
+    const ch = text[i]!;
+    if (ch === '\\' && i + 1 < searchLimit && text[i + 1] !== '\n' && text[i + 1] !== '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      closeIndex = i;
+      break;
+    }
+    if (notificationProse && (ch === '\n' || ch === '\r')) {
+      const nextStart = ch === '\r' && text[i + 1] === '\n' ? i + 2 : i + 1;
+      const nextEnd = lineEndAt(text, nextStart);
+      if (isDigestBoundaryLine(text, nextStart, nextEnd)) {
+        stoppedAtDigestBoundary = i;
+        break;
+      }
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+    }
+  }
+  if (closeIndex === -1) {
+    const fallbackEnd = stoppedAtDigestBoundary !== -1 ? stoppedAtDigestBoundary : lineEnd;
+    if (notificationProse && stoppedAtDigestBoundary === -1 && searchLimit === text.length && quoteState !== undefined) {
+      setUnclosedQuoteFrom(quoteState, quote, start + 1);
+    }
+    let end = fallbackEnd;
+    while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
+    return { start, end, value: text.slice(start, end) };
+  }
+  const afterQuote = closeIndex + 1;
+  const closeLineEnd = closeIndex < lineEnd ? lineEnd : lineEndAt(text, afterQuote);
+  if (isQuotedValueBoundary(text, afterQuote, closeLineEnd, notificationProse)) {
+    return { start, end: afterQuote, value: text.slice(start, afterQuote) };
+  }
+  const end = scanUnquotedAssignmentEnd(text, afterQuote, closeLineEnd, notificationProse);
+  return { start, end, value: text.slice(start, end) };
+}
+
 /**
  * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
  * In default mode, distinguishes unescaped whitespace-preceded `#` comments from literal or escaped `#`
@@ -229,19 +370,8 @@ function scanAssignmentValue(
   quoteState?: QuoteScanState,
 ): { readonly start: number; readonly end: number; readonly value: string } {
   if (start >= lineEnd) {
-    if (!notificationProse || lineEnd >= text.length) return { start, end: start, value: '' };
-    const nextStart = nextLineStartAt(text, lineEnd);
-    if (nextStart >= text.length) return { start, end: start, value: '' };
-    const nextEnd = lineEndAt(text, nextStart);
-    const nextIndent = lineIndentWidth(text, nextStart, nextEnd);
-    const nextContentStart = nextStart + nextIndent;
-    if (nextContentStart >= nextEnd) return { start, end: start, value: '' };
-    const headerIndent = lineIndentWidth(text, lineStartAt(text, matchIndex), lineEnd);
-    const nextTrimmed = text.slice(nextContentStart, nextEnd);
-    if (nextIndent <= headerIndent && SIBLING_KEY_LINE_PATTERN.test(nextTrimmed)) {
-      return { start, end: start, value: '' };
-    }
-    return scanAssignmentValue(text, nextContentStart, nextEnd, nextStart, notificationProse, quoteState);
+    if (!notificationProse) return { start, end: start, value: '' };
+    return scanNextLineContinuation(text, start, lineEnd, matchIndex, quoteState);
   }
   const first = text[start];
   if (!notificationProse && first === '#' && start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) {
@@ -250,42 +380,14 @@ function scanAssignmentValue(
   if (notificationProse && (first === '|' || first === '>')) {
     const restOfLine = text.slice(start, lineEnd);
     if (YAML_BLOCK_SCALAR_HEADER.test(restOfLine)) {
-      const blockEnd = scanYamlBlockScalarEnd(text, lineStartAt(text, matchIndex), lineEnd);
+      const blockEnd = scanYamlBlockScalarEnd(text, lineStartAt(text, matchIndex), lineEnd, notificationProse);
       if (blockEnd > lineEnd) {
         return { start, end: blockEnd, value: text.slice(start, blockEnd) };
       }
     }
   }
   if (first === '"' || first === "'" || first === '`') {
-    const searchLimit = notificationProse
-      ? (quoteState !== undefined && start >= getUnclosedQuoteFrom(quoteState, first) ? lineEnd : text.length)
-      : lineEnd;
-    let closeIndex = -1;
-    for (let i = start + 1; i < searchLimit; i += 1) {
-      if (text[i] === '\\' && i + 1 < searchLimit) {
-        i += 1;
-        continue;
-      }
-      if (text[i] === first) {
-        closeIndex = i;
-        break;
-      }
-    }
-    if (closeIndex === -1) {
-      if (notificationProse && searchLimit === text.length && quoteState !== undefined) {
-        setUnclosedQuoteFrom(quoteState, first, start + 1);
-      }
-      let end = lineEnd;
-      while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
-      return { start, end, value: text.slice(start, end) };
-    }
-    const afterQuote = closeIndex + 1;
-    const closeLineEnd = closeIndex < lineEnd ? lineEnd : lineEndAt(text, afterQuote);
-    if (isQuotedValueBoundary(text, afterQuote, closeLineEnd, notificationProse)) {
-      return { start, end: afterQuote, value: text.slice(start, afterQuote) };
-    }
-    const end = scanUnquotedAssignmentEnd(text, afterQuote, closeLineEnd, notificationProse);
-    return { start, end, value: text.slice(start, end) };
+    return scanQuotedAssignment(text, start, lineEnd, notificationProse, quoteState);
   }
   const end = scanUnquotedAssignmentEnd(text, start, lineEnd, notificationProse);
   return { start, end, value: text.slice(start, end) };
@@ -300,8 +402,8 @@ function lineEndAt(text: string, from: number): number {
 }
 
 function scanShellArgEnd(text: string, start: number, lineEnd: number): number {
-  let quote: '"' | "'" | null = null;
-  let i = start;
+  const quote: '"' | "'" | null = text[start] === '"' || text[start] === "'" ? (text[start] as '"' | "'") : null;
+  let i = quote !== null ? start + 1 : start;
   while (i < lineEnd) {
     const ch = text[i]!;
     if (ch === '\\' && i + 1 < lineEnd) {
@@ -309,21 +411,63 @@ function scanShellArgEnd(text: string, start: number, lineEnd: number): number {
       continue;
     }
     if (quote !== null) {
-      if (ch === quote) quote = null;
       i += 1;
+      if (ch === quote) break;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      i += 1;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '`' || (ch === '&' && text[i + 1] === '&')) {
+    if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')' || ch === '"' || ch === "'") {
       break;
     }
     i += 1;
   }
   return i;
+}
+
+function advanceCurlValueStart(
+  text: string,
+  pos: number,
+  lineEnd: number,
+): { readonly valueStart: number; readonly lineEnd: number } {
+  let cur = pos;
+  let curLineEnd = lineEnd;
+  while (true) {
+    while (cur < curLineEnd && (text[cur] === ' ' || text[cur] === '\t')) cur += 1;
+    if (cur + 1 === curLineEnd && text[cur] === '\\' && curLineEnd < text.length) {
+      cur = nextLineStartAt(text, curLineEnd);
+      curLineEnd = lineEndAt(text, cur);
+      continue;
+    }
+    return { valueStart: cur, lineEnd: curLineEnd };
+  }
+}
+
+function matchCurlAuthFlag(
+  text: string,
+  pos: number,
+  lineEnd: number,
+): { readonly valueStart: number; readonly lineEnd: number } | null {
+  for (const flag of CURL_VALUE_LONG_FLAGS) {
+    if (text.startsWith(`${flag}=`, pos)) {
+      return { valueStart: pos + flag.length + 1, lineEnd };
+    }
+    if (text.startsWith(flag, pos) && pos + flag.length < lineEnd && (text[pos + flag.length] === ' ' || text[pos + flag.length] === '\t')) {
+      return advanceCurlValueStart(text, pos + flag.length, lineEnd);
+    }
+  }
+  if (text[pos] !== '-' || pos + 1 >= lineEnd || text[pos + 1] === '-') return null;
+  let k = pos + 1;
+  while (k < lineEnd && CURL_NOARG_SHORT_FLAG_CHAR.test(text[k]!)) k += 1;
+  if (k >= lineEnd || (text[k] !== 'u' && text[k] !== 'U')) return null;
+  const nextPos = k + 1;
+  if (nextPos >= lineEnd) return null;
+  const nextCh = text[nextPos]!;
+  if (nextCh === ' ' || nextCh === '\t') {
+    return advanceCurlValueStart(text, nextPos, lineEnd);
+  }
+  if (nextCh !== ';' && nextCh !== '|' && nextCh !== '`' && nextCh !== '&' && nextCh !== ')') {
+    return { valueStart: nextPos, lineEnd };
+  }
+  return null;
 }
 
 function visitCurlBasicAuth(
@@ -345,39 +489,19 @@ function visitCurlBasicAuth(
         lineEnd = lineEndAt(text, i);
         continue;
       }
-      if (ch === ';' || ch === '|' || ch === '`' || (ch === '&' && text[i + 1] === '&')) break;
-      let valueStart = -1;
-      for (const flag of ['--user', '--proxy-user'] as const) {
-        if (text.startsWith(`${flag}=`, i)) {
-          valueStart = i + flag.length + 1;
-          break;
-        }
-        if (text.startsWith(flag, i) && i + flag.length < lineEnd && (text[i + flag.length] === ' ' || text[i + flag.length] === '\t')) {
-          let next = i + flag.length;
-          while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
-          valueStart = next;
-          break;
-        }
-      }
-      if (valueStart === -1 && (text.startsWith('-u', i) || text.startsWith('-U', i))) {
-        if (i + 2 < lineEnd && (text[i + 2] === ' ' || text[i + 2] === '\t')) {
-          let next = i + 2;
-          while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
-          valueStart = next;
-        } else if (i + 2 < lineEnd) {
-          const nextCh = text[i + 2]!;
-          if (nextCh !== ';' && nextCh !== '|' && nextCh !== '`' && !(nextCh === '&' && text[i + 3] === '&')) {
-            valueStart = i + 2;
+      if (ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') break;
+      if (ch === '"' || ch === "'") break;
+      const matched = matchCurlAuthFlag(text, i, lineEnd);
+      if (matched !== null) {
+        lineEnd = matched.lineEnd;
+        if (matched.valueStart < lineEnd) {
+          const valueEnd = scanShellArgEnd(text, matched.valueStart, lineEnd);
+          i = valueEnd;
+          if (valueEnd > matched.valueStart && !ABSENT_ASSIGNMENT_VALUE.test(text.slice(matched.valueStart, valueEnd))) {
+            if (onSecret(matched.valueStart, valueEnd) === false) return;
           }
+          continue;
         }
-      }
-      if (valueStart !== -1 && valueStart < lineEnd) {
-        const valueEnd = scanShellArgEnd(text, valueStart, lineEnd);
-        i = valueEnd;
-        if (valueEnd > valueStart && !ABSENT_ASSIGNMENT_VALUE.test(text.slice(valueStart, valueEnd))) {
-          if (onSecret(valueStart, valueEnd) === false) return;
-        }
-        continue;
       }
       const tokenEnd = scanShellArgEnd(text, i, lineEnd);
       i = Math.max(tokenEnd, i + 1);

@@ -519,6 +519,11 @@ describe('notify relay', () => {
           '**Password:**\n#moss!river7\nRecommendation: ok',
           'PASSWORD =\n  <unset>\nvisible: ok',
           'Question: Rotate PASSWORD=\nRecommendation: Keep unset.',
+          '   Question: password: |-\n  moss!river7\n  second!line\n   Recommendation: none',
+          '   Question: PASSWORD =\n  moss!river7\n  second!line\n   Recommendation: none',
+          '1. [owner_question] issue #101 (parent #3800)\n   Question: PASSWORD="unclosedLine1\nunclosedLine2\n   Recommendation: none\n2. [owner_question] issue #102 (parent #3800)\n   Question: Choose "A" or "B"\n   Recommendation: none',
+          'no_auth=true',
+          '_auth=YWxpY2U6c2FtcGxlMTIz',
           'passphrase=cedar!cloud7',
           'SSH_PASSPHRASE=cedar!cloud8',
         ].join('\n'),
@@ -541,11 +546,18 @@ describe('notify relay', () => {
         '**Password:**\n[REDACTED]\nRecommendation: ok',
         'PASSWORD =\n  <unset>\nvisible: ok',
         'Question: Rotate PASSWORD=\nRecommendation: Keep unset.',
+        '   Question: password: [REDACTED]\n   Recommendation: none',
+        '   Question: PASSWORD =\n  [REDACTED]\n   Recommendation: none',
+        '1. [owner_question] issue #101 (parent #3800)\n   Question: PASSWORD=[REDACTED]\n   Recommendation: none\n2. [owner_question] issue #102 (parent #3800)\n   Question: Choose "A" or "B"\n   Recommendation: none',
+        'no_auth=true',
+        '_auth=[REDACTED]',
         'passphrase=[REDACTED]',
         'SSH_PASSPHRASE=[REDACTED]',
       ].join('\n'));
       expect(isSecretFieldName('passphrase')).toBe(true);
       expect(isSecretFieldName('sshPassphrase')).toBe(true);
+      expect(isSecretFieldName('_auth')).toBe(true);
+      expect(isSecretFieldName('no_auth')).toBe(false);
       expect(containsSecret('SSH_PASSPHRASE=cedar!cloud8')).toBe(true);
       expect(replaceSecrets('//registry.npmjs.org/:_auth=YWxpY2U6c2FtcGxlMTIz')).toBe('[NPMRC AUTH REDACTED]');
       expect(replaceSecrets('//registry.npmjs.org/:_auth="YWxpY2U6c2FtcGxlMTIz"')).toBe('[NPMRC AUTH REDACTED]');
@@ -554,9 +566,20 @@ describe('notify relay', () => {
       expect(replaceSecrets('curl -u alice:test-only9 https://svc.example/')).toBe('curl -u [REDACTED] https://svc.example/');
       expect(replaceSecrets('curl -ualice:test-only10 https://svc.example/')).toBe('curl -u[REDACTED] https://svc.example/');
       expect(replaceSecrets('curl -U proxy:test-only11 https://svc.example/')).toBe('curl -U [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -sSu alice:test-only13 https://svc.example/')).toBe('curl -sSu [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -sSualice:test-only14 https://svc.example/')).toBe('curl -sSu[REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -sSU proxy:test-only15 https://svc.example/')).toBe('curl -sSU [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --oauth2-bearer bearer-tok16 https://svc.example/')).toBe('curl --oauth2-bearer [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --oauth2-bearer=bearer-tok17 https://svc.example/')).toBe('curl --oauth2-bearer=[REDACTED] https://svc.example/');
+      expect(replaceSecrets('/usr/bin/curl --user \\\n  alice:test-only18 \\\n  https://svc.example/')).toBe('/usr/bin/curl --user \\\n  [REDACTED] \\\n  https://svc.example/');
+      expect(replaceSecrets('{"cmd": "curl -u alice:test-only19 https://svc.example/"}')).toBe('{"cmd": "curl -u [REDACTED] https://svc.example/"}');
+      expect(replaceSecrets('(curl -u alice:test-only20)')).toBe('(curl -u [REDACTED])');
       expect(replaceSecrets('curl \\\n  --user alice:test-only12 \\\n  https://svc.example/')).toBe('curl \\\n  --user [REDACTED] \\\n  https://svc.example/');
       expect(replaceSecrets('curl --url https://svc.example/ && git diff -u file.ts')).toBe('curl --url https://svc.example/ && git diff -u file.ts');
       expect(containsSecret('curl --url https://svc.example/ && git diff -u file.ts')).toBe(false);
+      expect(containsSecret('curl -Fupload=field -XPUT https://svc.example/ && mytool --curl -u notcurl')).toBe(false);
+      expect(containsSecret('curl -sSu alice:test-only13 https://svc.example/')).toBe(true);
+      expect(containsSecret('curl --oauth2-bearer bearer-tok16 https://svc.example/')).toBe(true);
       for (const query of ['access_key=fake%21access7', 'api_key=fake1', 'secret_key=fake2', 'auth_token=fake3', 'accessKey=fake4', 'password=fake5']) {
         expect(containsSecret(`https://svc.example/?${query}`)).toBe(true);
         expect(replaceSecrets(`https://svc.example/?${query}`)).toBe('[ENDPOINT REDACTED]');
@@ -615,11 +638,17 @@ describe('notify relay', () => {
         '*My API key:* multiWordKey3',
         'PASSWORD="mlQuote1\nmlQuote2"',
         'password: |-\n  yamlBlockSecret1\n  yamlBlockSecret2\nvisible_after_yaml: ok',
+        '   Question: password: |-\n  digestBlockSecret1\n  digestBlockSecret2\n   Recommendation: none',
+        '   Question: PASSWORD =\n  digestNextSecret3\n  digestNextSecret4\n   Recommendation: none',
+        '1. [owner_question] issue #101 (parent #3800)\n   Question: PASSWORD="digestUnclosed1\ndigestUnclosed2\n   Recommendation: none\n2. [owner_question] issue #102 (parent #3800)\n   Question: Choose "A" or "B"',
         'PASSWORD =\n  nextLineSecret3',
         '**Password:**\n#nextLineHash4',
+        'no_auth=true',
+        '_auth=bareNpmAuth1',
         'passphrase=cedar!cloud7',
         'curl --user alice:curlPass1 https://svc.example/',
         'curl -ualice:curlPass2 https://svc.example/',
+        'curl -sSu alice:curlCombo3 --oauth2-bearer bearerTok4 https://svc.example/',
         'https://svc.example/?access_key=fake%21access7',
         'Keep API_KEY=none',
         `Ref: ${mediumProfileUrl}`,
@@ -634,6 +663,7 @@ describe('notify relay', () => {
           item_count: 1,
           apiKey: 'camelFieldApi5',
           databaseUrl: 'camelFieldDb6',
+          _auth: 'camelFieldAuth7',
           text: digestBody,
           items: [{
             target_number: 3819,
@@ -654,25 +684,29 @@ describe('notify relay', () => {
         'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
         'wrapStar1', 'wrapTriple2', 'wrapStrike3', 'wrapMix4', 'wrapMix5', 'wrapQuote6', 'wrapColon7', 'wrapColon8',
         '#qsec1', '#qsec2', '#qsec3', '#qsec4', '#qsec5',
-        'camelWire1', 'camelWire2', 'camelWire3', 'camelWireDb4', 'camelFieldApi5', 'camelFieldDb6',
+        'camelWire1', 'camelWire2', 'camelWire3', 'camelWireDb4', 'camelFieldApi5', 'camelFieldDb6', 'camelFieldAuth7',
         "parents\\'", 'house password', 'shell-suffix-9', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
         'YWxpY2U6c2FtcGxlMTIz', '#hashSecret1', '#hashSecret2', 'multiWordKey3', 'mlQuote1', 'mlQuote2',
-        'yamlBlockSecret1', 'yamlBlockSecret2', 'nextLineSecret3', '#nextLineHash4',
-        'cedar!cloud7', 'curlPass1', 'curlPass2', 'fake%21access7',
+        'yamlBlockSecret1', 'yamlBlockSecret2', 'digestBlockSecret1', 'digestBlockSecret2', 'digestNextSecret3', 'digestNextSecret4',
+        'digestUnclosed1', 'digestUnclosed2', 'bareNpmAuth1', 'nextLineSecret3', '#nextLineHash4',
+        'cedar!cloud7', 'curlPass1', 'curlPass2', 'curlCombo3', 'bearerTok4', 'fake%21access7',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }
       expect(assignWire).toContain('API_KEY=none');
+      expect(assignWire).toContain('no_auth=true');
+      expect(assignWire).toContain('Choose \\"A\\" or \\"B\\"');
       expect(assignWire).toContain('visible_after_yaml: ok');
       expect(assignWire).toContain('https://svc.example/');
       expect(assignWire).toContain('PASSWORD=<unset>');
       expect(assignWire).toContain('TPL_PASSWORD = ``');
       expect(assignWire).toContain(mediumProfileUrl);
       expect(assignWire).toContain(longGithubUrl);
-      const assignBotData = assignCalls[0]!.body.data as { repository: string; apiKey: string; databaseUrl: string; items: Array<{ url: string }> };
+      const assignBotData = assignCalls[0]!.body.data as { repository: string; apiKey: string; databaseUrl: string; _auth: string; items: Array<{ url: string }> };
       expect(assignBotData.repository).toBe(`${longOwner}/${longRepo}`);
       expect(assignBotData.apiKey).toBe('[REDACTED]');
       expect(assignBotData.databaseUrl).toBe('[REDACTED]');
+      expect(assignBotData._auth).toBe('[REDACTED]');
       expect(assignBotData.items[0]!.url).toBe(longGithubUrl);
       expect(isSecretFieldName('apiKey')).toBe(true);
       expect(isSecretFieldName('openaiApiKey')).toBe(true);
@@ -727,6 +761,11 @@ describe('notify relay', () => {
         expect(redactSecretAssignments(unclosedQuote, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
           .toBe('PASSWORD=[REDACTED]\n' + 'visible=ok\n'.repeat(5000));
         expect(performance.now() - tUnclosed).toBeLessThan(300);
+        for (const largeProse of ['password: |-\n'.repeat(10000), 'PASSWORD="\n   Recommendation: none\n'.repeat(5000)]) {
+          const tLarge = performance.now();
+          redactSecretAssignments(largeProse, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true });
+          expect(performance.now() - tLarge).toBeLessThan(300);
+        }
       } finally {
         rmSync(webhookOnlyHome, { recursive: true, force: true });
       }

@@ -1230,6 +1230,25 @@ describe('human-channel immediate push gating and urgent producers', () => {
     expect(findingTouchesI1OrI2(routineBoard, { issues: [310], pull_requests: [] })).toBe(false);
     const credLabeledBoard = makeBoardWithPrFile('src/core/board/owner-inbox.ts', ['tier:medium', 'touches:credentials']);
     expect(findingTouchesI1OrI2(credLabeledBoard, { issues: [], pull_requests: [410] })).toBe(true);
+    const parentScopedHoldBoard: BoardV1 = {
+      ...routineBoard,
+      merge_hold: {
+        status: 'held',
+        holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8101`, issues: [310], park: { category: 'high_security_uncertain', reason: 'Scoped security hold.' } }],
+      },
+    };
+    expect(findingTouchesI1OrI2(parentScopedHoldBoard, { issues: [310], pull_requests: [] })).toBe(true);
+    expect(findingTouchesI1OrI2(parentScopedHoldBoard, { issues: [], pull_requests: [410] })).toBe(true);
+    expect(findingTouchesI1OrI2(parentScopedHoldBoard, { issues: [311], pull_requests: [] })).toBe(false);
+    expect(findingTouchesI1OrI2(parentScopedHoldBoard, { issues: [], pull_requests: [] })).toBe(false);
+    const parentWholeHoldBoard: BoardV1 = {
+      ...routineBoard,
+      merge_hold: {
+        status: 'held',
+        holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8102`, issues: null, park: { category: 'high_security_uncertain', reason: 'Board security hold.' } }],
+      },
+    };
+    expect(findingTouchesI1OrI2(parentWholeHoldBoard, { issues: [], pull_requests: [] })).toBe(true);
   });
 
   test('attention watcher notifies on new P0 and new I1/I2 P1 once while suppressing P2 and non-I1/I2 P1', async () => {
@@ -1911,6 +1930,13 @@ describe('human-channel immediate push gating and urgent producers', () => {
         holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8203`, issues: [777], park: { category: 'deployment_request', reason: 'Unrelated sibling.' } }],
       },
       issue_numbers: [520],
+    })).toBeNull();
+    expect(classifyBoardBlockedContext({
+      parent_hold: {
+        status: 'held',
+        holds: [{ comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-8204`, issues: [777], park: { category: 'high_security_uncertain', reason: 'Unrelated sibling security.' } }],
+      },
+      issue_numbers: [],
     })).toBeNull();
 
     // Lead-issue bundled worker inspects holds and labels on EVERY linked issue of its PR (not only the lead issue).
