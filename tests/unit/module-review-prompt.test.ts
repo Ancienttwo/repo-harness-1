@@ -256,7 +256,14 @@ test('graph containment has no inferred calls and folds each side after eight ne
 
 test('narrowed secret rules preserve absent values', () => {
   expect(containsSecret('tokens: null\nTOKEN: none\nAPI_KEY: ""')).toBe(false);
+  expect(containsSecret('PASSWORD=""\nPASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}')).toBe(false);
   expect(containsSecret('API_KEY=sample-secret')).toBe(true);
+  expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
+  expect(containsSecret("PASSWORD = '' ?? \"secret\"")).toBe(true);
+  expect(containsSecret('PASSWORD = "" || "secret"')).toBe(true);
+  expect(containsSecret('PASSWORD = "" && "secret"')).toBe(true);
+  expect(containsSecret('PASSWORD = "" . "secret"')).toBe(true);
+  expect(containsSecret('PASSWORD = "" "secret"')).toBe(true);
   expect(containsSecret('123456789:'+'a'.repeat(35))).toBe(true);
 });
 

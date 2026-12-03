@@ -94,10 +94,21 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {
   let limit = lineEnd;
   let prevUnescapedSpace = false;
+  let quote: '"' | "'" | null = null;
   for (let i = start; i < lineEnd; i += 1) {
     const ch = text[i];
     if (ch === '\\' && i + 1 < lineEnd) {
       i += 1;
+      prevUnescapedSpace = false;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      prevUnescapedSpace = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
       prevUnescapedSpace = false;
       continue;
     }
@@ -117,11 +128,32 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number)
 }
 
 /**
+ * True when a closed quoted assignment value continues as an expression on the same line
+ * (for example `"" + "secret"`, `'' ?? "secret"`, `"" || 'secret'`, `"" && "secret"`,
+ * `"" . "secret"`, `"" "secret"`, or directly concatenated characters).
+ */
+function hasQuotedExpressionContinuation(text: string, afterQuote: number, lineEnd: number): boolean {
+  if (afterQuote >= lineEnd) return false;
+  const immediate = text[afterQuote]!;
+  if (!/[\s,;)\]}]/u.test(immediate)) return true;
+  if (immediate !== ' ' && immediate !== '\t') return false;
+  let next = afterQuote;
+  while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
+  if (next >= lineEnd) return false;
+  const ch = text[next]!;
+  if (ch === '+' || ch === '&' || ch === '"' || ch === "'" || ch === '`') return true;
+  if (ch === '.' && next + 1 < lineEnd) return true;
+  if (ch === '|' && text[next + 1] === '|') return true;
+  if (ch === '?' && (text[next + 1] === '?' || text[next + 1] === ' ' || text[next + 1] === '\t')) return true;
+  return false;
+}
+
+/**
  * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
  * Distinguishes unescaped whitespace-preceded `#` comments from literal or escaped `#` characters
  * inside secrets (such as `PASSWORD=none#S3cret!`, `PASSWORD=#secret`, `PASSWORD=foo\ #bar`), and
  * captures complete single- or double-quoted values containing spaces or `#` (plus any directly
- * concatenated suffix).
+ * concatenated suffix or same-line expression continuation such as `"" + "secret"`).
  */
 function scanAssignmentValue(text: string, start: number, lineEnd: number): { readonly end: number; readonly value: string } {
   if (start >= lineEnd) return { end: start, value: '' };
@@ -147,7 +179,7 @@ function scanAssignmentValue(text: string, start: number, lineEnd: number): { re
       return { end, value: text.slice(start, end) };
     }
     const afterQuote = closeIndex + 1;
-    if (afterQuote < lineEnd && !/[\s,;)\]}]/u.test(text[afterQuote]!)) {
+    if (hasQuotedExpressionContinuation(text, afterQuote, lineEnd)) {
       const end = scanUnquotedAssignmentEnd(text, afterQuote, lineEnd);
       return { end, value: text.slice(start, end) };
     }

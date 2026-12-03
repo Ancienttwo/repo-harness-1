@@ -380,6 +380,12 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD=none # inline note')).toBe('PASSWORD=none # inline note');
       expect(redactSecretAssignments('PASSWORD= # empty comment')).toBe('PASSWORD= # empty comment');
       expect(redactSecretAssignments('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted');
+      expect(redactSecretAssignments('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
+        .toBe('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}');
+      expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
+      expect(redactSecretAssignments('const PASSWORD = "" + "correct horse battery staple";')).toBe('const PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments("PASSWORD = '' ?? \"secret\" # note")).toBe('PASSWORD = [REDACTED] # note');
+      expect(redactSecretAssignments('PASSWORD = "" + "my #secret" # note')).toBe('PASSWORD = [REDACTED] # note');
       expect(redactSecretAssignments('{"password": "json pass", "authorization": "Basic dXNlcjpzZWNyZXQ="}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('{"password": [REDACTED], "authorization": [REDACTED]}');
       expect(redactSecretAssignments('password: yaml secret\napi_key: short-yaml-key', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
