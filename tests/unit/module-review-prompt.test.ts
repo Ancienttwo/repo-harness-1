@@ -1029,10 +1029,191 @@ describe('offline review-input document and packet rendering (#3861)', () => {
         '> machine ex.test\n> login alice\n> password bq-esc1\\\n> bq-esc2',
         '> machine ex.test\n> login alice\n> password [REDACTED]',
       ],
+      [
+        'fenced next-line >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword\n>SAMPLE\n```',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword\n[REDACTED]\n```',
+      ],
+      [
+        'fenced multiline quoted > synthetic-sentinel (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword "prefix\n> synthetic-sentinel"\n```',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'block-quoted fenced extra >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '> ```netrc\n> machine example.invalid\n> login alice\n> password\n> >SAMPLE\n> ```',
+        '> ```netrc\n> machine example.invalid\n> login alice\n> password\n> [REDACTED]\n> ```',
+      ],
+      [
+        'unfenced next-line >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        'machine example.invalid\nlogin alice\npassword\n>SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'unfenced multiline quoted > synthetic-sentinel (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        'machine example.invalid\nlogin alice\npassword "prefix\n> synthetic-sentinel"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'plain password\\n~~~SAMPLE without later fence (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n~~~SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'plain password\\n~~~SAMPLE followed by unrelated fenced block (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n~~~SAMPLE\n\n~~~bash\necho hi\n~~~',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]\n\n~~~bash\necho hi\n~~~',
+      ],
+      [
+        'plain password\\n```SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n```SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'plain password\\n\\n~~~SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n\n~~~SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n\n[REDACTED]',
+      ],
+      [
+        'default\\npassword\\n~~~SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'default\npassword\n~~~SAMPLE',
+        'default\npassword\n[REDACTED]',
+      ],
+      [
+        'login\\n~~~alice continuation (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'login\n~~~alice\npassword SAMPLE',
+        'login\n~~~alice\npassword [REDACTED]',
+      ],
+      [
+        'machine\\n~~~ex continuation (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine\n~~~ex\nlogin alice\npassword SAMPLE',
+        'machine\n~~~ex\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'unclosed ~~~Notes followed by parenthesized inline backticks (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        '~~~Notes\nExample (`machine ex login a password SAMPLE`).',
+        '~~~Notes\nExample (`machine ex login a password [REDACTED]`).',
+      ],
+      [
+        'parenthesized inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (`machine example.invalid login alice password SAMPLE`).',
+        'Example (`machine example.invalid login alice password [REDACTED]`).',
+      ],
+      [
+        'parenthesized double-quoted inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example ("`machine example.invalid login alice password SAMPLE`").',
+        'Example ("`machine example.invalid login alice password [REDACTED]`").',
+      ],
+      [
+        'single-quoted inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        "Example '`machine example.invalid login alice password SAMPLE`'",
+        "Example '`machine example.invalid login alice password [REDACTED]`'",
+      ],
+      [
+        'embedded word-adjacent inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'foo`machine example.invalid login alice password SAMPLE`bar',
+        'foo`machine example.invalid login alice password [REDACTED]`bar',
+      ],
+      [
+        'multiline inline backtick span inside parentheses (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (`machine example.invalid\nlogin alice\npassword SAMPLE`).',
+        'Example (`machine example.invalid\nlogin alice\npassword [REDACTED]`).',
+      ],
+      [
+        'double-backtick parenthesized inline span with backtick password (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (``machine example.invalid login alice password `SAMPLE``).',
+        'Example (``machine example.invalid login alice password [REDACTED]``).',
+      ],
     ];
     for (const [label, input, expected] of siblingCases) {
       expect(redactReviewInputText(input), label).toBe(expected);
     }
+
+    // R2 P1 end-to-end packet rendering check across both linked issue `## Goal` and PR body.
+    const r2PacketDoc = renderReviewInputDocument({
+      pr: 45,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [105],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 105,
+          title: 'R2 redaction triggers',
+          body: [
+            '## Goal',
+            '```netrc',
+            'machine issue1.invalid',
+            'login alice',
+            'password',
+            '>ISSUE_GT_SECRET',
+            '```',
+            '',
+            'machine issue2.invalid',
+            'login alice',
+            'password',
+            '~~~ISSUE_TILDE_SECRET',
+            '',
+            'Example (`machine issue3.invalid login alice password ISSUE_PAREN_SECRET`).',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> ```netrc',
+          '> machine pr1.invalid',
+          '> login alice',
+          '> password "prefix',
+          '> > PR_BQ_SENTINEL"',
+          '> ```',
+          '',
+          'machine pr2.invalid',
+          'login alice',
+          'password',
+          '```PR_BT_SECRET',
+          '',
+          'Example ("`machine pr3.invalid login alice password PR_PAREN_SECRET`").',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const sentinel of [
+      'ISSUE_GT_SECRET',
+      'ISSUE_TILDE_SECRET',
+      'ISSUE_PAREN_SECRET',
+      'PR_BQ_SENTINEL',
+      'PR_BT_SECRET',
+      'PR_PAREN_SECRET',
+    ]) {
+      expect(r2PacketDoc).not.toContain(sentinel);
+    }
+    expect(r2PacketDoc).toContain('Example (`machine issue3.invalid login alice password [REDACTED]`).');
+    expect(r2PacketDoc).toContain('Example ("`machine pr3.invalid login alice password [REDACTED]`").');
+
+    // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
+    const tTilde0 = performance.now();
+    expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));
+    expect(performance.now() - tTilde0).toBeLessThan(100);
+
+    const tUnfencedQuotes0 = performance.now();
+    const unfenced500Input = `machine ex.invalid\nlogin alice\npassword "unclosed-line\n${'login alice\npassword secret-pw\n'.repeat(500)}plain end\n`;
+    const unfenced500Out = redactReviewInputText(unfenced500Input);
+    expect(performance.now() - tUnfencedQuotes0).toBeLessThan(100);
+    expect(unfenced500Out).not.toContain('unclosed-line');
+    expect(unfenced500Out).not.toContain('secret-pw');
+    expect(unfenced500Out).toContain('plain end\n');
+
+    const tDeepQuotes0 = performance.now();
+    const staircaseQuotes = `${Array.from({ length: 200 }, (_, d) => `${'> '.repeat(d + 1)}~~~tag\n`).join('')}plain end\n`;
+    expect(redactReviewInputText(staircaseQuotes)).toBe(staircaseQuotes);
+    expect(performance.now() - tDeepQuotes0).toBeLessThan(100);
+
+    const tBqUnclosed0 = performance.now();
+    const bqUnclosedOut = redactReviewInputText('> machine ex.invalid\n> login alice\n> password "unclosed-bq\nplain\n'.repeat(250));
+    expect(performance.now() - tBqUnclosed0).toBeLessThan(100);
+    expect(bqUnclosedOut).not.toContain('unclosed-bq');
 
     const packetDoc = renderReviewInputDocument({
       pr: 44,

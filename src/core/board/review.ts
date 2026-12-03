@@ -422,6 +422,7 @@ export function extractIssueReviewSections(body: string): Readonly<Record<(typeo
 const NETRC_KEYWORDS = new Set(['machine', 'default', 'login', 'user', 'account', 'macdef', 'password']);
 const NETRC_DEFAULT_FOLLOWERS = new Set(['login', 'user', 'password', 'account', 'machine', 'macdef']);
 const NETRC_ARG_KEYWORDS = new Set(['machine', 'login', 'user', 'account', 'macdef']);
+const NETRC_OUTER_PROSE_PUNCT = new Set(['(', ')', '[', ']', '{', '}', '"', "'", ',', ';', '<', '>']);
 
 function isHorizWs(ch: string): boolean {
   return ch === ' ' || ch === '\t';
@@ -431,20 +432,16 @@ function isLineBreak(ch: string): boolean {
   return ch === '\n' || ch === '\r';
 }
 
-const NETRC_BLOCKQUOTE_PREFIX_RE = /^(?:[ ]{0,3}>[ \t]?)+/u;
 const NETRC_FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/u;
 const NETRC_FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/u;
 
-interface NetrcPhysicalLine {
+interface NetrcLineMeta {
   readonly start: number;
   readonly contentEnd: number;
   readonly eolEnd: number;
-}
-
-interface NetrcScanSegment {
-  readonly text: string;
-  readonly offsets: readonly number[];
-  readonly inCodeContext: boolean;
+  readonly quotePrefixEnds: readonly number[];
+  readonly maxQuoteDepth: number;
+  readonly isBlankAtMaxDepth: boolean;
 }
 
 interface NetrcFenceMarker {
@@ -453,8 +450,70 @@ interface NetrcFenceMarker {
   readonly info: string;
 }
 
-function splitPhysicalLines(text: string): readonly NetrcPhysicalLine[] {
-  const lines: NetrcPhysicalLine[] = [];
+interface NetrcLexerState {
+  inStanza: boolean;
+  stanzaEndsAtEol: boolean;
+  stanzaCrossedBlankLine: boolean;
+  expectValue: 'none' | 'consume' | 'redact';
+  pendingDefault: boolean;
+  pendingEntryKeyword: boolean;
+  atLineStart: boolean;
+  afterColon: boolean;
+  afterDelimiter: boolean;
+  lineHasContent: boolean;
+}
+
+function createNetrcLexerState(): NetrcLexerState {
+  return {
+    inStanza: false,
+    stanzaEndsAtEol: false,
+    stanzaCrossedBlankLine: false,
+    expectValue: 'none',
+    pendingDefault: false,
+    pendingEntryKeyword: false,
+    atLineStart: true,
+    afterColon: false,
+    afterDelimiter: true,
+    lineHasContent: false,
+  };
+}
+
+function resetNetrcLexerState(state: NetrcLexerState): void {
+  state.inStanza = false;
+  state.stanzaEndsAtEol = false;
+  state.stanzaCrossedBlankLine = false;
+  state.expectValue = 'none';
+  state.pendingDefault = false;
+  state.pendingEntryKeyword = false;
+}
+
+function skipHorizWhitespace(text: string, start: number, limit = text.length): number {
+  let j = start;
+  while (j < limit && isHorizWs(text[j]!)) j++;
+  return j;
+}
+
+function parseLineQuotePrefixEnds(text: string, start: number, contentEnd: number): readonly number[] {
+  const ends = [0];
+  let rel = 0;
+  const maxRel = contentEnd - start;
+  while (rel < maxRel) {
+    let spaces = 0;
+    while (spaces < 3 && rel + spaces < maxRel && text[start + rel + spaces] === ' ') {
+      spaces++;
+    }
+    if (rel + spaces >= maxRel || text[start + rel + spaces] !== '>') break;
+    rel += spaces + 1;
+    if (rel < maxRel && isHorizWs(text[start + rel]!)) {
+      rel++;
+    }
+    ends.push(rel);
+  }
+  return ends;
+}
+
+function splitNetrcLines(text: string): readonly NetrcLineMeta[] {
+  const lines: NetrcLineMeta[] = [];
   let i = 0;
   while (i < text.length) {
     const start = i;
@@ -463,17 +522,22 @@ function splitPhysicalLines(text: string): readonly NetrcPhysicalLine[] {
     if (i < text.length) {
       i += text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1;
     }
-    lines.push({ start, contentEnd, eolEnd: i });
+    const quotePrefixEnds = parseLineQuotePrefixEnds(text, start, contentEnd);
+    const maxQuoteDepth = quotePrefixEnds.length - 1;
+    const contentStart = start + quotePrefixEnds[maxQuoteDepth]!;
+    const isBlankAtMaxDepth = skipHorizWhitespace(text, contentStart, contentEnd) >= contentEnd;
+    lines.push({ start, contentEnd, eolEnd: i, quotePrefixEnds, maxQuoteDepth, isBlankAtMaxDepth });
   }
   return lines;
 }
 
-function countQuoteMarkers(prefix: string): number {
-  let count = 0;
-  for (let i = 0; i < prefix.length; i++) {
-    if (prefix[i] === '>') count++;
-  }
-  return count;
+function absLineStart(lines: readonly NetrcLineMeta[], lineIdx: number, depth: number): number {
+  const line = lines[lineIdx]!;
+  return line.start + line.quotePrefixEnds[depth]!;
+}
+
+function strippedLineText(text: string, lines: readonly NetrcLineMeta[], lineIdx: number, depth: number): string {
+  return text.slice(absLineStart(lines, lineIdx, depth), lines[lineIdx]!.contentEnd);
 }
 
 function parseNetrcFenceOpen(line: string): NetrcFenceMarker | null {
@@ -493,99 +557,40 @@ function parseNetrcFenceClose(line: string): { readonly char: '`' | '~'; readonl
   return { char: fence[0] as '`' | '~', len: fence.length };
 }
 
-/** Layer 1: strip Markdown blockquote prefixes (grouped by depth) and split CommonMark fenced blocks in linear time with exact UTF-16 source offsets. */
-function extractNetrcScanSegments(text: string): readonly NetrcScanSegment[] {
-  const physical = splitPhysicalLines(text);
-  const segments: NetrcScanSegment[] = [];
-  let idx = 0;
-  while (idx < physical.length) {
-    const firstRaw = text.slice(physical[idx]!.start, physical[idx]!.contentEnd);
-    const firstMatch = NETRC_BLOCKQUOTE_PREFIX_RE.exec(firstRaw);
-    const depth = firstMatch === null ? 0 : countQuoteMarkers(firstMatch[0]!);
-    const block: Array<{
-      readonly stripped: string;
-      readonly eol: string;
-      readonly strippedStart: number;
-      readonly contentEnd: number;
-      readonly eolEnd: number;
-      readonly open: NetrcFenceMarker | null;
-      readonly close: { readonly char: '`' | '~'; readonly len: number } | null;
-    }> = [];
-    while (idx < physical.length) {
-      const line = physical[idx]!;
-      const raw = text.slice(line.start, line.contentEnd);
-      const match = NETRC_BLOCKQUOTE_PREFIX_RE.exec(raw);
-      const lineDepth = match === null ? 0 : countQuoteMarkers(match[0]!);
-      if (lineDepth !== depth) break;
-      const prefixLen = match === null ? 0 : match[0]!.length;
-      const stripped = raw.slice(prefixLen);
-      block.push({
-        stripped,
-        eol: text.slice(line.contentEnd, line.eolEnd),
-        strippedStart: line.start + prefixLen,
-        contentEnd: line.contentEnd,
-        eolEnd: line.eolEnd,
-        open: parseNetrcFenceOpen(stripped),
-        close: parseNetrcFenceClose(stripped),
-      });
-      idx++;
+function buildSegTree(values: readonly number[], combine: (left: number, right: number) => number): Int32Array {
+  const n = values.length;
+  const tree = new Int32Array(Math.max(1, 4 * n));
+  if (n === 0) return tree;
+  const build = (node: number, l: number, r: number): void => {
+    if (r - l === 1) {
+      tree[node] = values[l]!;
+      return;
     }
+    const mid = (l + r) >> 1;
+    build(node * 2, l, mid);
+    build(node * 2 + 1, mid, r);
+    tree[node] = combine(tree[node * 2]!, tree[node * 2 + 1]!);
+  };
+  build(1, 0, n);
+  return tree;
+}
 
-    const n = block.length;
-    const maxCloseBacktick = new Array<number>(n).fill(0);
-    const maxCloseTilde = new Array<number>(n).fill(0);
-    let bestBacktick = 0;
-    let bestTilde = 0;
-    for (let k = n - 1; k >= 0; k--) {
-      maxCloseBacktick[k] = bestBacktick;
-      maxCloseTilde[k] = bestTilde;
-      const close = block[k]!.close;
-      if (close !== null) {
-        if (close.char === '`') bestBacktick = Math.max(bestBacktick, close.len);
-        else bestTilde = Math.max(bestTilde, close.len);
-      }
-    }
-
-    let openFence: { readonly char: '`' | '~'; readonly len: number } | null = null;
-    let chunks: string[] = [];
-    let offsets: number[] = [];
-    const flush = (inCodeContext: boolean) => {
-      if (chunks.length === 0) return;
-      const joined = chunks.join('');
-      if (joined.length > 0) {
-        segments.push({ text: joined, offsets, inCodeContext });
-      }
-      chunks = [];
-      offsets = [];
-    };
-
-    for (let k = 0; k < n; k++) {
-      const entry = block[k]!;
-      if (openFence === null) {
-        const open = entry.open;
-        if (
-          open !== null
-          && (open.info.trim() !== '' || (open.char === '`' ? maxCloseBacktick[k]! : maxCloseTilde[k]!) >= open.len)
-        ) {
-          flush(false);
-          openFence = { char: open.char, len: open.len };
-          continue;
-        }
-      } else {
-        const close = entry.close;
-        if (close !== null && close.char === openFence.char && close.len >= openFence.len) {
-          flush(true);
-          openFence = null;
-          continue;
-        }
-      }
-      chunks.push(entry.stripped, entry.eol);
-      for (let p = entry.strippedStart; p < entry.contentEnd; p++) offsets.push(p);
-      for (let p = entry.contentEnd; p < entry.eolEnd; p++) offsets.push(p);
-    }
-    flush(openFence !== null);
-  }
-  return segments;
+function findFirstInSegTree(
+  tree: Int32Array,
+  leafCount: number,
+  ql: number,
+  qr: number,
+  matchesSubtree: (nodeValue: number) => boolean,
+): number {
+  if (ql >= qr || ql >= leafCount || qr <= 0) return -1;
+  const search = (node: number, l: number, r: number): number => {
+    if (r <= ql || l >= qr || !matchesSubtree(tree[node]!)) return -1;
+    if (r - l === 1) return l;
+    const mid = (l + r) >> 1;
+    const left = search(node * 2, l, mid);
+    return left !== -1 ? left : search(node * 2 + 1, mid, r);
+  };
+  return search(1, 0, leafCount);
 }
 
 function escapedAdvance(text: string, j: number): number {
@@ -647,15 +652,24 @@ function scanNetrcWordToken(text: string, start: number): { readonly end: number
   if (ch === ':') {
     return { end: start + 1, token: ':', quoted: false };
   }
+  if (ch === '`') {
+    let j = start;
+    while (j < text.length && text[j] === '`') j++;
+    return { end: j, token: text.slice(start, j), quoted: false };
+  }
   let j = start;
-  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== ':') j++;
+  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== ':' && text[j] !== '`') j++;
   return { end: j, token: text.slice(start, j), quoted: false };
 }
 
-function skipHorizWhitespace(text: string, start: number): number {
+function scanOuterProseWordToken(text: string, start: number): { readonly end: number; readonly token: string } {
   let j = start;
-  while (j < text.length && isHorizWs(text[j]!)) j++;
-  return j;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (isHorizWs(ch) || isLineBreak(ch) || ch === ':' || ch === '`' || NETRC_OUTER_PROSE_PUNCT.has(ch)) break;
+    j++;
+  }
+  return { end: j, token: text.slice(start, j) };
 }
 
 function isStandalonePasswordSuffixValid(
@@ -684,46 +698,6 @@ function isStandalonePasswordSuffixValid(
   return afterKw >= text.length || isLineBreak(text[afterKw]!) || afterKw > next.end;
 }
 
-interface BacktickRunEntry {
-  readonly start: number;
-  readonly para: number;
-}
-
-function buildBacktickRunIndex(seg: string): ReadonlyMap<number, readonly BacktickRunEntry[]> {
-  const byLen = new Map<number, BacktickRunEntry[]>();
-  let para = 0;
-  let seenNonWsOnLine = false;
-  let i = 0;
-  while (i < seg.length) {
-    const ch = seg[i]!;
-    if (isLineBreak(ch)) {
-      i += ch === '\r' && seg[i + 1] === '\n' ? 2 : 1;
-      if (!seenNonWsOnLine) para++;
-      seenNonWsOnLine = false;
-      continue;
-    }
-    if (isHorizWs(ch)) {
-      i = skipHorizWhitespace(seg, i);
-      continue;
-    }
-    seenNonWsOnLine = true;
-    if (ch === '`') {
-      const start = i;
-      while (i < seg.length && seg[i] === '`') i++;
-      const runLen = i - start;
-      let bucket = byLen.get(runLen);
-      if (bucket === undefined) {
-        bucket = [];
-        byLen.set(runLen, bucket);
-      }
-      bucket.push({ start, para });
-      continue;
-    }
-    i++;
-  }
-  return byLen;
-}
-
 function recordSegRedaction(
   redactions: Array<readonly [number, number]>,
   offsets: readonly number[],
@@ -735,28 +709,12 @@ function recordSegRedaction(
   }
 }
 
-/** Layer 2: linear-time Python `_netrclex`-faithful scanner over an unwrapped segment. */
-function scanNetrcSegment(
+/** Pure code-context Python `_netrclex`-faithful scanner used for paired fenced code blocks and inline code spans. */
+function scanNetrcCodeBlock(
   seg: string,
   offsets: readonly number[],
-  inCodeContext: boolean,
   redactions: Array<readonly [number, number]>,
 ): void {
-  const backtickRuns = inCodeContext ? null : buildBacktickRunIndex(seg);
-  const backtickCursors = new Map<number, number>();
-  const nextClosingBacktickStart = (openStart: number, runLen: number): number => {
-    if (backtickRuns === null) return -1;
-    const runs = backtickRuns.get(runLen);
-    if (runs === undefined) return -1;
-    let c = backtickCursors.get(runLen) ?? 0;
-    while (c < runs.length && runs[c]!.start < openStart) c++;
-    backtickCursors.set(runLen, c);
-    if (c < runs.length && runs[c]!.start === openStart && c + 1 < runs.length && runs[c + 1]!.para === runs[c]!.para) {
-      return runs[c + 1]!.start;
-    }
-    return -1;
-  };
-
   let noClosingDoubleQuoteFrom = Number.POSITIVE_INFINITY;
   const findMultilineDoubleQuoteEnd = (start: number): number => {
     if (start >= noClosingDoubleQuoteFrom) return -1;
@@ -773,38 +731,8 @@ function scanNetrcSegment(
     return -1;
   };
 
-  const state: {
-    inStanza: boolean;
-    stanzaEndsAtEol: boolean;
-    stanzaCrossedBlankLine: boolean;
-    expectValue: 'none' | 'consume' | 'redact';
-    pendingDefault: boolean;
-    pendingEntryKeyword: boolean;
-    atLineStart: boolean;
-    afterColon: boolean;
-    afterDelimiter: boolean;
-    lineHasContent: boolean;
-  } = {
-    inStanza: false,
-    stanzaEndsAtEol: false,
-    stanzaCrossedBlankLine: false,
-    expectValue: 'none',
-    pendingDefault: false,
-    pendingEntryKeyword: false,
-    atLineStart: true,
-    afterColon: false,
-    afterDelimiter: true,
-    lineHasContent: false,
-  };
-
-  const resetAll = () => {
-    state.inStanza = false;
-    state.stanzaEndsAtEol = false;
-    state.stanzaCrossedBlankLine = false;
-    state.expectValue = 'none';
-    state.pendingDefault = false;
-    state.pendingEntryKeyword = false;
-  };
+  const state = createNetrcLexerState();
+  const resetAll = () => resetNetrcLexerState(state);
 
   let i = 0;
   const handleStanzaPasswordKeyword = () => {
@@ -866,31 +794,6 @@ function scanNetrcSegment(
       state.afterDelimiter = true;
       continue;
     }
-    if (
-      !inCodeContext
-      && ch === '`'
-      && !state.inStanza
-      && !state.pendingDefault
-      && !state.pendingEntryKeyword
-      && state.expectValue === 'none'
-    ) {
-      const openStart = i;
-      while (i < seg.length && seg[i] === '`') i++;
-      const runLen = i - openStart;
-      const closeStart = nextClosingBacktickStart(openStart, runLen);
-      if (closeStart !== -1) {
-        const innerStart = openStart + runLen;
-        if (closeStart > innerStart) {
-          scanNetrcSegment(seg.slice(innerStart, closeStart), offsets.slice(innerStart, closeStart), true, redactions);
-        }
-        i = closeStart + runLen;
-      }
-      state.lineHasContent = true;
-      state.atLineStart = false;
-      state.afterDelimiter = true;
-      state.afterColon = false;
-      continue;
-    }
     if (state.expectValue !== 'none' || state.pendingEntryKeyword) {
       if (state.expectValue !== 'none' && state.atLineStart && ch === '#') {
         const afterHashWs = skipHorizWhitespace(seg, i + 1);
@@ -931,10 +834,29 @@ function scanNetrcSegment(
       state.lineHasContent = true;
       continue;
     }
+    if (!state.inStanza && !state.pendingDefault && ch !== ':' && NETRC_OUTER_PROSE_PUNCT.has(ch)) {
+      i++;
+      state.lineHasContent = true;
+      state.atLineStart = false;
+      state.afterColon = false;
+      state.afterDelimiter = true;
+      continue;
+    }
     const wasLineStart = state.atLineStart;
     const wasLineOrColon = state.atLineStart || state.afterColon;
     const wasBoundary = state.afterDelimiter;
-    const tok = scanNetrcWordToken(seg, i);
+    const tok = state.inStanza || state.pendingDefault
+      ? scanNetrcWordToken(seg, i)
+      : (() => {
+        if (ch === ':') return { end: i + 1, token: ':', quoted: false };
+        if (ch === '`') {
+          let j = i;
+          while (j < seg.length && seg[j] === '`') j++;
+          return { end: j, token: seg.slice(i, j), quoted: false };
+        }
+        const word = scanOuterProseWordToken(seg, i);
+        return { end: word.end, token: word.token, quoted: false };
+      })();
     i = tok.end;
     state.lineHasContent = true;
     state.atLineStart = false;
@@ -998,12 +920,533 @@ function scanNetrcSegment(
   }
 }
 
-/** Two-layer linear-time (`O(n)`) `.netrc` password redactor: unwraps Markdown blockquotes/fences/code spans, then runs Python `_netrclex` token lexing. */
+interface OuterBacktickRun {
+  readonly line: number;
+  readonly absStart: number;
+}
+
+function buildOuterBacktickRuns(text: string, lines: readonly NetrcLineMeta[]): ReadonlyMap<number, readonly OuterBacktickRun[]> {
+  const byLen = new Map<number, OuterBacktickRun[]>();
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
+    let p = absLineStart(lines, lineIdx, line.maxQuoteDepth);
+    while (p < line.contentEnd) {
+      if (text[p] !== '`') {
+        p++;
+        continue;
+      }
+      const start = p;
+      while (p < line.contentEnd && text[p] === '`') p++;
+      const runLen = p - start;
+      let bucket = byLen.get(runLen);
+      if (bucket === undefined) {
+        bucket = [];
+        byLen.set(runLen, bucket);
+      }
+      bucket.push({ line: lineIdx, absStart: start });
+    }
+  }
+  return byLen;
+}
+
+interface FenceDepthRunCache {
+  readonly runStart: number;
+  readonly runEnd: number;
+  readonly backtickTree: Int32Array;
+  readonly tildeTree: Int32Array;
+}
+
+interface OuterTokenSpan {
+  readonly startAbs: number;
+  readonly endLine: number;
+  readonly endCol: number;
+  readonly quoted: boolean;
+}
+
+function extractLinesRangeWithDepth(
+  text: string,
+  lines: readonly NetrcLineMeta[],
+  startLine: number,
+  endLine: number,
+  depth: number,
+): { readonly seg: string; readonly offsets: readonly number[] } {
+  const chunks: string[] = [];
+  const offsets: number[] = [];
+  for (let lineIdx = startLine; lineIdx < endLine; lineIdx++) {
+    const line = lines[lineIdx]!;
+    const abs = absLineStart(lines, lineIdx, depth);
+    chunks.push(text.slice(abs, line.eolEnd));
+    for (let p = abs; p < line.eolEnd; p++) offsets.push(p);
+  }
+  return { seg: chunks.join(''), offsets };
+}
+
+function extractInlineSpanWithDepth(
+  text: string,
+  lines: readonly NetrcLineMeta[],
+  startLine: number,
+  startCol: number,
+  closeLine: number,
+  closeCol: number,
+  depth: number,
+): { readonly seg: string; readonly offsets: readonly number[] } {
+  const startAbs = absLineStart(lines, startLine, depth) + startCol;
+  if (startLine === closeLine) {
+    const endAbs = absLineStart(lines, closeLine, depth) + closeCol;
+    const offsets: number[] = [];
+    for (let p = startAbs; p < endAbs; p++) offsets.push(p);
+    return { seg: text.slice(startAbs, endAbs), offsets };
+  }
+  const chunks: string[] = [text.slice(startAbs, lines[startLine]!.eolEnd)];
+  const offsets: number[] = [];
+  for (let p = startAbs; p < lines[startLine]!.eolEnd; p++) offsets.push(p);
+  for (let lineIdx = startLine + 1; lineIdx < closeLine; lineIdx++) {
+    const abs = absLineStart(lines, lineIdx, depth);
+    chunks.push(text.slice(abs, lines[lineIdx]!.eolEnd));
+    for (let p = abs; p < lines[lineIdx]!.eolEnd; p++) offsets.push(p);
+  }
+  const finalAbsStart = absLineStart(lines, closeLine, depth);
+  const finalEndAbs = finalAbsStart + closeCol;
+  chunks.push(text.slice(finalAbsStart, finalEndAbs));
+  for (let p = finalAbsStart; p < finalEndAbs; p++) offsets.push(p);
+  return { seg: chunks.join(''), offsets };
+}
+
+/** Unified single-pass line-aware `.netrc` scanner coordinating blockquote depth, continuation lines, paired fences, and inline code spans in sub-quadratic time. */
+function scanNetrcOuter(text: string, redactions: Array<readonly [number, number]>): void {
+  const lines = splitNetrcLines(text);
+  if (lines.length === 0) return;
+  const lineCount = lines.length;
+  const depthWeights = lines.map(line => line.maxQuoteDepth * 2);
+  const paraWeights = lines.map(line => line.maxQuoteDepth * 2 - (line.isBlankAtMaxDepth ? 1 : 0));
+  const minDepthTree = buildSegTree(depthWeights, (a, b) => Math.min(a, b));
+  const minParaTree = buildSegTree(paraWeights, (a, b) => Math.min(a, b));
+  const fenceCacheByDepth = new Map<number, FenceDepthRunCache>();
+
+  const findMatchingClosingFenceLine = (k: number, depth: number, open: NetrcFenceMarker): number => {
+    let cache = fenceCacheByDepth.get(depth);
+    if (cache === undefined || k < cache.runStart || k >= cache.runEnd) {
+      const nextDrop = findFirstInSegTree(minDepthTree, lineCount, k + 1, lineCount, minWeight => minWeight < depth * 2);
+      const runStart = k;
+      const runEnd = nextDrop === -1 ? lineCount : nextDrop;
+      const size = runEnd - runStart;
+      const btVals = new Int32Array(size);
+      const tildeVals = new Int32Array(size);
+      for (let idx = 0; idx < size; idx++) {
+        const close = parseNetrcFenceClose(strippedLineText(text, lines, runStart + idx, depth));
+        if (close !== null) {
+          if (close.char === '`') btVals[idx] = close.len;
+          else tildeVals[idx] = close.len;
+        }
+      }
+      cache = {
+        runStart,
+        runEnd,
+        backtickTree: buildSegTree(Array.from(btVals), (a, b) => Math.max(a, b)),
+        tildeTree: buildSegTree(Array.from(tildeVals), (a, b) => Math.max(a, b)),
+      };
+      fenceCacheByDepth.set(depth, cache);
+    }
+    const size = cache.runEnd - cache.runStart;
+    const tree = open.char === '`' ? cache.backtickTree : cache.tildeTree;
+    const relHit = findFirstInSegTree(tree, size, (k - cache.runStart) + 1, size, maxLen => maxLen >= open.len);
+    return relHit === -1 ? -1 : cache.runStart + relHit;
+  };
+
+  let cachedParaLimit: { readonly depth: number; readonly fromLine: number; readonly limitLine: number } | null = null;
+  const paragraphLimitLine = (lineIdx: number, depth: number): number => {
+    if (cachedParaLimit !== null && cachedParaLimit.depth === depth && lineIdx >= cachedParaLimit.fromLine && lineIdx < cachedParaLimit.limitLine) {
+      return cachedParaLimit.limitLine;
+    }
+    const hit = findFirstInSegTree(minParaTree, lineCount, lineIdx + 1, lineCount, minWeight => minWeight < depth * 2);
+    const limitLine = hit === -1 ? lineCount : hit;
+    cachedParaLimit = { depth, fromLine: lineIdx, limitLine };
+    return limitLine;
+  };
+
+  const backtickRuns = buildOuterBacktickRuns(text, lines);
+  const backtickCursors = new Map<number, number>();
+  const findClosingBacktickRun = (lineIdx: number, openAbs: number, runLen: number, depth: number): OuterBacktickRun | null => {
+    const runs = backtickRuns.get(runLen);
+    if (runs === undefined) return null;
+    let c = backtickCursors.get(runLen) ?? 0;
+    while (c < runs.length && runs[c]!.absStart < openAbs) c++;
+    backtickCursors.set(runLen, c);
+    if (c >= runs.length || runs[c]!.absStart !== openAbs || c + 1 >= runs.length) return null;
+    const next = runs[c + 1]!;
+    return next.line < paragraphLimitLine(lineIdx, depth) ? next : null;
+  };
+
+  const noCloseUntilLineByDepth = new Map<number, number>();
+  const scanOuterDoubleQuotedValue = (startLine: number, startCol: number, depth: number): OuterTokenSpan => {
+    const startAbs = absLineStart(lines, startLine, depth) + startCol;
+    const memoUntil = noCloseUntilLineByDepth.get(depth) ?? -1;
+    if (startLine >= memoUntil) {
+      let m = startLine;
+      let c = startCol + 1;
+      while (m < lineCount && lines[m]!.maxQuoteDepth >= depth) {
+        const lineStr = strippedLineText(text, lines, m, depth);
+        while (c < lineStr.length) {
+          if (lineStr[c] === '"') {
+            return { startAbs, endLine: m, endCol: c + 1, quoted: true };
+          }
+          if (lineStr[c] === '\\') {
+            if (c + 1 < lineStr.length) {
+              c += 2;
+              continue;
+            }
+            break;
+          }
+          c++;
+        }
+        m++;
+        c = 0;
+      }
+      noCloseUntilLineByDepth.set(depth, m);
+    }
+    const lineStr = strippedLineText(text, lines, startLine, depth);
+    let j = startCol + 1;
+    while (j < lineStr.length && lineStr[j] !== '"') {
+      if (lineStr[j] === '\\') {
+        j += lineStr[j + 1] === undefined ? 1 : 2;
+        continue;
+      }
+      j++;
+    }
+    if (j < lineStr.length && lineStr[j] === '"') j++;
+    return { startAbs, endLine: startLine, endCol: j, quoted: true };
+  };
+
+  const scanOuterValueToken = (startLine: number, startCol: number, depth: number, allowMultiline: boolean): OuterTokenSpan => {
+    const startLineStr = strippedLineText(text, lines, startLine, depth);
+    const ch = startLineStr[startCol];
+    if (ch === '"') {
+      if (allowMultiline) return scanOuterDoubleQuotedValue(startLine, startCol, depth);
+      const q = scanQuotedNetrcToken(startLineStr, startCol);
+      return { startAbs: absLineStart(lines, startLine, depth) + startCol, endLine: startLine, endCol: q.end, quoted: true };
+    }
+    if (ch === "'") {
+      const q = scanQuotedNetrcToken(startLineStr, startCol);
+      return { startAbs: absLineStart(lines, startLine, depth) + startCol, endLine: startLine, endCol: q.end, quoted: true };
+    }
+    const startAbs = absLineStart(lines, startLine, depth) + startCol;
+    let m = startLine;
+    let c = startCol;
+    while (true) {
+      const lineStr = strippedLineText(text, lines, m, depth);
+      let continued = false;
+      while (c < lineStr.length && !isHorizWs(lineStr[c]!)) {
+        if (lineStr[c] === '\\') {
+          if (c + 1 < lineStr.length) {
+            c += 2;
+            continue;
+          }
+          if (lines[m]!.eolEnd > lines[m]!.contentEnd && m + 1 < lineCount && lines[m + 1]!.maxQuoteDepth >= depth) {
+            m++;
+            c = 0;
+            continued = true;
+            break;
+          }
+          c++;
+          continue;
+        }
+        c++;
+      }
+      if (!continued) return { startAbs, endLine: m, endCol: c, quoted: false };
+    }
+  };
+
+  const state = createNetrcLexerState();
+  const resetAll = () => resetNetrcLexerState(state);
+  let activeQuoteDepth = 0;
+  let k = 0;
+
+  while (k < lineCount) {
+    const isContinuation = state.expectValue !== 'none' || state.pendingEntryKeyword;
+    const meta = lines[k]!;
+    if (isContinuation) {
+      if (meta.maxQuoteDepth < activeQuoteDepth) {
+        resetAll();
+        activeQuoteDepth = meta.maxQuoteDepth;
+      }
+    } else {
+      if (meta.maxQuoteDepth !== activeQuoteDepth) {
+        resetAll();
+        activeQuoteDepth = meta.maxQuoteDepth;
+      }
+      const lineContent = strippedLineText(text, lines, k, activeQuoteDepth);
+      const open = parseNetrcFenceOpen(lineContent);
+      if (open !== null) {
+        const closeLine = findMatchingClosingFenceLine(k, activeQuoteDepth, open);
+        if (closeLine !== -1) {
+          resetAll();
+          const { seg, offsets } = extractLinesRangeWithDepth(text, lines, k + 1, closeLine, activeQuoteDepth);
+          if (seg.length > 0) {
+            scanNetrcCodeBlock(seg, offsets, redactions);
+          }
+          state.atLineStart = true;
+          state.afterColon = false;
+          state.afterDelimiter = true;
+          state.lineHasContent = false;
+          k = closeLine + 1;
+          continue;
+        }
+      }
+    }
+
+    let col = 0;
+    let lineStr = strippedLineText(text, lines, k, activeQuoteDepth);
+    let baseAbs = absLineStart(lines, k, activeQuoteDepth);
+
+    const recordOuterSpan = (span: OuterTokenSpan) => {
+      const endAbs = absLineStart(lines, span.endLine, activeQuoteDepth) + span.endCol;
+      if (endAbs > span.startAbs) {
+        redactions.push([span.startAbs, endAbs]);
+      }
+    };
+
+    const advanceToOuterSpanEnd = (span: OuterTokenSpan, startLineIdx: number) => {
+      const movedLines = span.endLine > startLineIdx;
+      k = span.endLine;
+      col = span.endCol;
+      if (movedLines) {
+        lineStr = strippedLineText(text, lines, k, activeQuoteDepth);
+        baseAbs = absLineStart(lines, k, activeQuoteDepth);
+      }
+      if (movedLines && col === 0) {
+        state.lineHasContent = false;
+        state.atLineStart = true;
+      } else {
+        state.lineHasContent = true;
+        state.atLineStart = false;
+      }
+      state.afterColon = false;
+      state.afterDelimiter = span.quoted;
+    };
+
+    const handleStanzaPasswordKeyword = () => {
+      if (!state.stanzaCrossedBlankLine) {
+        state.inStanza = true;
+        state.stanzaEndsAtEol = false;
+        state.expectValue = 'redact';
+        return;
+      }
+      const valueStartCol = skipHorizWhitespace(lineStr, col);
+      if (valueStartCol >= lineStr.length) {
+        state.inStanza = true;
+        state.stanzaEndsAtEol = false;
+        state.stanzaCrossedBlankLine = false;
+        state.expectValue = 'redact';
+        return;
+      }
+      if (valueStartCol > col) {
+        const span = scanOuterValueToken(k, valueStartCol, activeQuoteDepth, true);
+        const endLineStr = span.endLine === k ? lineStr : strippedLineText(text, lines, span.endLine, activeQuoteDepth);
+        if (isStandalonePasswordSuffixValid(endLineStr, span.endCol, true, span.quoted)) {
+          recordOuterSpan(span);
+          const startLineIdx = k;
+          state.inStanza = true;
+          state.stanzaEndsAtEol = false;
+          state.stanzaCrossedBlankLine = false;
+          state.expectValue = 'none';
+          advanceToOuterSpanEnd(span, startLineIdx);
+          return;
+        }
+      }
+      resetAll();
+    };
+
+    while (col < lineStr.length) {
+      const ch = lineStr[col]!;
+      if (isHorizWs(ch)) {
+        col = skipHorizWhitespace(lineStr, col);
+        state.afterDelimiter = true;
+        continue;
+      }
+      if (
+        ch === '`'
+        && !state.inStanza
+        && !state.pendingDefault
+        && !state.pendingEntryKeyword
+        && state.expectValue === 'none'
+      ) {
+        const openCol = col;
+        const openAbs = baseAbs + openCol;
+        while (col < lineStr.length && lineStr[col] === '`') col++;
+        const runLen = col - openCol;
+        const closeRun = findClosingBacktickRun(k, openAbs, runLen, activeQuoteDepth);
+        if (closeRun !== null) {
+          const closeCol = closeRun.absStart - absLineStart(lines, closeRun.line, activeQuoteDepth);
+          const { seg, offsets } = extractInlineSpanWithDepth(
+            text,
+            lines,
+            k,
+            openCol + runLen,
+            closeRun.line,
+            closeCol,
+            activeQuoteDepth,
+          );
+          if (seg.length > 0) {
+            scanNetrcCodeBlock(seg, offsets, redactions);
+          }
+          k = closeRun.line;
+          col = closeCol + runLen;
+          lineStr = strippedLineText(text, lines, k, activeQuoteDepth);
+          baseAbs = absLineStart(lines, k, activeQuoteDepth);
+        }
+        state.lineHasContent = true;
+        state.atLineStart = false;
+        state.afterDelimiter = true;
+        state.afterColon = false;
+        continue;
+      }
+      if (state.expectValue !== 'none' || state.pendingEntryKeyword) {
+        if (state.expectValue !== 'none' && state.atLineStart && ch === '#') {
+          const afterHashWs = skipHorizWhitespace(lineStr, col + 1);
+          if (afterHashWs > col + 1 && afterHashWs < lineStr.length) {
+            col = lineStr.length;
+            state.lineHasContent = true;
+            break;
+          }
+        }
+        const startLineIdx = k;
+        const span = scanOuterValueToken(k, col, activeQuoteDepth, state.expectValue !== 'none');
+        const singleLineToken = span.endLine === startLineIdx ? lineStr.slice(col, span.endCol) : null;
+        advanceToOuterSpanEnd(span, startLineIdx);
+        if (state.expectValue === 'redact') {
+          recordOuterSpan(span);
+          state.expectValue = 'none';
+        } else if (state.expectValue === 'consume') {
+          state.expectValue = 'none';
+        } else {
+          state.pendingEntryKeyword = false;
+          if (!span.quoted && singleLineToken !== null && NETRC_KEYWORDS.has(singleLineToken)) {
+            resetAll();
+          } else {
+            state.inStanza = true;
+          }
+        }
+        continue;
+      }
+      if (ch === '#' && state.afterDelimiter) {
+        col = lineStr.length;
+        state.lineHasContent = true;
+        break;
+      }
+      if (!state.inStanza && !state.pendingDefault) {
+        if (ch === ':') {
+          col++;
+          state.lineHasContent = true;
+          state.atLineStart = false;
+          state.afterColon = true;
+          state.afterDelimiter = true;
+          continue;
+        }
+        if (NETRC_OUTER_PROSE_PUNCT.has(ch)) {
+          col++;
+          state.lineHasContent = true;
+          state.atLineStart = false;
+          state.afterColon = false;
+          state.afterDelimiter = true;
+          continue;
+        }
+      }
+      const wasLineStart = state.atLineStart;
+      const wasLineOrColon = state.atLineStart || state.afterColon;
+      const wasBoundary = state.afterDelimiter;
+      const tok = state.inStanza || state.pendingDefault
+        ? scanNetrcWordToken(lineStr, col)
+        : (() => {
+          const word = scanOuterProseWordToken(lineStr, col);
+          return { end: word.end, token: word.token, quoted: false };
+        })();
+      col = tok.end;
+      state.lineHasContent = true;
+      state.atLineStart = false;
+      state.afterDelimiter = tok.quoted;
+      if (!tok.quoted && tok.token === ':') {
+        state.afterColon = true;
+        state.afterDelimiter = true;
+        continue;
+      }
+      state.afterColon = false;
+      if (state.pendingDefault) {
+        state.pendingDefault = false;
+        if (!tok.quoted && tok.token === 'password') {
+          handleStanzaPasswordKeyword();
+          continue;
+        }
+        if (!tok.quoted && NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
+          state.inStanza = true;
+          state.stanzaEndsAtEol = false;
+          state.stanzaCrossedBlankLine = false;
+          state.expectValue = 'consume';
+          continue;
+        }
+        state.stanzaCrossedBlankLine = false;
+      }
+      if (state.inStanza) {
+        if (!tok.quoted && tok.token === 'password') {
+          handleStanzaPasswordKeyword();
+          continue;
+        }
+        if (!tok.quoted && NETRC_ARG_KEYWORDS.has(tok.token)) {
+          state.stanzaCrossedBlankLine = false;
+          state.expectValue = 'consume';
+          continue;
+        }
+        if (!tok.quoted && tok.token === 'default') {
+          continue;
+        }
+        resetAll();
+        continue;
+      }
+      if (!tok.quoted && tok.token === 'machine' && wasBoundary) {
+        state.inStanza = true;
+        state.stanzaEndsAtEol = !wasLineOrColon;
+        state.expectValue = 'consume';
+      } else if (!tok.quoted && tok.token === 'default' && wasLineStart) {
+        state.pendingDefault = true;
+      } else if (!tok.quoted && (tok.token === 'login' || tok.token === 'account') && wasLineStart) {
+        state.pendingEntryKeyword = true;
+      } else if (!tok.quoted && tok.token === 'password' && wasLineStart) {
+        const valueStartCol = skipHorizWhitespace(lineStr, col);
+        if (valueStartCol > col && valueStartCol < lineStr.length) {
+          const val = scanNetrcValueToken(lineStr, valueStartCol);
+          if (isStandalonePasswordSuffixValid(lineStr, val.end, false, val.quoted)) {
+            redactions.push([baseAbs + valueStartCol, baseAbs + val.end]);
+            col = val.end;
+            state.afterDelimiter = val.quoted;
+          }
+        }
+      }
+    }
+
+    if (lines[k]!.eolEnd > lines[k]!.contentEnd) {
+      if (!state.lineHasContent) {
+        if (state.expectValue !== 'none' || state.pendingEntryKeyword) {
+          // Keep incomplete keyword/value expectations across blank lines.
+        } else if (state.stanzaEndsAtEol) {
+          resetAll();
+        } else if (state.inStanza || state.pendingDefault) {
+          state.stanzaCrossedBlankLine = true;
+        }
+      } else if (state.stanzaEndsAtEol) {
+        resetAll();
+      }
+      state.atLineStart = true;
+      state.afterColon = false;
+      state.afterDelimiter = true;
+      state.lineHasContent = false;
+    }
+    k++;
+  }
+}
+
+/** Unified linear/sub-quadratic `.netrc` password redactor coordinating Markdown blockquotes, continuation lines, paired fences, inline code spans, and Python `_netrclex` parity. */
 function redactNetrcPasswordFields(text: string): string {
   const redactions: Array<readonly [number, number]> = [];
-  for (const segment of extractNetrcScanSegments(text)) {
-    scanNetrcSegment(segment.text, segment.offsets, segment.inCodeContext, redactions);
-  }
+  scanNetrcOuter(text, redactions);
   if (redactions.length === 0) return text;
   const parts: string[] = [];
   let cursor = 0;
