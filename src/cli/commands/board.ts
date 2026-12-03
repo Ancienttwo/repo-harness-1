@@ -551,7 +551,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
       }
     });
   const advisorTimer = board.command('advisor-timer')
-    .description('Resident per-repository timer that asks the live advisor for a dispatch plan (cadence_minutes when auto-pilot is on, 120 minutes when off)')
+    .description('Resident per-repository timer that asks the live advisor for a dispatch plan (cadence_minutes when auto-pilot is on, event wakes only when off)')
     .option('--watch', 'Stay resident inside the hc terminal that `advisor-timer start` opens')
     .option('--times <HH:MM,HH:MM>', 'Two local owner digest times as HH:MM,HH:MM (default REPO_HARNESS_OWNER_DIGEST_TIMES or 09:00,18:00)')
     .action(async (options: { watch?: boolean; times?: string }) => {
