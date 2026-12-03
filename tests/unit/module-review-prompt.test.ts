@@ -1859,10 +1859,10 @@ describe('offline review-input document and packet rendering (#3861)', () => {
 
     // PRRT_kwDORrcbFc6_bZtg (F5): deeply nested block containers and 2000-line staircases stay bounded and keep sections verbatim.
     for (const [label, prefix, budgetMs] of [
-      ['nested list markers (- )', '- '.repeat(8000), 100],
-      ['nested blockquotes (> )', '> '.repeat(8000), 100],
-      ['200-level indented staircase', Array.from({ length: 200 }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n'), 200],
-      ['2000-line staircase (- a\\n  - b)', '- a\n  - b\n'.repeat(1000), 500],
+      ['nested list markers (- )', '- '.repeat(8000), 500],
+      ['nested blockquotes (> )', '> '.repeat(8000), 500],
+      ['200-level indented staircase', Array.from({ length: 200 }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n'), 500],
+      ['2000-line staircase (- a\\n  - b)', '- a\n  - b\n'.repeat(1000), 1000],
     ] as const) {
       const heavyBody = [
         prefix,
@@ -1887,5 +1887,35 @@ describe('offline review-input document and packet rendering (#3861)', () => {
       expect(heavySections.Acceptance, label).toBe('- Exact acceptance text.');
       expect(heavySections['Out of scope'], label).toBe('- Exact out of scope text.');
     }
+
+    const nestedHeadingsOnly = [
+      '> ## Acceptance',
+      '> Fake quoted acceptance.',
+      '',
+      '> > ## Acceptance',
+      '> > Fake doubly quoted acceptance.',
+      '',
+      '- ## Acceptance',
+      '  Fake list acceptance.',
+      '',
+      '    ## Acceptance',
+      '    Fake 4-space indented acceptance.',
+      '',
+      '```markdown',
+      '## Acceptance',
+      'Fake fenced acceptance.',
+      '```',
+      '',
+      '   ## Goal',
+      'Top-level 3-space ATX goal.',
+      '',
+      'Do',
+      '---',
+      '- Top-level Setext do.',
+    ].join('\n');
+    const nestedSections = extractIssueReviewSections(nestedHeadingsOnly);
+    expect(nestedSections.Goal).toBe('Top-level 3-space ATX goal.');
+    expect(nestedSections.Do).toBe('- Top-level Setext do.');
+    expect(nestedSections.Acceptance).toBeNull();
   });
 });

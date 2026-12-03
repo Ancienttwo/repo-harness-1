@@ -378,8 +378,8 @@ const ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS = [
 const CANDIDATE_INLINE_HEADING_MARKERS = /[*_\[\]]/u;
 const MAX_CANDIDATE_HEADING_CHARS = 160;
 const MAX_CANDIDATE_HEADING_BYTES = 256;
-const MAX_ISSUE_SECTION_CONTAINER_DEPTH = 16;
-const MAX_ISSUE_SECTION_INDENT_COLS = 32;
+const MAX_ISSUE_SECTION_CONTAINER_DEPTH = 2;
+const MAX_ISSUE_SECTION_INDENT_COLS = 4;
 
 function boundIssueSectionBlockNesting(normalized: string): string {
   const out: string[] = [];

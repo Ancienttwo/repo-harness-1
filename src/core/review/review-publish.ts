@@ -333,14 +333,14 @@ export function parseAcceptanceRecordFindingLine(line: string): ParsedAcceptance
   }
   if (severity === 'P3') {
     const nit = /^(.+?): /u.exec(rest);
-    if (nit === null || nit[1]!.trim() === '') return null;
+    if (nit === null || nit[1]!.trim() === '' || nit[1]! !== nit[1]!.trim()) return null;
     return Object.freeze({ severity, id: nit[1]!, path: null });
   }
   const loc = /^(.+?) at (.+?):([1-9][0-9]*): /u.exec(rest);
   if (loc !== null) {
     const id = loc[1]!;
     const rawPath = loc[2]!;
-    if (id.trim() === '' || rawPath.trim() === '' || rawPath !== rawPath.trim()) return null;
+    if (id.trim() === '' || id !== id.trim() || rawPath.trim() === '' || rawPath !== rawPath.trim()) return null;
     return Object.freeze({ severity, id, path: rawPath });
   }
   const legacy = /^([^\s:]+)(?: at |: )/u.exec(rest);

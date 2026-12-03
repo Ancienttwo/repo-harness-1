@@ -3075,6 +3075,10 @@ test('a rendered record with multiline finding values parses to its finding IDs'
     'repo-harness acceptance record\n\nFindings:\n\n- P1 broken bullet',
     'repo-harness acceptance record\n\nFindings:\n\n- P3 "unclosed',
     'repo-harness acceptance record\n\nFindings:\n\n- P1 "   " at src/a.ts:10: ev -> fx',
+    'repo-harness acceptance record\n\nFindings:\n\n- P1  foo at src/a.ts:10: ev -> fx',
+    'repo-harness acceptance record\n\nFindings:\n\n- P1 foo  at src/a.ts:10: ev -> fx',
+    'repo-harness acceptance record\n\nFindings:\n\n- P3  foo: msg',
+    'repo-harness acceptance record\n\nFindings:\n\n- P3 foo : msg',
   ]) {
     const malformed = { url: 'u3', created_at: '2026-11-02T22:00:00Z', author_association: 'OWNER', body: malformedBody };
     expect(parseRecordFindings(malformed)).toBeNull();
