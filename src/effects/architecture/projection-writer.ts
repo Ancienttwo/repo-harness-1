@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PROJECTION_WRITER_DEFAULT_BRANCH, type ProjectionPublishStatusV1 } from 'archctx-contracts';
 import type { ArchitectureProjectionPolicy } from '../../core/architecture/contracts';
@@ -15,11 +15,13 @@ import {
   defaultProjectionPublishWindowState,
   defaultProjectionVerifiedPublishState,
   evaluateProjectionPublishWindow,
+  extractProjectionPublishBaseSha,
   parseProjectionPublishRunCompletion,
   parseProjectionPublishStatusCoverage,
   recordProjectionPublishWindowSuccess,
   resolveProjectionPublishWindowConfig,
   shouldBypassPublishWindowForFreshness,
+  statusShowsAppliedPartialForBase,
   summarizeArchitectureRender,
   type ArchitectureFreshness,
   type ProjectionPublishWindowConfig,
@@ -59,8 +61,16 @@ const WRITER_DEFAULT_BASE = 'main';
 const ARCHCTX_STDOUT_DRAIN_AFTER_EXIT_MS = 250;
 const SHA_HEX_PATTERN = /^[0-9a-f]{40}$/;
 
+export interface ProjectionRevalidationTarget {
+  readonly baseSha: string;
+  readonly publishedCommit: string | null;
+}
+
+export type ProjectionRevalidator = (target: ProjectionRevalidationTarget) => Promise<boolean> | boolean;
+
 export interface ArchitectureWriterOptions {
   readonly baseSha?: string;
+  readonly revalidateCoverage?: ProjectionRevalidator;
 }
 
 export function architectureWriterArgs(
@@ -161,10 +171,12 @@ export interface FollowWriterPorts {
   readonly stdout: (line: string) => void;
   readonly stderr: (line: string) => void;
   readonly now?: () => Date;
+  readonly env?: NodeJS.ProcessEnv;
   readonly windowConfig?: ProjectionPublishWindowConfig;
   readonly windowStatePath?: string;
   readonly verifiedStatePath?: string;
   readonly checkFreshness?: (now: Date) => Promise<FreshnessGateEvaluation> | FreshnessGateEvaluation;
+  readonly revalidateCoverage?: ProjectionRevalidator;
 }
 
 function assertSafeWriterStatePath(target: string, label: string): void {
@@ -266,6 +278,76 @@ export function writeProjectionVerifiedPublishState(path: string, state: Project
   writeWriterStateFile(path, 'projection verified publish state', state);
 }
 
+function isSubpathWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Clear `lastSuccessfulSha` metadata from archctx's `state.json` sibling of `worktreePath` ONLY when
+ * that cache recorded an `applied-partial` outcome for `expectedBaseSha`. Keeps `runSequence`,
+ * `remote`, `base`, `branch`, `lastProcessedSha`, and `lastRun` intact so a retry re-runs `apply`
+ * instead of short-circuiting as `already-processed`.
+ */
+export function clearPartialProjectionWriterCache(
+  stateDir: string,
+  worktreePath: string,
+  expectedBaseSha: string,
+): boolean {
+  if (!SHA_HEX_PATTERN.test(expectedBaseSha)) return false;
+  if (!lstatSync(stateDir, { throwIfNoEntry: false })) return false;
+  const wtStat = lstatSync(worktreePath, { throwIfNoEntry: false });
+  if (!wtStat) return false;
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    throw new Error(`projection writer worktree path is not a regular directory: ${worktreePath}`);
+  }
+  const stateReal = realpathSync(stateDir);
+  const wtReal = realpathSync(worktreePath);
+  if (!isSubpathWithin(stateReal, wtReal)) {
+    throw new Error(`projection writer worktree escapes state directory: ${worktreePath}`);
+  }
+  const parentDir = dirname(wtReal);
+  if (parentDir !== stateReal && !isSubpathWithin(stateReal, parentDir)) {
+    throw new Error(`projection writer state directory escapes root state directory: ${parentDir}`);
+  }
+  const statePath = join(parentDir, 'state.json');
+  assertSafeWriterStatePath(statePath, 'projection writer state');
+  let raw: string;
+  try {
+    raw = readFileSync(statePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
+  const state = parsed as Record<string, unknown>;
+  if (state.schemaVersion !== 'archcontext.projection-writer-state/v1') return false;
+  if (state.lastSuccessfulSha !== expectedBaseSha) return false;
+  const lastRun = state.lastRun;
+  if (typeof lastRun !== 'object' || lastRun === null || Array.isArray(lastRun)) return false;
+  const runRecord = lastRun as Record<string, unknown>;
+  if (runRecord.baseSha !== expectedBaseSha || runRecord.projectionStatus !== 'applied-partial') {
+    return false;
+  }
+  const cleared = {
+    ...state,
+    lastSuccessfulSha: null,
+    lastSuccessfulBranch: null,
+    lastSuccessfulCommit: null,
+    lastSuccessfulPublisher: null,
+    lastSuccessfulFiles: [],
+  };
+  const temporary = `${statePath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  publishFileByRename(statePath, Buffer.from(`${JSON.stringify(cleared, null, 2)}\n`, 'utf8'), temporary);
+  return true;
+}
+
 interface VerifiedPublishEvaluation {
   readonly verified: boolean;
   readonly baseShaMismatch: boolean;
@@ -274,21 +356,25 @@ interface VerifiedPublishEvaluation {
   readonly baseSha: string | null;
 }
 
-function verifyPublishOutcome(
+async function verifyPublishOutcome(
   outcome: WriterPublishOutcome,
   preStatusOutcome: WriterPublishOutcome | undefined,
   verifiedState: ProjectionVerifiedPublishStateV1,
-  expectedBaseSha?: string,
-): VerifiedPublishEvaluation {
+  options: {
+    readonly expectedBaseSha?: string;
+    readonly revalidateCoverage?: ProjectionRevalidator;
+  } = {},
+): Promise<VerifiedPublishEvaluation> {
   if (typeof outcome === 'number') {
     return { verified: false, baseShaMismatch: false, actualBaseSha: null, result: null, baseSha: null };
   }
   const completion = parseProjectionPublishRunCompletion(outcome.stdout);
-  const actualBaseSha = 'baseSha' in completion ? completion.baseSha : null;
+  const actualBaseSha = 'baseSha' in completion ? completion.baseSha : extractProjectionPublishBaseSha(outcome.stdout);
+  const publishedCommit = 'publishedCommit' in completion ? completion.publishedCommit : null;
   if (outcome.exitCode !== 0) {
     return { verified: false, baseShaMismatch: false, actualBaseSha, result: null, baseSha: null };
   }
-  if (expectedBaseSha !== undefined && actualBaseSha !== expectedBaseSha) {
+  if (options.expectedBaseSha !== undefined && actualBaseSha !== options.expectedBaseSha) {
     return { verified: false, baseShaMismatch: true, actualBaseSha, result: null, baseSha: null };
   }
   if (completion.complete) {
@@ -304,24 +390,43 @@ function verifyPublishOutcome(
     return { verified: false, baseShaMismatch: false, actualBaseSha, result: null, baseSha: null };
   }
   const targetSha = completion.baseSha;
-  const statusVerified =
-    preStatusOutcome !== undefined
+  const preStatusOk = preStatusOutcome !== undefined
     && typeof preStatusOutcome !== 'number'
-    && preStatusOutcome.exitCode === 0
-    && parseProjectionPublishStatusCoverage(preStatusOutcome.stdout, targetSha).complete;
-  const recordVerified =
-    verifiedState.verified_base_sha === targetSha
-    && verifiedState.verified_result !== null;
-  if (!statusVerified && !recordVerified) {
+    && preStatusOutcome.exitCode === 0;
+  if (preStatusOk && statusShowsAppliedPartialForBase(preStatusOutcome.stdout, targetSha)) {
     return { verified: false, baseShaMismatch: false, actualBaseSha: targetSha, result: null, baseSha: null };
   }
-  return {
-    verified: true,
-    baseShaMismatch: false,
-    actualBaseSha: targetSha,
-    result: recordVerified ? verifiedState.verified_result : 'published',
-    baseSha: targetSha,
-  };
+  const statusVerified = preStatusOk
+    && parseProjectionPublishStatusCoverage(preStatusOutcome.stdout, targetSha, publishedCommit).complete;
+  const recordVerified = completion.result === 'already-processed'
+    && verifiedState.verified_base_sha === targetSha
+    && verifiedState.verified_result !== null;
+  if (statusVerified || recordVerified) {
+    return {
+      verified: true,
+      baseShaMismatch: false,
+      actualBaseSha: targetSha,
+      result: completion.result === 'published'
+        ? 'published'
+        : recordVerified
+          ? verifiedState.verified_result
+          : 'published',
+      baseSha: targetSha,
+    };
+  }
+  if (options.revalidateCoverage) {
+    const revalidated = await options.revalidateCoverage({ baseSha: targetSha, publishedCommit });
+    if (revalidated) {
+      return {
+        verified: true,
+        baseShaMismatch: false,
+        actualBaseSha: targetSha,
+        result: 'published',
+        baseSha: targetSha,
+      };
+    }
+  }
+  return { verified: false, baseShaMismatch: false, actualBaseSha: targetSha, result: null, baseSha: null };
 }
 
 function buildRecordedVerifiedState(
@@ -363,6 +468,118 @@ function isSafeCodeGraphSource(root: string, env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+function seedTempCheckWorktreeCodeGraph(
+  repoRoot: string,
+  checkRoot: string,
+  env: NodeJS.ProcessEnv,
+  policy: ArchitectureProjectionPolicy,
+): void {
+  let status: ProjectionPublishStatusV1 | null = null;
+  try {
+    status = new ArchctxClient(repoRoot, ARCHCTX_REQUIRED_VERSION, { env, policy }).data(
+      ['projection', 'publish-status', '--remote', WRITER_DEFAULT_REMOTE, '--base', WRITER_DEFAULT_BASE, '--json'],
+      policy.timeoutMs,
+    ) as ProjectionPublishStatusV1;
+  } catch {
+    status = null;
+  }
+  const sourceRoot = isSafeCodeGraphSource(repoRoot, env)
+    ? repoRoot
+    : typeof status?.worktreePath === 'string' && isSafeCodeGraphSource(status.worktreePath, env)
+      ? status.worktreePath
+      : null;
+  if (sourceRoot !== null) {
+    bootstrapWorktreeCodeGraph(sourceRoot, checkRoot, { env, policy, skipPrimaryRefresh: true });
+  }
+}
+
+function cleanupTempCheckWorktree(
+  repoRoot: string,
+  tempWorktree: string | undefined,
+  tempParent: string | undefined,
+): void {
+  const git = (args: string[]) => gitExecFileSync(['-C', repoRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (tempWorktree !== undefined) {
+    try { git(['worktree', 'remove', '--force', tempWorktree]); } catch { /* best-effort worktree cleanup */ }
+    try { git(['worktree', 'prune']); } catch { /* best-effort worktree prune */ }
+  }
+  if (tempParent !== undefined) {
+    rmSync(tempParent, { recursive: true, force: true });
+  }
+}
+
+function ensureLocalCommitForRevalidation(
+  repoRoot: string,
+  commitSha: string,
+  fetchRefspec: string,
+): boolean {
+  const git = (args: string[]) => gitExecFileSync(['-C', repoRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const hasCommit = () => {
+    try {
+      git(['rev-parse', '--verify', `${commitSha}^{commit}`]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (hasCommit()) return true;
+  try {
+    git(['fetch', '--no-tags', '--quiet', WRITER_DEFAULT_REMOTE, fetchRefspec]);
+  } catch {
+    return false;
+  }
+  return hasCommit();
+}
+
+/**
+ * Revalidate complete projection coverage inside an isolated temporary worktree (never mutating `repoRoot/.codegraph`).
+ * When `publishedCommit` is provided, verifies its first parent is `baseSha` and checks the published projection commit;
+ * otherwise verifies `baseSha` directly via `archctx projection check`.
+ */
+export function revalidateProjectionBaseCoverage(
+  repoRoot: string,
+  target: ProjectionRevalidationTarget,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (!SHA_HEX_PATTERN.test(target.baseSha)) return false;
+  if (target.publishedCommit !== null && !SHA_HEX_PATTERN.test(target.publishedCommit)) return false;
+  const git = (cwd: string, args: string[]) => gitExecFileSync(['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const policy = writerProjectionPolicy();
+  let tempParent: string | undefined;
+  let tempWorktree: string | undefined;
+  try {
+    let checkoutSha = target.baseSha;
+    if (target.publishedCommit !== null) {
+      if (!ensureLocalCommitForRevalidation(repoRoot, target.publishedCommit, `refs/heads/${PROJECTION_WRITER_DEFAULT_BRANCH}`)) {
+        return false;
+      }
+      const parent1 = git(repoRoot, ['rev-parse', '--verify', `${target.publishedCommit}^1`]);
+      if (parent1 !== target.baseSha) return false;
+      checkoutSha = target.publishedCommit;
+    } else if (!ensureLocalCommitForRevalidation(repoRoot, target.baseSha, WRITER_DEFAULT_BASE)) {
+      return false;
+    }
+
+    tempParent = mkdtempSync(join(tmpdir(), 'rh-writer-revalidate-'));
+    tempWorktree = join(tempParent, 'wt');
+    git(repoRoot, ['worktree', 'add', '--detach', '--quiet', tempWorktree, checkoutSha]);
+
+    if (!existsSync(join(tempWorktree, PROJECTION_MANIFEST_PATH)) || !existsSync(join(tempWorktree, ARCHCONTEXT_MANIFEST_PATH))) {
+      return false;
+    }
+    seedTempCheckWorktreeCodeGraph(repoRoot, tempWorktree, env, policy);
+
+    const summary = summarizeArchitectureRender(
+      runArchitectureProjection(architectureProjectionRequest('check', tempWorktree, { policy }), tempWorktree, { env, policy }),
+    );
+    return summary.renderEquivalent === true && summary.humanActions.length === 0;
+  } catch {
+    return false;
+  } finally {
+    cleanupTempCheckWorktree(repoRoot, tempWorktree, tempParent);
+  }
+}
+
 /**
  * Evaluate the architecture freshness gate on `origin/main` inside an isolated detached worktree
  * using the same render-check, clock-start, and `classifyArchitectureFreshness` rules as daily CI,
@@ -384,15 +601,6 @@ export function evaluateRepositoryFreshnessGate(
       git(repoRoot, ['fetch', '--quiet', WRITER_DEFAULT_REMOTE, WRITER_DEFAULT_BASE]);
     }
     originMainSha = git(repoRoot, ['rev-parse', '--verify', `refs/remotes/${WRITER_DEFAULT_REMOTE}/${WRITER_DEFAULT_BASE}^{commit}`]);
-    let status: ProjectionPublishStatusV1 | null = null;
-    try {
-      status = new ArchctxClient(repoRoot, ARCHCTX_REQUIRED_VERSION, { env, policy }).data(
-        ['projection', 'publish-status', '--remote', WRITER_DEFAULT_REMOTE, '--base', WRITER_DEFAULT_BASE, '--json'],
-        policy.timeoutMs,
-      ) as ProjectionPublishStatusV1;
-    } catch {
-      status = null;
-    }
 
     tempParent = mkdtempSync(join(tmpdir(), 'rh-writer-freshness-'));
     tempWorktree = join(tempParent, 'wt');
@@ -403,14 +611,7 @@ export function evaluateRepositoryFreshnessGate(
       return { wouldFail: true, freshness: 'incomplete', reason: 'manifest_missing', baseSha: originMainSha };
     }
 
-    const sourceRoot = isSafeCodeGraphSource(repoRoot, env)
-      ? repoRoot
-      : typeof status?.worktreePath === 'string' && isSafeCodeGraphSource(status.worktreePath, env)
-        ? status.worktreePath
-        : null;
-    if (sourceRoot !== null) {
-      bootstrapWorktreeCodeGraph(sourceRoot, checkRoot, { env, policy });
-    }
+    seedTempCheckWorktreeCodeGraph(repoRoot, checkRoot, env, policy);
 
     const summary = summarizeArchitectureRender(
       runArchitectureProjection(architectureProjectionRequest('check', checkRoot, { policy }), checkRoot, { env, policy }),
@@ -452,12 +653,7 @@ export function evaluateRepositoryFreshnessGate(
       ...(originMainSha !== undefined ? { baseSha: originMainSha } : {}),
     };
   } finally {
-    if (tempWorktree !== undefined) {
-      try { git(repoRoot, ['worktree', 'remove', '--force', tempWorktree]); } catch { /* best-effort worktree cleanup */ }
-    }
-    if (tempParent !== undefined) {
-      rmSync(tempParent, { recursive: true, force: true });
-    }
+    cleanupTempCheckWorktree(repoRoot, tempWorktree, tempParent);
   }
 }
 
@@ -469,6 +665,9 @@ export function evaluateRepositoryFreshnessGate(
 export async function followArchitectureWriter(checkoutRoot: string, runningHead: string, bun: string, ports: FollowWriterPorts): Promise<number> {
   const windowConfig = ports.windowConfig ?? resolveProjectionPublishWindowConfig();
   const readNow = ports.now ?? (() => new Date());
+  const env = ports.env ?? process.env;
+  const revalidateCoverage = ports.revalidateCoverage
+    ?? ((target: ProjectionRevalidationTarget) => revalidateProjectionBaseCoverage(checkoutRoot, target, env));
   let inMemoryState = ports.windowStatePath ? null : defaultProjectionPublishWindowState();
   let inMemoryVerifiedState = ports.verifiedStatePath ? null : defaultProjectionVerifiedPublishState();
   let noticed: string | null = null;
@@ -499,7 +698,7 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
       if (!decision.due) {
         const freshnessEval = ports.checkFreshness
           ? await ports.checkFreshness(now)
-          : evaluateRepositoryFreshnessGate(checkoutRoot, checkoutRoot, process.env, now);
+          : evaluateRepositoryFreshnessGate(checkoutRoot, checkoutRoot, env, now);
         if (freshnessEval.wouldFail) {
           shouldPublish = true;
           publishedSha = freshnessEval.baseSha ?? null;
@@ -523,7 +722,9 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
           ? await ports.readPublishStatus()
           : undefined;
         const outcome = await ports.publishOnce();
-        const evaluation = verifyPublishOutcome(outcome, preStatusOutcome, verifiedState);
+        const evaluation = await verifyPublishOutcome(outcome, preStatusOutcome, verifiedState, {
+          revalidateCoverage,
+        });
         if (evaluation.verified) {
           const nextState = recordProjectionPublishWindowSuccess(
             windowConfig,
@@ -544,6 +745,13 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
               inMemoryVerifiedState = nextVerifiedState;
             }
           }
+        } else {
+          ports.stdout(JSON.stringify({
+            schemaVersion: UPDATE_SCHEMA_VERSION,
+            result: 'publish-unverified',
+            baseSha: evaluation.actualBaseSha,
+            at: now.toISOString(),
+          }));
         }
       }
     }
@@ -564,6 +772,8 @@ export async function runArchitectureWriter(
   const args = architectureWriterArgs(mode, env.ARCHCONTEXT_STATE_DIR, options);
   if (mode === 'status') return runArchctx(repoRoot, args, env);
   const verifiedStatePath = projectionVerifiedPublishStatePath(env.ARCHCONTEXT_STATE_DIR!, repoRoot);
+  const revalidateCoverage = options.revalidateCoverage
+    ?? ((target: ProjectionRevalidationTarget) => revalidateProjectionBaseCoverage(repoRoot, target, env));
   const readStatus = () => runArchctxProcess(
     repoRoot,
     architectureWriterArgs('status', env.ARCHCONTEXT_STATE_DIR),
@@ -575,7 +785,10 @@ export async function runArchitectureWriter(
     const existingVerified = readProjectionVerifiedPublishState(verifiedStatePath);
     const preStatusOutcome = await readStatus();
     const outcome = await runArchctxWithStdout(repoRoot, args, env);
-    const evaluation = verifyPublishOutcome(outcome, preStatusOutcome, existingVerified, options.baseSha);
+    const evaluation = await verifyPublishOutcome(outcome, preStatusOutcome, existingVerified, {
+      expectedBaseSha: options.baseSha,
+      revalidateCoverage,
+    });
     if (outcome.exitCode === 0 && evaluation.verified) {
       const nextVerifiedState = buildRecordedVerifiedState(evaluation, new Date());
       if (nextVerifiedState) {
@@ -610,10 +823,12 @@ export async function runArchitectureWriter(
       wait: () => (stopped ? Promise.resolve(true) : waitOrStop()),
       stdout: (line) => process.stdout.write(`${line}\n`),
       stderr: (line) => process.stderr.write(`${line}\n`),
+      env,
       windowConfig,
       windowStatePath,
       verifiedStatePath,
       checkFreshness: (at) => evaluateRepositoryFreshnessGate(repoRoot, checkoutRoot, env, at),
+      revalidateCoverage,
     });
   } finally {
     process.off('SIGINT', stop);

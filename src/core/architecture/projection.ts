@@ -425,12 +425,14 @@ export type ProjectionPublishRunCompletion =
       readonly needsStatusVerification: false;
       readonly result: 'up-to-date' | 'published';
       readonly baseSha: string | null;
+      readonly publishedCommit: string | null;
     }
   | {
       readonly complete: false;
       readonly needsStatusVerification: true;
-      readonly result: 'already-processed';
+      readonly result: 'already-processed' | 'published';
       readonly baseSha: string | null;
+      readonly publishedCommit: string | null;
     }
   | {
       readonly complete: false;
@@ -440,7 +442,7 @@ export type ProjectionPublishRunCompletion =
 export type ProjectionPublishStatusCoverage =
   | {
       readonly complete: true;
-      readonly result: 'already-processed';
+      readonly result: 'already-processed' | 'published';
       readonly baseSha: string;
     }
   | {
@@ -479,50 +481,93 @@ function isDirectCompletePublishRun(run: Record<string, unknown>): run is Record
 /**
  * Validate `archctx projection publish --json` stdout (`archcontext.envelope/v1` wrapping `ProjectionPublishRunV1`).
  * Direct completion requires `ok === true`, null/omitted `error`, and `published` with `projectionStatus === 'applied'`
- * or `up-to-date` without `applied-partial`. An `already-processed` replay signals `needsStatusVerification: true`
- * so callers verify prior complete coverage before accepting it.
+ * or `up-to-date` without `applied-partial`. An `already-processed` replay or pending-publisher `published`
+ * (`projectionStatus == null`, `publishedCommit !== null`) signals `needsStatusVerification: true`.
  */
 export function parseProjectionPublishRunCompletion(stdout: string): ProjectionPublishRunCompletion {
   const data = parseArchctxEnvelopeData(stdout);
   if (data === null) return { complete: false, needsStatusVerification: false };
   const rawBaseSha = data.baseSha;
   const baseSha = typeof rawBaseSha === 'string' && PUBLISH_SHA_PATTERN.test(rawBaseSha) ? rawBaseSha : null;
+  const rawPublishedCommit = data.publishedCommit;
+  const publishedCommit = typeof rawPublishedCommit === 'string' && PUBLISH_SHA_PATTERN.test(rawPublishedCommit)
+    ? rawPublishedCommit
+    : null;
   if (isDirectCompletePublishRun(data)) {
-    return { complete: true, needsStatusVerification: false, result: data.result, baseSha };
+    return { complete: true, needsStatusVerification: false, result: data.result, baseSha, publishedCommit };
   }
   if (data.error == null && data.result === 'already-processed') {
-    return { complete: false, needsStatusVerification: true, result: 'already-processed', baseSha };
+    return { complete: false, needsStatusVerification: true, result: 'already-processed', baseSha, publishedCommit };
+  }
+  if (data.error == null && data.result === 'published' && data.projectionStatus == null && publishedCommit !== null) {
+    return { complete: false, needsStatusVerification: true, result: 'published', baseSha, publishedCommit };
   }
   return { complete: false, needsStatusVerification: false };
 }
 
 /**
- * Verify complete projection coverage for an `already-processed` replay using `archctx projection publish-status --json`.
- * Positively requires `lastSuccessfulSha` matching `expectedBaseSha` (when provided) and a `lastRun` whose `baseSha` matches
- * `lastSuccessfulSha` with `published` + `applied` or non-partial `up-to-date`.
+ * Extracts a validated 40-hex `baseSha` from an `archctx projection publish --json` stdout envelope,
+ * even when the outcome is incomplete or rejected (`applied-partial`, `human-action-required`, etc.).
+ */
+export function extractProjectionPublishBaseSha(stdout: string): string | null {
+  const data = parseArchctxEnvelopeData(stdout);
+  if (data === null) return null;
+  return typeof data.baseSha === 'string' && PUBLISH_SHA_PATTERN.test(data.baseSha) ? data.baseSha : null;
+}
+
+/**
+ * Returns true when `publish-status --json` explicitly reports `applied-partial` on `lastRun` for `expectedBaseSha`.
+ */
+export function statusShowsAppliedPartialForBase(statusStdout: string, expectedBaseSha: string): boolean {
+  const data = parseArchctxEnvelopeData(statusStdout);
+  if (data === null) return false;
+  const lastRun = data.lastRun;
+  if (typeof lastRun !== 'object' || lastRun === null || Array.isArray(lastRun)) return false;
+  const run = lastRun as Record<string, unknown>;
+  return run.baseSha === expectedBaseSha && run.projectionStatus === 'applied-partial';
+}
+
+/**
+ * Verify complete projection coverage for an `already-processed` replay or pending-publisher recovery
+ * using `archctx projection publish-status --json`. Accepts either:
+ * 1. A complete prior run (`lastSuccessfulSha === baseSha` and `lastRun` directly complete for that SHA), or
+ * 2. Pending-publisher recovery (`expectedPublishedCommit` matches a prior `failed` `lastRun` with `projectionStatus === 'applied'`).
  */
 export function parseProjectionPublishStatusCoverage(
   statusStdout: string,
   expectedBaseSha: string | null,
+  expectedPublishedCommit: string | null = null,
 ): ProjectionPublishStatusCoverage {
   const data = parseArchctxEnvelopeData(statusStdout);
   if (data === null) return { complete: false, needsStatusVerification: false };
-  const lastSuccessfulSha = typeof data.lastSuccessfulSha === 'string' && PUBLISH_SHA_PATTERN.test(data.lastSuccessfulSha)
-    ? data.lastSuccessfulSha
-    : null;
-  if (lastSuccessfulSha === null) return { complete: false, needsStatusVerification: false };
-  if (expectedBaseSha !== null && lastSuccessfulSha !== expectedBaseSha) {
-    return { complete: false, needsStatusVerification: false };
-  }
   const lastRun = data.lastRun;
   if (typeof lastRun !== 'object' || lastRun === null || Array.isArray(lastRun)) {
     return { complete: false, needsStatusVerification: false };
   }
   const run = lastRun as Record<string, unknown>;
-  if (run.baseSha !== lastSuccessfulSha || !isDirectCompletePublishRun(run)) {
-    return { complete: false, needsStatusVerification: false };
+  const lastSuccessfulSha = typeof data.lastSuccessfulSha === 'string' && PUBLISH_SHA_PATTERN.test(data.lastSuccessfulSha)
+    ? data.lastSuccessfulSha
+    : null;
+  if (
+    lastSuccessfulSha !== null
+    && (expectedBaseSha === null || lastSuccessfulSha === expectedBaseSha)
+    && run.baseSha === lastSuccessfulSha
+    && isDirectCompletePublishRun(run)
+  ) {
+    return { complete: true, result: 'already-processed', baseSha: lastSuccessfulSha };
   }
-  return { complete: true, result: 'already-processed', baseSha: lastSuccessfulSha };
+  if (
+    expectedBaseSha !== null
+    && expectedPublishedCommit !== null
+    && PUBLISH_SHA_PATTERN.test(expectedPublishedCommit)
+    && run.result === 'failed'
+    && run.baseSha === expectedBaseSha
+    && run.publishedCommit === expectedPublishedCommit
+    && run.projectionStatus === 'applied'
+  ) {
+    return { complete: true, result: 'published', baseSha: expectedBaseSha };
+  }
+  return { complete: false, needsStatusVerification: false };
 }
 
 /** docs drift has no published JSON schema. Validate the fields this reader consumes. */

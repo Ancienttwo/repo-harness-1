@@ -372,6 +372,10 @@ inspect_publish_once_result() {
     const result = typeof data?.result === "string" ? data.result : "";
     const projStatus = typeof data?.projectionStatus === "string" ? data.projectionStatus : null;
     const baseSha = typeof data?.baseSha === "string" ? data.baseSha : "";
+    const shaHexPattern = /^[0-9a-f]{40}$/;
+    const publishedCommit = typeof data?.publishedCommit === "string" && shaHexPattern.test(data.publishedCommit)
+      ? data.publishedCommit
+      : "";
     const errCode = typeof data?.error?.code === "string" ? data.error.code : "";
     const hasNoError = data !== null && data.error == null;
     const baseMatches = baseSha === expectedSha;
@@ -382,24 +386,37 @@ inspect_publish_once_result() {
     );
 
     let alreadyProcessedComplete = false;
+    let pendingPublishComplete = false;
     const statusEnv = parseJson(statusRaw);
     const statusData = statusEnv?.ok === true && isPlainObj(statusEnv?.data) ? statusEnv.data : null;
     const lastRun = isPlainObj(statusData?.lastRun) ? statusData.lastRun : null;
     const lastRunBase = typeof lastRun?.baseSha === "string" ? lastRun.baseSha : "";
     const lastRunResult = typeof lastRun?.result === "string" ? lastRun.result : "";
     const lastRunProj = typeof lastRun?.projectionStatus === "string" ? lastRun.projectionStatus : null;
+    const lastRunCommit = typeof lastRun?.publishedCommit === "string" ? lastRun.publishedCommit : "";
     const lastSuccess = typeof statusData?.lastSuccessfulSha === "string" ? statusData.lastSuccessfulSha : null;
     const statusShowsPartialForBase = lastRun !== null && lastRunBase === expectedSha && lastRunProj === "applied-partial";
 
     let stateError = "";
     const verifiedPath = verifiedPathFor();
-    if (directComplete) {
+    let rec = null;
+    try {
+      rec = readVerifiedRecord(verifiedPath);
+    } catch (err) {
+      stateError = err instanceof Error ? err.message : String(err);
+    }
+    const recordVerified = !stateError
+      && rec !== null
+      && rec.verified_base_sha === expectedSha
+      && (rec.verified_result === "published" || rec.verified_result === "up-to-date");
+
+    if (!stateError && directComplete) {
       try {
         writeVerifiedRecord(verifiedPath, result);
       } catch (err) {
         stateError = err instanceof Error ? err.message : String(err);
       }
-    } else if (status === 0 && ok && hasNoError && baseMatches && result === "already-processed") {
+    } else if (!stateError && status === 0 && ok && hasNoError && baseMatches && result === "already-processed") {
       const statusVerified = statusData !== null
         && lastRun !== null
         && lastRun.error == null
@@ -407,18 +424,7 @@ inspect_publish_once_result() {
         && (lastSuccess === null || lastSuccess === expectedSha)
         && ((lastRunResult === "published" && lastRunProj === "applied")
           || (lastRunResult === "up-to-date" && lastRunProj !== "applied-partial"));
-      let recordVerified = false;
-      let existingResult = null;
-      try {
-        const rec = readVerifiedRecord(verifiedPath);
-        if (rec && rec.verified_base_sha === expectedSha && (rec.verified_result === "published" || rec.verified_result === "up-to-date")) {
-          recordVerified = true;
-          existingResult = rec.verified_result;
-        }
-      } catch (err) {
-        stateError = err instanceof Error ? err.message : String(err);
-      }
-      if (!stateError && !statusShowsPartialForBase && (statusVerified || recordVerified)) {
+      if (!statusShowsPartialForBase && (statusVerified || recordVerified)) {
         alreadyProcessedComplete = true;
         if (statusVerified && !recordVerified) {
           try {
@@ -427,15 +433,31 @@ inspect_publish_once_result() {
             stateError = err instanceof Error ? err.message : String(err);
             alreadyProcessedComplete = false;
           }
-        } else if (recordVerified && existingResult !== null) {
-          // Verified state already on disk for expectedSha.
+        }
+      }
+    } else if (!stateError && status === 0 && ok && hasNoError && baseMatches && result === "published" && projStatus === null && publishedCommit) {
+      const pendingStatusVerified = statusData !== null
+        && lastRun !== null
+        && lastRunResult === "failed"
+        && lastRunBase === expectedSha
+        && lastRunCommit === publishedCommit
+        && lastRunProj === "applied";
+      if (!statusShowsPartialForBase && (pendingStatusVerified || recordVerified)) {
+        pendingPublishComplete = true;
+        if (!recordVerified) {
+          try {
+            writeVerifiedRecord(verifiedPath, "published");
+          } catch (err) {
+            stateError = err instanceof Error ? err.message : String(err);
+            pendingPublishComplete = false;
+          }
         }
       }
     }
 
-    const complete = !stateError && (directComplete || alreadyProcessedComplete);
+    const complete = !stateError && (directComplete || alreadyProcessedComplete || pendingPublishComplete);
     const needsCodegraph = (
-      (status === 0 && ok && result === "published" && projStatus === "applied-partial")
+      (ok && (result === "published" || result === "up-to-date") && projStatus === "applied-partial")
       || (status !== 0 && /AC_CODE_FACTS_UNAVAILABLE|AC_CODE_FACTS_NOT_READY|codegraph init/i.test(combined))
     );
     const summary = complete
@@ -487,12 +509,14 @@ resolve_writer_worktree_needing_codegraph() {
 }
 
 publish_release_projection() {
-  local sha="$1" cli_root="${2:-$ROOT}" install_flag="${3:-}" state_dir out_file err_file pre_status_file cg_status_file inspection wt_real
+  local sha="$1" cli_root="${2:-$ROOT}" install_flag="${3:-}" flush_base_sha state_dir out_file err_file pre_status_file cg_status_file inspection wt_real
   local status=0 complete needs_cg result base_sha summary
   local -a cli_cmd
 
   [[ -z "$install_flag" || "$install_flag" == "--allow-install" ]] || fail "unexpected install flag for publish_release_projection: $install_flag"
-  git cat-file -e "$sha:.archcontext/manifest.yaml" 2>/dev/null || return 0
+  flush_base_sha="$(git rev-parse --verify "${REMOTE}/main^{commit}")" || fail "unable to resolve ${REMOTE}/main commit."
+  git merge-base --is-ancestor "$sha" "$flush_base_sha" 2>/dev/null || fail "release commit $sha is not an ancestor of ${REMOTE}/main ($flush_base_sha)."
+  git cat-file -e "$flush_base_sha:.archcontext/manifest.yaml" 2>/dev/null || return 0
 
   state_dir="$(resolve_release_writer_state_dir)"
   mkdir -p "$state_dir"
@@ -519,13 +543,13 @@ publish_release_projection() {
 
   ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish status >"$pre_status_file" 2>/dev/null || : >"$pre_status_file"
   status=0
-  ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once --base-sha "$sha" >"$out_file" 2>"$err_file" || status=$?
+  ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once --base-sha "$flush_base_sha" >"$out_file" 2>"$err_file" || status=$?
   cat "$err_file" >&2
-  inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file" "$sha" "$pre_status_file" "$state_dir" "$cli_root")"
+  inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file" "$flush_base_sha" "$pre_status_file" "$state_dir" "$cli_root")"
   needs_cg="$(json_field needsCodegraph <<<"$inspection")"
 
   if [[ "$needs_cg" == "true" ]]; then
-    [[ -f "$cli_root/src/effects/architecture/archctx-provider.ts" && -f "$cli_root/src/effects/architecture/projection-config.ts" && -f "$cli_root/src/core/architecture/projection.ts" ]] || fail "guarded CodeGraph initializer is missing at $cli_root/src/effects/architecture/archctx-provider.ts; refusing unguarded codegraph retry."
+    [[ -f "$cli_root/src/effects/architecture/archctx-provider.ts" && -f "$cli_root/src/effects/architecture/projection-config.ts" && -f "$cli_root/src/effects/architecture/projection-writer.ts" && -f "$cli_root/src/core/architecture/projection.ts" ]] || fail "guarded CodeGraph initializer is missing at $cli_root/src/effects/architecture/archctx-provider.ts; refusing unguarded codegraph retry."
     ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish status >"$cg_status_file" 2>/dev/null || : >"$cg_status_file"
     if wt_real="$(resolve_writer_worktree_needing_codegraph "$state_dir" "$cg_status_file" 2>/dev/null)"; then
       echo "[release-owner] step: initialize CodeGraph in writer worktree $wt_real" >&2
@@ -534,20 +558,24 @@ publish_release_projection() {
         const { pathToFileURL } = require("node:url");
         const cliRoot = process.argv[1];
         const wtReal = process.argv[2];
+        const stateDir = process.argv[3];
+        const flushBaseSha = process.argv[4];
         const { indexPackageLocalCodeGraph } = await import(pathToFileURL(path.join(cliRoot, "src/effects/architecture/archctx-provider.ts")).href);
         const { DEFAULT_GLOBAL_ARCHITECTURE } = await import(pathToFileURL(path.join(cliRoot, "src/effects/architecture/projection-config.ts")).href);
         const { readArchitectureProjectionPolicy } = await import(pathToFileURL(path.join(cliRoot, "src/core/architecture/projection.ts")).href);
+        const { clearPartialProjectionWriterCache } = await import(pathToFileURL(path.join(cliRoot, "src/effects/architecture/projection-writer.ts")).href);
         indexPackageLocalCodeGraph(wtReal, {
           consumerRoot: cliRoot,
           policy: readArchitectureProjectionPolicy({ architecture: DEFAULT_GLOBAL_ARCHITECTURE }),
           env: process.env,
         });
-      ' "$cli_root" "$wt_real" >&2; then
+        clearPartialProjectionWriterCache(stateDir, wtReal, flushBaseSha);
+      ' "$cli_root" "$wt_real" "$state_dir" "$flush_base_sha" >&2; then
         ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish status >"$pre_status_file" 2>/dev/null || : >"$pre_status_file"
         status=0
-        ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once --base-sha "$sha" >"$out_file" 2>"$err_file" || status=$?
+        ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once --base-sha "$flush_base_sha" >"$out_file" 2>"$err_file" || status=$?
         cat "$err_file" >&2
-        inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file" "$sha" "$pre_status_file" "$state_dir" "$cli_root")"
+        inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file" "$flush_base_sha" "$pre_status_file" "$state_dir" "$cli_root")"
       fi
     fi
   fi
@@ -558,9 +586,9 @@ publish_release_projection() {
   summary="$(json_field summary <<<"$inspection")"
 
   if [[ "$complete" != "true" ]]; then
-    fail "arch projection publish once did not complete cleanly for release commit $sha: ${summary:-unknown}."
+    fail "arch projection publish once did not complete cleanly for release commit $sha (main tip $flush_base_sha): ${summary:-unknown}."
   fi
-  echo "[release-owner] OK: projection publish once ($result) for base ${base_sha:-$sha} (release $sha)." >&2
+  echo "[release-owner] OK: projection publish once ($result) for main tip ${base_sha:-$flush_base_sha} (containing release ${sha})." >&2
 }
 
 plan_prepare() {

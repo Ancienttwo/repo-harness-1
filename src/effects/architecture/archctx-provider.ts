@@ -1318,6 +1318,8 @@ export interface CodeGraphDestinationProbe {
 
 export type BootstrapWorktreeCodeGraphOptions = ArchctxProviderOptions & {
   readonly destinationProbe?: Omit<CodeGraphDestinationProbe, 'env' | 'pinDefaultDir'>;
+  /** Keep the primary checkout `.codegraph` index completely read-only (no `index seed` refresh on primary). */
+  readonly skipPrimaryRefresh?: boolean;
 };
 
 function isWslRuntime(probe: CodeGraphDestinationProbe): boolean {
@@ -1623,8 +1625,8 @@ export function bootstrapWorktreeCodeGraph(primaryRoot: string, worktreeRoot: st
   assertSafeCodeGraphDestination(worktreeRoot, { ...destinationProbe, pinDefaultDir: true });
 
   if (runtimePlatform !== 'win32' && effectiveCodeGraphDirName(worktreeRoot, destinationProbe) === CODEGRAPH_DEFAULT_DIR) {
-    // Only refresh primary when it already has a private CodeGraph index; never init primary.
-    if (hasPrivateCodeGraphIndex(join(primaryRoot, '.codegraph'))) {
+    // Only refresh primary when permitted and it already has a private CodeGraph index; never init primary.
+    if (options.skipPrimaryRefresh !== true && hasPrivateCodeGraphIndex(join(primaryRoot, '.codegraph'))) {
       try {
         runArchctxIndexSeed(primaryRoot, policy.requiredVersion, policy.timeoutMs, { ...options, env, policy });
       } catch (error) {

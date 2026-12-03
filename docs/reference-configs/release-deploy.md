@@ -98,10 +98,10 @@ the wait follows publishes that exited 0: run the same step again later; do not
 publish again. The settle above is the other case.
 
 `bash scripts/release-owner-steps.sh plan <version>` runs preflight and guard
-checks for `<version>`. When the release commit carries
-`.archcontext/manifest.yaml`, it flushes the architecture projection with
-`rh arch projection publish once --base-sha <sha>` (installing pinned `bun`
-dependencies into the source checkout if missing, and using
+checks for `<version>`. When the `origin/main` tip containing the release commit
+carries `.archcontext/manifest.yaml`, it flushes the architecture projection with
+`rh arch projection publish once --base-sha <main_tip_sha>` (installing pinned
+`bun` dependencies into the source checkout if missing, and using
 `ARCHCONTEXT_STATE_DIR`, defaulting to
 `${XDG_STATE_HOME:-$HOME/.local/state}/repo-harness/archcontext-writer`) before
 printing `Release GO`, the release commit, this command list, and the host
