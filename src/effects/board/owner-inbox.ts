@@ -4,7 +4,6 @@ import { basename, dirname, join } from 'node:path';
 import { bodyLinks, type BoardHostPortsV1, type BoardV1 } from '../../core/board/board';
 import { readMergeHold } from '../../core/board/merge';
 import {
-  DEFAULT_OWNER_DIGEST_TIMES,
   OWNER_DIGEST_EVENT_KIND,
   OWNER_DIGEST_LOCK_RELATIVE_PATH,
   OWNER_DIGEST_STATE_PROTOCOL,
@@ -21,10 +20,10 @@ import {
   mergeNotifyChannelProgress,
   notifyContentSha256,
   notifyEventRepositoryName,
-  parseDigestTimes,
   projectOwnerInbox,
   recordOwnerDigestPartialState,
   recordOwnerDigestSentState,
+  resolveConfiguredOwnerDigestTimes,
   reusableSentChunks,
   type BlockedBoardContextV1,
   type OwnerDigestStateV1,
@@ -60,6 +59,8 @@ export interface OwnerNotifyDeliveryV1 {
   readonly succeeded_channels: readonly NotifyChannel[];
   readonly failed_channels: readonly NotifyChannel[];
   readonly channel_chunks_sent?: Readonly<Partial<Record<NotifyChannel, number>>>;
+  readonly channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+  readonly channel_chunks_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
 }
 
 /** Core notify port for owner digests and urgent producers; composition root (`src/cli/index.ts`) supplies `postNotifyEventDetailed` when `peer-runtime` is selected. */
@@ -72,6 +73,8 @@ export type OwnerDigestNotify = (
     readonly text: string;
     readonly skip_channels?: readonly NotifyChannel[];
     readonly skip_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
+    readonly skip_channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+    readonly skip_chunks_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
   },
 ) => Promise<OwnerNotifyDeliveryV1>;
 
@@ -283,7 +286,8 @@ export function collectOwnerInbox(input: OwnerInboxCollectInput): OwnerInboxV1 {
  * and advances `last_sent_slot` only after every selected channel succeeds.
  */
 export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<OwnerDigestResultV1> {
-  const times = parseDigestTimes(input.times ?? DEFAULT_OWNER_DIGEST_TIMES);
+  const effectiveEnv = input.env ?? process.env;
+  const times = resolveConfiguredOwnerDigestTimes(input.times, effectiveEnv);
   const realNow = (input.real_now ?? input.now ?? (() => new Date()))();
   const effectiveNow = input.at ?? realNow;
   assertOwnerDigestNowAllowed(effectiveNow, realNow, input.dry_run === true);
@@ -327,13 +331,17 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
     const pendingForSlot = current.state.pending_slot?.slot === slot ? current.state.pending_slot : null;
     const alreadySent = pendingForSlot?.sent_channels ?? [];
     const alreadyChunks = reusableSentChunks(pendingForSlot?.sent_chunks, pendingForSlot?.content_sha256, contentSha256);
-    const delivery = await input.notify(input.env ?? process.env, {
+    const alreadyTargets = pendingForSlot?.channel_targets;
+    const alreadyChunksSha = alreadyChunks === undefined ? undefined : pendingForSlot?.chunk_sequence_sha256;
+    const delivery = await input.notify(effectiveEnv, {
       repository: notifyEventRepositoryName(inbox.repository),
       kind: OWNER_DIGEST_EVENT_KIND,
       data: buildOwnerDigestWebhookData(slot, inbox, text),
       text,
       ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
       ...(alreadyChunks !== undefined ? { skip_chunks: alreadyChunks } : {}),
+      ...(alreadyTargets !== undefined && Object.keys(alreadyTargets).length > 0 ? { skip_channel_targets: alreadyTargets } : {}),
+      ...(alreadyChunksSha !== undefined && Object.keys(alreadyChunksSha).length > 0 ? { skip_chunks_sha256: alreadyChunksSha } : {}),
     });
     if (delivery.status === 'not_configured') {
       return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
@@ -344,18 +352,33 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
         alreadyChunks,
         delivery.succeeded_channels,
         delivery.channel_chunks_sent,
+        alreadyTargets,
+        delivery.channel_targets,
+        alreadyChunksSha,
+        delivery.channel_chunks_sha256,
+        delivery.failed_channels,
       );
       const hasProgress = merged.sent_channels.length > 0 || merged.sent_chunks !== undefined;
       const nextContentSha256 = merged.sent_chunks !== undefined ? contentSha256 : undefined;
       const changed = pendingForSlot === null
         || merged.sent_channels.length !== alreadySent.length
         || JSON.stringify(merged.sent_chunks ?? null) !== JSON.stringify(pendingForSlot.sent_chunks ?? null)
-        || (nextContentSha256 ?? null) !== (pendingForSlot.content_sha256 ?? null);
+        || (nextContentSha256 ?? null) !== (pendingForSlot.content_sha256 ?? null)
+        || JSON.stringify(merged.channel_targets ?? null) !== JSON.stringify(pendingForSlot.channel_targets ?? null)
+        || JSON.stringify(merged.chunk_sequence_sha256 ?? null) !== JSON.stringify(pendingForSlot.chunk_sequence_sha256 ?? null);
       if (hasProgress && changed) {
         locked?.assertOwned();
         writeOwnerDigestStateAtomically(
           statePath,
-          recordOwnerDigestPartialState(current.state, slot, merged.sent_channels, merged.sent_chunks, nextContentSha256),
+          recordOwnerDigestPartialState(
+            current.state,
+            slot,
+            merged.sent_channels,
+            merged.sent_chunks,
+            nextContentSha256,
+            merged.channel_targets,
+            merged.chunk_sequence_sha256,
+          ),
         );
       } else if (!hasProgress && pendingForSlot !== null) {
         locked?.assertOwned();
@@ -405,7 +428,7 @@ export interface ScheduledOwnerDigestRunnerInput extends Omit<OwnerDigestRunInpu
 export function createScheduledOwnerDigestRunner(
   input: ScheduledOwnerDigestRunnerInput,
 ): (at: Date) => Promise<OwnerDigestResultV1 | null> {
-  const times = parseDigestTimes(input.times ?? DEFAULT_OWNER_DIGEST_TIMES);
+  const times = resolveConfiguredOwnerDigestTimes(input.times, input.env ?? process.env);
   const retryBackoffMs = Math.max(0, input.retry_backoff_ms ?? OWNER_DIGEST_RETRY_BACKOFF_MS);
   let emptyCheckedSlot: string | null = null;
   let retrySlot: string | null = null;

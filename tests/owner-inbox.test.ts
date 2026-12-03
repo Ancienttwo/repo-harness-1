@@ -4,8 +4,9 @@ import { dirname, join } from 'node:path';
 import { Command } from 'commander';
 import { assertBotEvent } from '../assets/herdr/github-events/bot-event.mjs';
 import { buildOwnerCommand, type OwnerCommandPorts } from '../src/cli/commands/autopilot';
-import { buildBoardCommand } from '../src/cli/commands/board';
+import { buildAdvisorTimerOwnerDigestRunner, buildBoardCommand } from '../src/cli/commands/board';
 import { buildPublicationCommand } from '../src/cli/commands/publication';
+import { seatLabels } from '../src/cli/commands/seats-labels';
 import { buildProgram } from '../src/cli/index';
 import type { AttentionHostPortsV1 } from '../src/core/board/attention-delivery';
 import { BOARD_PROTOCOL, type BoardHostPortsV1, type BoardItemV1, type BoardPullRequestV1, type BoardV1 } from '../src/core/board/board';
@@ -15,6 +16,8 @@ import {
   DECISION_HEADER,
   DEFAULT_OWNER_DIGEST_TIMES,
   MERGE_OUTCOME_UNKNOWN_EVENT_KIND,
+  OWNER_DIGEST_LOCK_RELATIVE_PATH,
+  OWNER_DIGEST_TIMES_ENV_KEY,
   OWNER_INBOX_KIND,
   OWNER_INBOX_PROTOCOL,
   OwnerInboxError,
@@ -33,7 +36,7 @@ import {
 } from '../src/core/board/owner-inbox';
 import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL, type BoardParentsV1 } from '../src/core/board/parents';
 import type { BoardCommentPageV1, BoardCommentV1 } from '../src/core/board/source';
-import { runAdvisorTimerCycle } from '../src/effects/board/advisor-timer';
+import { runAdvisorTimerCycle, startAdvisorTimer } from '../src/effects/board/advisor-timer';
 import { runAttentionWindow } from '../src/effects/board/attention-watch';
 import * as boardMergeModule from '../src/effects/board/merge';
 import * as pubMergeModule from '../src/effects/publication/merge-executor';
@@ -47,8 +50,12 @@ import {
   type OwnerDigestNotify,
   type OwnerNotifyDeliveryV1,
 } from '../src/effects/board/owner-inbox';
+import { resolveGitCommonDirectory } from '../src/effects/git/common-directory';
 import { gitSpawnSync } from '../src/effects/git/runner';
-import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../src/effects/terminal/herdr-core';
+import { acquireExclusiveDirectoryLock } from '../src/effects/locking/exclusive-directory-lock';
+import { RH_LABEL, advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../src/effects/terminal/herdr-core';
+import { notifyConfigPath } from '../src/effects/terminal/notify-read';
+import { postNotifyEventDetailed } from '../src/effects/terminal/notify-relay';
 import { commitAll, initGitRepo, tmpWorkspace } from './helpers/repo-fixture';
 
 const REPO = 'aimpact-inc/repo-harness';
@@ -590,6 +597,22 @@ describe('owner digest scheduling and empty suppression', () => {
     const cliInvalid = await runOwnerCli(['owner', 'digest', '--times', '99:00'], { cwd: () => repoRoot, host: unusedHost });
     expect(cliInvalid.exitCode).toBe(2);
     expect(JSON.parse(cliInvalid.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_invalid_option' });
+
+    // ExclusiveLockContentionError during live digest send maps cleanly to exit 1 JSON error.
+    const heldLock = acquireExclusiveDirectoryLock(resolveGitCommonDirectory(repoRoot), OWNER_DIGEST_LOCK_RELATIVE_PATH);
+    try {
+      const cliLocked = await runOwnerCli(['owner', 'digest', '--json'], {
+        cwd: () => repoRoot,
+        now: () => morning,
+        host: unusedHost,
+        notify,
+        collectInbox: () => nonEmptyInbox,
+      });
+      expect(cliLocked.exitCode).toBe(1);
+      expect(JSON.parse(cliLocked.stderr)).toMatchObject({ ok: false, error: 'owner_inbox_lock_busy' });
+    } finally {
+      heldLock.release();
+    }
   });
 
   test('partial channel and mid-chunk failure persists progress without advancing last_sent_slot and resumes via skip_channels and skip_chunks on retry', async () => {
@@ -728,6 +751,185 @@ describe('owner digest scheduling and empty suppression', () => {
       skip_chunks: undefined,
       text: formatOwnerInboxDigest(inbox)!,
     });
+
+    // End-to-end destination swap: replacing DISCORD_WEBHOOK_URL invalidates the old destination's chunk cursor
+    // and delivers from chunk 0 to the new destination while keeping unchanged completed channels skipped and
+    // storing only hashed destination identities (no raw URLs) in owner-digest-state.json.
+    const swapRepo = createTempGitRepo('rh-owner-digest-swap-');
+    const swapHome = tmpWorkspace('rh-owner-digest-swap-home-');
+    cleanupPaths.push(swapHome);
+    const swapEnv: NodeJS.ProcessEnv = { REPO_HARNESS_HOME: swapHome };
+    const OLD_DISCORD = 'https://discord.example/hook/old-dest';
+    const NEW_DISCORD = 'https://discord.example/hook/new-dest';
+    const SLACK_URL = 'https://slack.example/hook/slack-dest';
+    const NEW_SLACK = 'https://slack.example/hook/slack-dest-2';
+    const makeNotifyEnv = (discordUrl: string, slackUrl = SLACK_URL) => [
+      `WEBHOOK_URL='https://bot.example/routine'`,
+      `WEBHOOK_KEY='swap-secret-key'`,
+      `SLACK_WEBHOOK_URL='${slackUrl}'`,
+      `DISCORD_WEBHOOK_URL='${discordUrl}'`,
+      `TELEGRAM_BOT_TOKEN='123456:swap-telegram-token'`,
+      `TELEGRAM_CHAT_ID='-42'`,
+    ].join('\n') + '\n';
+    mkdirSync(join(swapHome, 'herdr'), { recursive: true, mode: 0o700 });
+    writeFileSync(notifyConfigPath(swapEnv), makeNotifyEnv(OLD_DISCORD), { mode: 0o600 });
+    const bigInbox: OwnerInboxV1 = {
+      protocol: OWNER_INBOX_PROTOCOL,
+      kind: OWNER_INBOX_KIND,
+      observed_at: morning.toISOString(),
+      repository: REPO,
+      parents: [3800],
+      items: Array.from({ length: 18 }, (_, i) => ({
+        parent: 3800,
+        target_kind: 'issue' as const,
+        target_number: 200 + i,
+        category: 'owner_question' as const,
+        question: `Confirm item #${i + 1} ${'context '.repeat(14)}`,
+        recommendation: 'Approve.',
+        default_action: null,
+        deadline: null,
+        url: `https://github.com/${REPO}/issues/${200 + i}#issuecomment-${3000 + i}`,
+        created_at: '2026-12-03T00:00:00.000Z',
+      })),
+    };
+    const wirePosts: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = [];
+    let oldDiscordCalls = 0;
+    let failNewSlackOnce = true;
+    const swapSend = (async (url: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = String(url);
+      wirePosts.push({ url: targetUrl, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      if (targetUrl === OLD_DISCORD) {
+        oldDiscordCalls += 1;
+        if (oldDiscordCalls === 2) return new Response('', { status: 429 });
+      }
+      if (targetUrl === NEW_SLACK && failNewSlackOnce) {
+        failNewSlackOnce = false;
+        return new Response('', { status: 500 });
+      }
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    const swapNotify: OwnerDigestNotify = (env, event) => postNotifyEventDetailed(env, event, swapSend);
+    const swapFirst = await runOwnerInboxDigest({
+      repo_root: swapRepo,
+      host: unusedHost,
+      env: swapEnv,
+      at: morning,
+      real_now: () => morning,
+      notify: swapNotify,
+      collect_inbox: () => bigInbox,
+    });
+    expect(swapFirst.outcome).toBe('failed');
+    const savedStateText = readFileSync(ownerDigestStatePath(swapRepo), 'utf8');
+    expect(savedStateText).not.toContain(OLD_DISCORD);
+    expect(savedStateText).not.toContain(SLACK_URL);
+    expect(readOwnerDigestState(swapRepo).state.pending_slot?.sent_chunks).toEqual({ discord: 1 });
+
+    // Swap DISCORD_WEBHOOK_URL (partial) + SLACK_WEBHOOK_URL (previously completed):
+    // Discord delivers all chunks from chunk 0 to NEW_DISCORD; NEW_SLACK is un-skipped and, on failure, removed from sent_channels.
+    writeFileSync(notifyConfigPath(swapEnv), makeNotifyEnv(NEW_DISCORD, NEW_SLACK), { mode: 0o600 });
+    const postsBeforeSwapRetry = wirePosts.length;
+    const swapRetry = await runOwnerInboxDigest({
+      repo_root: swapRepo,
+      host: unusedHost,
+      env: swapEnv,
+      at: retryAt,
+      real_now: () => retryAt,
+      notify: swapNotify,
+      collect_inbox: () => bigInbox,
+    });
+    expect(swapRetry.outcome).toBe('failed');
+    const swapRetryPosts = wirePosts.slice(postsBeforeSwapRetry);
+    const newDiscordPosts = swapRetryPosts.filter(post => post.url === NEW_DISCORD);
+    expect(newDiscordPosts.map(post => String(post.body.content)).join('\n')).toBe(formatOwnerInboxDigest(bigInbox)!);
+    expect(swapRetryPosts.some(post => post.url === NEW_SLACK)).toBe(true);
+    expect(swapRetryPosts.some(post => post.url === SLACK_URL || post.url === OLD_DISCORD)).toBe(false);
+    const afterSwapFailure = readOwnerDigestState(swapRepo).state.pending_slot;
+    expect(afterSwapFailure?.sent_channels).toEqual(expect.arrayContaining(['webhook', 'telegram', 'discord']));
+    expect(afterSwapFailure?.sent_channels).not.toContain('slack');
+
+    // Final retry delivers only to NEW_SLACK and advances last_sent_slot.
+    const postsBeforeFinal = wirePosts.length;
+    const swapFinal = await runOwnerInboxDigest({
+      repo_root: swapRepo,
+      host: unusedHost,
+      env: swapEnv,
+      at: retryAt,
+      real_now: () => retryAt,
+      notify: swapNotify,
+      collect_inbox: () => bigInbox,
+    });
+    expect(swapFinal.outcome).toBe('sent');
+    const finalPosts = wirePosts.slice(postsBeforeFinal);
+    expect(finalPosts.length).toBeGreaterThan(0);
+    expect(finalPosts.every(post => post.url === NEW_SLACK)).toBe(true);
+  });
+
+  test('watcher owner digest runner wires custom --times and REPO_HARNESS_OWNER_DIGEST_TIMES versus default 09:00,18:00 without real sends', async () => {
+    const repoRoot = createTempGitRepo('rh-watcher-times-');
+    const makeEmptyInbox = (at: Date): OwnerInboxV1 => ({
+      protocol: OWNER_INBOX_PROTOCOL,
+      kind: OWNER_INBOX_KIND,
+      observed_at: at.toISOString(),
+      repository: REPO,
+      parents: [3800],
+      items: [],
+    });
+    // Default 09:00,18:00: 08:35 is not due, 09:05 is due.
+    const defaultRunner = buildAdvisorTimerOwnerDigestRunner({
+      repo_root: repoRoot,
+      host: unusedHost,
+      env: {},
+      collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 9, 5, 0)),
+    });
+    expect(await defaultRunner(new Date(2026, 11, 3, 8, 35, 0))).toBeNull();
+    const defaultDue = await defaultRunner(new Date(2026, 11, 3, 9, 5, 0));
+    expect(defaultDue).toMatchObject({ outcome: 'skipped_empty', slot: '2026-12-03@09:00', times: ['09:00', '18:00'] });
+
+    // Configured via REPO_HARNESS_OWNER_DIGEST_TIMES=08:30,20:15: 08:25 is not due, 08:35 is due.
+    const envRunner = buildAdvisorTimerOwnerDigestRunner({
+      repo_root: repoRoot,
+      host: unusedHost,
+      env: { [OWNER_DIGEST_TIMES_ENV_KEY]: '08:30,20:15' },
+      collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 8, 35, 0)),
+    });
+    expect(await envRunner(new Date(2026, 11, 3, 8, 25, 0))).toBeNull();
+    const envDue = await envRunner(new Date(2026, 11, 3, 8, 35, 0));
+    expect(envDue).toMatchObject({ outcome: 'skipped_empty', slot: '2026-12-03@08:30', times: ['08:30', '20:15'] });
+
+    // Explicit --times overrides env and startAdvisorTimer forwards --times to --watch argv.
+    const flagRunner = buildAdvisorTimerOwnerDigestRunner({
+      repo_root: repoRoot,
+      host: unusedHost,
+      env: { [OWNER_DIGEST_TIMES_ENV_KEY]: '08:30,20:15' },
+      times: '07:45,19:30',
+      collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 7, 50, 0)),
+    });
+    expect(await flagRunner(new Date(2026, 11, 3, 7, 40, 0))).toBeNull();
+    const flagDue = await flagRunner(new Date(2026, 11, 3, 7, 50, 0));
+    expect(flagDue).toMatchObject({ outcome: 'skipped_empty', slot: '2026-12-03@07:45', times: ['07:45', '19:30'] });
+    expect(() => buildAdvisorTimerOwnerDigestRunner({ repo_root: repoRoot, host: unusedHost, env: {}, times: 'bad' })).toThrow(OwnerInboxError);
+
+    const startedArgvs: (readonly string[])[] = [];
+    startAdvisorTimer({
+      repository_id: 1,
+      repo_root: repoRoot,
+      cli: ['bun', 'rh'],
+      digest_times: ['07:45', '19:30'],
+      host: {
+        ...advisorTimerHostPorts(),
+        timers: () => ({ status: 'observed', timers: [] }),
+        startTimer: (_repoId, _cwd, argv) => { startedArgvs.push(argv); return { status: 'started', address: 't-timer' }; },
+      },
+    });
+    expect(startedArgvs).toEqual([['bun', 'rh', 'board', 'advisor-timer', '--watch', '--times', '07:45,19:30']]);
+  });
+
+  test('seatLabels adds repo-harness.notify=on when bound to issue, pr, or parent and omits it when unbound', () => {
+    expect(seatLabels('worker', { repositoryId: '1', issue: '42' })?.[RH_LABEL.notify]).toBe('on');
+    expect(seatLabels('gatekeeper', { repositoryId: '1', pr: '99' })?.[RH_LABEL.notify]).toBe('on');
+    expect(seatLabels('worker', { repositoryId: '1', parent: '10' })?.[RH_LABEL.notify]).toBe('on');
+    expect(seatLabels('orchestrator', { repositoryId: '1' })?.[RH_LABEL.notify]).toBeUndefined();
+    expect(seatLabels('advisor', { repositoryId: '1' })?.[RH_LABEL.notify]).toBeUndefined();
   });
 
   test('resident advisor-timer cycle runs scheduled owner digests at 09:00 and 18:00 without polling non-due or empty slots', async () => {

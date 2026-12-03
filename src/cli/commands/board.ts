@@ -43,8 +43,18 @@ import { publishSeatReceipt, readSeatReceipt } from '../../effects/review/review
 import { agyReviewSource } from '../../effects/board/agy-review-session';
 import { ReviewPublishError } from '../../effects/review/review-publish';
 import { runBoardMerge, type BoardMergeResultV1 } from '../../effects/board/merge';
-import { buildMergeOutcomeUnknownNotifyEvent } from '../../core/board/owner-inbox';
-import { createScheduledOwnerDigestRunner, type OwnerDigestNotify } from '../../effects/board/owner-inbox';
+import {
+  OwnerInboxError,
+  buildMergeOutcomeUnknownNotifyEvent,
+  parseDigestTimes,
+  resolveConfiguredOwnerDigestTimes,
+} from '../../core/board/owner-inbox';
+import {
+  createScheduledOwnerDigestRunner,
+  type OwnerDigestNotify,
+  type OwnerDigestResultV1,
+  type ScheduledOwnerDigestRunnerInput,
+} from '../../effects/board/owner-inbox';
 import { seatLaunch, SeatProviderUnavailableError } from './seats';
 import { runBoardCloseout, stopCodegraphServers } from '../../effects/board/closeout';
 import { formatBoardReapText } from '../../core/board/reap';
@@ -508,8 +518,9 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
   const advisorTimer = board.command('advisor-timer')
     .description('Resident per-repository timer that asks the live advisor for a dispatch plan (cadence_minutes when auto-pilot is on, 120 minutes when off)')
     .option('--watch', 'Stay resident inside the hc terminal that `advisor-timer start` opens')
-    .action(async (options: { watch?: boolean }) => {
-      if (options.watch === true) return watchAdvisorTimer(host, advisorTimerHost, notify);
+    .option('--times <HH:MM,HH:MM>', 'Two local owner digest times as HH:MM,HH:MM (default REPO_HARNESS_OWNER_DIGEST_TIMES or 09:00,18:00)')
+    .action(async (options: { watch?: boolean; times?: string }) => {
+      if (options.watch === true) return watchAdvisorTimer(host, advisorTimerHost, notify, options.times);
       guarded(() => {
         throw new AdvisorTimerError('pass --watch (inside an advisor-timer hc terminal) or run `rh board advisor-timer start`');
       })({});
@@ -517,24 +528,38 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
   advisorTimer.command('start')
     .description('Start the resident advisor timer (--watch) of this repository in a new hc terminal, unless one is live')
     .option('--repository <id>', 'Numeric GitHub repository id (skip the GitHub read when already known)')
-    .action((options: { repository?: string }) => guarded(() => {
-      const repoRoot = process.cwd();
-      let repositoryId: number;
-      if (options.repository !== undefined) {
-        if (!/^[1-9][0-9]*$/u.test(options.repository)) throw new AdvisorTimerError('--repository must be a positive integer GitHub repository id');
-        repositoryId = Number(options.repository);
-      } else {
-        repositoryId = readRepositoryId({ repo_root: repoRoot, timeout_ms: ADVISOR_TIMER_START_TIMEOUT_MS });
+    .option('--times <HH:MM,HH:MM>', 'Two local owner digest times passed to the resident watcher (default REPO_HARNESS_OWNER_DIGEST_TIMES or 09:00,18:00)')
+    .action((options: { repository?: string; times?: string }) => {
+      try {
+        const repoRoot = process.cwd();
+        const digestTimes = options.times === undefined ? undefined : parseDigestTimes(options.times);
+        let repositoryId: number;
+        if (options.repository !== undefined) {
+          if (!/^[1-9][0-9]*$/u.test(options.repository)) throw new AdvisorTimerError('--repository must be a positive integer GitHub repository id');
+          repositoryId = Number(options.repository);
+        } else {
+          repositoryId = readRepositoryId({ repo_root: repoRoot, timeout_ms: ADVISOR_TIMER_START_TIMEOUT_MS });
+        }
+        // Isolate the resident Bun process from checkout `.env` and `bunfig.toml` preloads (same form as `board-read.ts`).
+        const result = startAdvisorTimer({
+          repository_id: repositoryId,
+          repo_root: repoRoot,
+          cli: [process.execPath, '--no-env-file', `--config=${devNull}`, CLI_ENTRY],
+          host: advisorTimerHost,
+          ...(digestTimes === undefined ? {} : { digest_times: digestTimes }),
+        });
+        process.stdout.write(`${result.started ? 'Started' : 'Already live:'} the advisor timer of repository ${repositoryId} in hc terminal ${result.address}.\n`);
+      } catch (error) {
+        if (error instanceof OwnerInboxError) {
+          process.stderr.write(`${JSON.stringify({ ok: false, error: error.code, message: error.message })}\n`);
+          process.exitCode = error.code === 'owner_inbox_invalid_option' ? 2 : 1;
+          return;
+        }
+        if (!(error instanceof AdvisorTimerError || error instanceof BoardCollectError || error instanceof BoardSourceError)) throw error;
+        process.stderr.write(`${JSON.stringify({ ok: false, error: error.name, message: error.message })}\n`);
+        process.exitCode = 1;
       }
-      // Isolate the resident Bun process from checkout `.env` and `bunfig.toml` preloads (same form as `board-read.ts`).
-      const result = startAdvisorTimer({
-        repository_id: repositoryId,
-        repo_root: repoRoot,
-        cli: [process.execPath, '--no-env-file', `--config=${devNull}`, CLI_ENTRY],
-        host: advisorTimerHost,
-      });
-      process.stdout.write(`${result.started ? 'Started' : 'Already live:'} the advisor timer of repository ${repositoryId} in hc terminal ${result.address}.\n`);
-    })({}));
+    });
   board.command('parents')
     .description('List the open parent issues of this repository: open issues with sub-issues, their progress and live hc seat count (takes --json)')
     .action((_options: BoardOptions, command: Command) => {
@@ -910,11 +935,25 @@ async function watchAttention(
   }
 }
 
+/** Build the resident advisor-timer owner digest runner with configured `--times`, env `REPO_HARNESS_OWNER_DIGEST_TIMES`, or default `09:00,18:00`. */
+export function buildAdvisorTimerOwnerDigestRunner(input: Omit<ScheduledOwnerDigestRunnerInput, 'times'> & {
+  readonly times?: string | readonly string[];
+}): (at: Date) => Promise<OwnerDigestResultV1 | null> {
+  const effectiveEnv = input.env ?? process.env;
+  const resolvedTimes = resolveConfiguredOwnerDigestTimes(input.times, effectiveEnv);
+  return createScheduledOwnerDigestRunner({
+    ...input,
+    env: effectiveEnv,
+    times: resolvedTimes,
+  });
+}
+
 /** Resident per-repository advisor dispatch-plan timer loop (#3762). Handles transient board, quota and state errors and continues. */
 async function watchAdvisorTimer(
   host: BoardHostPortsV1,
   advisorTimerHost: AdvisorTimerHostPortsV1,
   notify?: OwnerDigestNotify,
+  digestTimes?: string,
 ): Promise<void> {
   try {
     const repositoryId = advisorTimerTerminalRepository(advisorTimerHost);
@@ -936,17 +975,23 @@ async function watchAdvisorTimer(
         isAdvisorInReset: isAdvisorSeatInReset,
       },
     });
-    const runOwnerDigest = createScheduledOwnerDigestRunner({
+    const runOwnerDigest = buildAdvisorTimerOwnerDigestRunner({
       repo_root: repoRoot,
       host,
       env: process.env,
       notify,
+      times: digestTimes,
     });
     const logPath = advisorTimerLogPath(repositoryId);
     for (;;) {
       await runAdvisorTimerCycle({ repository_id: repositoryId, tick, log_path: logPath, run_owner_digest: runOwnerDigest });
     }
   } catch (error) {
+    if (error instanceof OwnerInboxError) {
+      process.stderr.write(`${JSON.stringify({ ok: false, error: error.code, message: error.message })}\n`);
+      process.exitCode = error.code === 'owner_inbox_invalid_option' ? 2 : 1;
+      return;
+    }
     if (!(error instanceof AdvisorTimerError || error instanceof BoardCollectError || error instanceof BoardSourceError || error instanceof AutopilotError)) throw error;
     process.stderr.write(`${JSON.stringify({ ok: false, error: error.name, message: error.message })}\n`);
     process.exitCode = 1;

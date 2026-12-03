@@ -16,8 +16,9 @@ import {
 } from '../../core/board/owner-inbox';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
 import { redactSecretValue } from '../../core/evidence/redaction';
+import { sha256Hex } from '../../core/evidence/sha256';
 import type { JsonValue } from '../../core/evidence/types';
-import { redactSecretAssignments, replaceSecrets } from '../../core/security/secret-patterns';
+import { ABSENT_ASSIGNMENT_VALUE, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../core/security/secret-patterns';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
 import {
@@ -64,6 +65,10 @@ export interface NotifyEventInputV1 {
   readonly skip_channels?: readonly NotifyChannel[];
   /** Optional per-channel count of leading chunks already confirmed on an earlier attempt. */
   readonly skip_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
+  /** Optional per-channel SHA-256 destination fingerprints matching `skip_channels` / `skip_chunks`. */
+  readonly skip_channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+  /** Optional per-channel SHA-256 rendered-chunk-sequence fingerprints matching `skip_chunks`. */
+  readonly skip_chunks_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
 }
 
 export interface NotifyEventDeliveryResultV1 {
@@ -72,6 +77,10 @@ export interface NotifyEventDeliveryResultV1 {
   readonly failed_channels: readonly NotifyChannel[];
   /** Confirmed prefix chunk counts for channels that failed mid-stream on multi-chunk payloads. */
   readonly channel_chunks_sent?: Readonly<Partial<Record<NotifyChannel, number>>>;
+  /** Non-secret SHA-256 destination fingerprints for channels with completed or partial progress. */
+  readonly channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+  /** SHA-256 fingerprints of the rendered chunk sequence for channels in `channel_chunks_sent`. */
+  readonly channel_chunks_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
 }
 
 export interface BlockedTurnClassifyInputV1 {
@@ -110,9 +119,13 @@ function targets(
     && (state === 'blocked' || config[`${CHANNEL_NAMES[target.channel]}_NOTIFY_DONE` as typeof NOTIFY_DONE_KEYS[number]] === '1'));
 }
 
-const SAFE_GITHUB_PERMALINK_PATTERN = /(?<![A-Za-z0-9+.:/@-])https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?(?![A-Za-z0-9+/_?&=%@#-])/u;
-const SAFE_GITHUB_PERMALINK_WHOLE_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?$/u;
-const BARE_USERINFO_URL_PATTERN = /https?:\/\/[^\s/@]+@[^\s<>"']+/gi;
+const SAFE_GITHUB_PERMALINK_PATTERN = /(?<![A-Za-z0-9+.:/@-])https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?(?![A-Za-z0-9+/_?&=%@#-])/u;
+const SAFE_GITHUB_PERMALINK_WHOLE_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?$/u;
+const SAFE_ENTROPY_PRESERVED_PATTERN = new RegExp(
+  `${SAFE_GITHUB_PERMALINK_PATTERN.source}|(?<![A-Za-z0-9+/_-])sha256:[0-9a-f]{64}(?![A-Za-z0-9+/_-])`,
+  'gu',
+);
+const BARE_USERINFO_URL_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@[^\s<>"']+/gi;
 const SHA40_FIELDS: ReadonlySet<string> = new Set(['head_sha', 'subject_sha', 'commit', 'sha']);
 const SHA40_PATTERN = /^[0-9a-f]{40}$/iu;
 const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
@@ -127,7 +140,7 @@ const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
   'owner_park_category',
   'status',
 ]);
-const SAFE_REPOSITORY_PATTERN = /^[A-Za-z0-9._-]{1,31}(?:\/[A-Za-z0-9._-]{1,31})?$/u;
+const SAFE_REPOSITORY_PATTERN = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}|[A-Za-z0-9._-]{1,100})$/u;
 
 function isTypedNotifyEntropyExemptLeaf(key: string | undefined, value: string): boolean {
   if (key === undefined) return false;
@@ -149,30 +162,37 @@ function notifyKnownSecrets(env: NodeJS.ProcessEnv, config: NotifyConfig): reado
 function scrubResidualSecrets(text: string): string {
   return redactSecretAssignments(
     replaceSecrets(text).replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]'),
+    { caseInsensitiveKeys: true, allowQuotedKeys: true },
   );
 }
 
 /**
- * Redact outbound notification text with canonical D6 secret-value + high-entropy redaction plus
- * structured secret-pattern scrubbing. Safe public GitHub issue/PR/comment permalinks remain clickable
- * while still being scanned against every known env/config secret.
+ * Redact outbound notification text in three ordered stages so high-entropy hashing never breaks
+ * structured URL/assignment detectors:
+ * 1. Exact literal replacement of known env/config secrets (`entropyExempt: true`),
+ * 2. Structured credential scrubbing (`replaceSecrets`, scheme-agnostic userinfo URLs, and
+ *    case-insensitive/quoted credential assignments including `Authorization` and escaped `#`),
+ * 3. High-entropy D6 redaction over remaining spans, preserving public GitHub permalinks (up to
+ *    GitHub's 39-char owner / 100-char repo limits) and already-hashed `sha256:<64hex>` tokens.
  */
 function redactNotifyText(text: string, knownSecrets: readonly string[]): string {
+  const withoutKnown = redactSecretValue(text, knownSecrets, { entropyExempt: true });
+  const scrubbed = scrubResidualSecrets(withoutKnown);
   let out = '';
   let cursor = 0;
-  const pattern = new RegExp(SAFE_GITHUB_PERMALINK_PATTERN.source, 'gu');
+  const pattern = new RegExp(SAFE_ENTROPY_PRESERVED_PATTERN.source, 'gu');
   let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
+  while ((match = pattern.exec(scrubbed)) !== null) {
     if (match.index > cursor) {
-      out += redactSecretValue(text.slice(cursor, match.index), knownSecrets);
+      out += redactSecretValue(scrubbed.slice(cursor, match.index), []);
     }
-    out += redactSecretValue(match[0], knownSecrets, { entropyExempt: true });
+    out += match[0];
     cursor = match.index + match[0].length;
   }
-  if (cursor < text.length) {
-    out += redactSecretValue(text.slice(cursor), knownSecrets);
+  if (cursor < scrubbed.length) {
+    out += redactSecretValue(scrubbed.slice(cursor), []);
   }
-  return scrubResidualSecrets(out);
+  return out;
 }
 
 function toJsonValue(value: unknown): JsonValue {
@@ -192,14 +212,19 @@ function toJsonValue(value: unknown): JsonValue {
 
 /**
  * Redact every string leaf in outbound notification `data` before constructing `botEvent` or channel payloads.
- * Entropy exemption applies strictly to typed non-prose structural fields (`sha`, `repository`, short enum IDs,
- * exact GitHub permalinks on `url`); all free-text fields (`question`, `recommendation`, `default_action`, `text`,
- * `message`, etc.) take full high-entropy + secret-pattern redaction.
+ * Secret-named object keys redact their value directly; entropy exemption applies strictly to typed non-prose
+ * structural fields (`sha`, `repository`, short enum IDs, exact GitHub permalinks on `url`); all free-text
+ * fields (`question`, `recommendation`, `default_action`, `text`, `message`, etc.) take full redaction.
  */
 function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly string[]): Record<string, unknown> {
   const walk = (value: JsonValue, path: readonly string[]): JsonValue => {
     if (typeof value === 'string') {
       const key = path[path.length - 1];
+      if (key !== undefined && isSecretFieldName(key)) {
+        const trimmed = value.trim();
+        if (trimmed === '' || ABSENT_ASSIGNMENT_VALUE.test(trimmed)) return value;
+        return '[REDACTED]';
+      }
       if (isTypedNotifyEntropyExemptLeaf(key, value)) {
         return scrubResidualSecrets(redactSecretValue(value, knownSecrets, { entropyExempt: true }));
       }
@@ -214,6 +239,26 @@ function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly 
     return value;
   };
   return walk(toJsonValue(data), []) as Record<string, unknown>;
+}
+
+/** Deterministic non-secret SHA-256 identity of one configured notify channel destination. */
+function targetDestinationSha256(config: NotifyConfig, channel: NotifyChannel): string {
+  switch (channel) {
+    case 'webhook':
+      return sha256Hex(`webhook\0${config.WEBHOOK_URL}`);
+    case 'slack':
+      return sha256Hex(`slack\0${config.SLACK_WEBHOOK_URL}`);
+    case 'discord':
+      return sha256Hex(`discord\0${config.DISCORD_WEBHOOK_URL}`);
+    case 'telegram':
+      return sha256Hex(`telegram\0${config.TELEGRAM_BOT_TOKEN}\0${config.TELEGRAM_CHAT_ID}`);
+  }
+}
+
+/** Deterministic SHA-256 fingerprint of the rendered chunk sequence for one notify channel target. */
+function targetChunksSha256(target: Target, safeText: string): string {
+  if (target.channel === 'webhook') return sha256Hex(safeText);
+  return sha256Hex(JSON.stringify(target.bodies));
 }
 
 async function sendTargetBodies(
@@ -322,23 +367,44 @@ export async function postNotifyEventDetailed(
   const includeHumanChannels = postEventAllowsHumanChannels({ kind: event.kind, data: safeData });
   const skip = new Set<NotifyChannel>(event.skip_channels ?? []);
   const selected = targets(config, 'blocked', envelope, safeText, includeHumanChannels)
-    .filter(target => !skip.has(target.channel));
-  const outcomes = await Promise.all(selected.map(async (target) => {
-    const startChunk = event.skip_chunks?.[target.channel] ?? 0;
+    .map(target => ({
+      target,
+      targetSha: targetDestinationSha256(config, target.channel),
+      chunksSha: targetChunksSha256(target, safeText),
+    }))
+    .filter(({ target, targetSha }) => {
+      if (!skip.has(target.channel)) return true;
+      const recordedTarget = event.skip_channel_targets?.[target.channel];
+      return recordedTarget !== undefined && recordedTarget !== targetSha;
+    });
+  const outcomes = await Promise.all(selected.map(async ({ target, targetSha, chunksSha }) => {
+    const recordedTarget = event.skip_channel_targets?.[target.channel];
+    const recordedChunksSha = event.skip_chunks_sha256?.[target.channel];
+    const targetMismatch = recordedTarget !== undefined && recordedTarget !== targetSha;
+    const chunksMismatch = recordedChunksSha !== undefined && recordedChunksSha !== chunksSha;
+    const startChunk = targetMismatch || chunksMismatch ? 0 : (event.skip_chunks?.[target.channel] ?? 0);
     const outcome = await sendTargetBodies(send, target, startChunk);
-    return { channel: target.channel, ok: outcome.ok, sentChunks: outcome.sentChunks };
+    return { channel: target.channel, ok: outcome.ok, sentChunks: outcome.sentChunks, targetSha, chunksSha };
   }));
   const succeeded = outcomes.filter(entry => entry.ok).map(entry => entry.channel);
   const failed = outcomes.filter(entry => !entry.ok).map(entry => entry.channel);
   const partialChunks: Partial<Record<NotifyChannel, number>> = {};
+  const channelTargets: Partial<Record<NotifyChannel, string>> = {};
+  const channelChunksSha: Partial<Record<NotifyChannel, string>> = {};
   for (const entry of outcomes) {
-    if (!entry.ok && entry.sentChunks > 0) partialChunks[entry.channel] = entry.sentChunks;
+    channelTargets[entry.channel] = entry.targetSha;
+    if (!entry.ok) {
+      channelChunksSha[entry.channel] = entry.chunksSha;
+      if (entry.sentChunks > 0) partialChunks[entry.channel] = entry.sentChunks;
+    }
   }
   return Object.freeze({
     status: failed.length === 0 ? 'sent' : 'failed',
     succeeded_channels: Object.freeze(succeeded),
     failed_channels: Object.freeze(failed),
     ...(Object.keys(partialChunks).length > 0 ? { channel_chunks_sent: Object.freeze(partialChunks) } : {}),
+    ...(Object.keys(channelTargets).length > 0 ? { channel_targets: Object.freeze(channelTargets) } : {}),
+    ...(Object.keys(channelChunksSha).length > 0 ? { channel_chunks_sha256: Object.freeze(channelChunksSha) } : {}),
   });
 }
 

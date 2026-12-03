@@ -839,6 +839,7 @@ export function startAdvisorTimer(input: {
   readonly repo_root: string;
   readonly cli: readonly [string, ...string[]];
   readonly host: AdvisorTimerHostPortsV1;
+  readonly digest_times?: readonly [string, string];
 }): { readonly address: string; readonly started: boolean } {
   const refuse = (detail: string) => new AdvisorTimerError(`hc did not start the advisor timer: ${detail}`);
   let commonDir: string;
@@ -853,7 +854,14 @@ export function startAdvisorTimer(input: {
       if (read.status === 'failed') throw refuse(read.detail);
       const live = read.timers.find(timer => timer.state === 'live');
       if (live !== undefined) return { address: live.address, started: false };
-      const started = input.host.startTimer(input.repository_id, input.repo_root, [...input.cli, 'board', 'advisor-timer', '--watch']);
+      const argv: readonly [string, ...string[]] = [
+        ...input.cli,
+        'board',
+        'advisor-timer',
+        '--watch',
+        ...(input.digest_times === undefined ? [] : ['--times', input.digest_times.join(',')]),
+      ];
+      const started = input.host.startTimer(input.repository_id, input.repo_root, argv);
       if (started.status === 'failed') throw refuse(started.detail);
       return { address: started.address, started: true };
     });

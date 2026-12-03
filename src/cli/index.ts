@@ -580,6 +580,8 @@ export function buildProgram(): Command {
           readonly text: string;
           readonly skip_channels?: readonly ('webhook' | 'slack' | 'discord' | 'telegram')[];
           readonly skip_chunks?: Readonly<Partial<Record<'webhook' | 'slack' | 'discord' | 'telegram', number>>>;
+          readonly skip_channel_targets?: Readonly<Partial<Record<'webhook' | 'slack' | 'discord' | 'telegram', string>>>;
+          readonly skip_chunks_sha256?: Readonly<Partial<Record<'webhook' | 'slack' | 'discord' | 'telegram', string>>>;
         },
       ) => (await import('../effects/terminal/notify-relay')).postNotifyEventDetailed(env, event)
     : undefined;

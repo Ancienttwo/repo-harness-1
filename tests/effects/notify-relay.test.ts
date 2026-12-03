@@ -237,7 +237,7 @@ describe('notify relay', () => {
         data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
         text: longDigest,
       }, send);
-      expect(first).toEqual({
+      expect(first).toMatchObject({
         status: 'failed',
         succeeded_channels: ['webhook', 'slack', 'discord'],
         failed_channels: ['telegram'],
@@ -258,7 +258,7 @@ describe('notify relay', () => {
         text: longDigest,
         skip_channels: first.succeeded_channels,
       }, send);
-      expect(retry).toEqual({ status: 'sent', succeeded_channels: ['telegram'], failed_channels: [] });
+      expect(retry).toMatchObject({ status: 'sent', succeeded_channels: ['telegram'], failed_channels: [] });
       const retryCalls = f.calls.slice(callsBeforeRetry);
       expect(retryCalls.every(call => call.url.includes('telegram.org'))).toBe(true);
       expect(retryCalls.length).toBeGreaterThan(1);
@@ -343,7 +343,7 @@ describe('notify relay', () => {
         data: { detail: `failed with ${anthropicKey} on ${rawCredUrl}` },
         text: `debug ${ghToken}`,
       }, send);
-      expect(unknownResult).toEqual({ status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] });
+      expect(unknownResult).toMatchObject({ status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] });
       expect(f.calls.slice(beforeUnknown).map(call => call.url)).toEqual(['https://bot.example/routine']);
       const unknownWire = JSON.stringify(f.calls.slice(beforeUnknown).map(call => call.body));
       for (const leaked of [ghToken, anthropicKey, 'alice:shortpass']) expect(unknownWire).not.toContain(leaked);
@@ -371,6 +371,8 @@ describe('notify relay', () => {
       expect(containsSecret('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe(false);
       expect(redactSecretAssignments('PASSWORD=none#S3cret!')).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments('PASSWORD=#S3cret!')).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=foo\\ #bar')).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=foo\\\\ #inline')).toBe('PASSWORD=[REDACTED] #inline');
       expect(redactSecretAssignments('PASSWORD="my secret pass" before release')).toBe('PASSWORD=[REDACTED] before release');
       expect(redactSecretAssignments("PASSWORD='my #secret pass' # note")).toBe('PASSWORD=[REDACTED] # note');
       expect(redactSecretAssignments('PASSWORD="my \\"escaped\\" secret" API_KEY=none#Tok2')).toBe('PASSWORD=[REDACTED] API_KEY=[REDACTED]');
@@ -378,44 +380,70 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD=none # inline note')).toBe('PASSWORD=none # inline note');
       expect(redactSecretAssignments('PASSWORD= # empty comment')).toBe('PASSWORD= # empty comment');
       expect(redactSecretAssignments('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted')).toBe('PASSWORD=""\nAPI_KEY=\'\'\nTOKEN=<unset>\nSECRET=redacted');
+      expect(redactSecretAssignments('{"password": "json pass", "authorization": "Basic dXNlcjpzZWNyZXQ="}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
+        .toBe('{"password": [REDACTED], "authorization": [REDACTED]}');
+      expect(redactSecretAssignments('password: yaml secret\napi_key: short-yaml-key', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
+        .toBe('password: [REDACTED]\napi_key: [REDACTED]');
 
+      // Pre-entropy structured credential scrubbing (long-username postgres URLs, long-hostname ?token= URLs,
+      // JSON/lowercase YAML/Authorization assignments, escaped `#`, and >31-char GitHub owner/repo permalinks).
+      const longPgUser = 'very_long_postgres_service_username_12345';
+      const longPgCredUrl = `postgres://${longPgUser}:shortDbPass@db.internal.example:5432/app`;
+      const longPgBareUrl = `postgres://${longPgUser}@db.internal.example:5432/app`;
+      const longHostTokenUrl = 'https://very-long-first-hostname-label-over-32-chars.example.com/hook?token=shortTok9';
+      const longOwner = 'a'.repeat(39);
+      const longRepo = 'r'.repeat(64);
+      const longGithubUrl = `https://github.com/${longOwner}/${longRepo}/issues/3819#issuecomment-5555`;
       const beforeAssign = f.calls.length;
       const assignDigest = await postNotifyEventDetailed(f.env, {
         repository: 'repo-harness',
         kind: 'owner.digest',
         data: {
           slot: '2026-12-03@18:00',
+          repository: `${longOwner}/${longRepo}`,
           item_count: 1,
           text: [
-            'Owner inbox: rotate PASSWORD=none#S3cret!',
+            'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
             'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+            `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
+            '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
+            "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
             'Keep API_KEY=none # safe placeholder',
-            `URL: ${safeUrl}`,
+            `URL: ${longGithubUrl}`,
           ].join('\n'),
           items: [{
             target_number: 3819,
-            question: 'Rotate PASSWORD=none#S3cret! and PASSWORD="my secret pass"',
-            recommendation: "Replace PASSWORD='my #secret pass' with PASSWORD=<unset>",
-            url: safeUrl,
+            question: `Rotate PASSWORD=none#S3cret! and ${longPgCredUrl} and ${longHostTokenUrl}`,
+            recommendation: `Replace PASSWORD='my #secret pass' with PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}`,
+            url: longGithubUrl,
           }],
         },
         text: [
-          'Owner inbox: rotate PASSWORD=none#S3cret!',
+          'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
           'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+          `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
+          '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
+          "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
           'Keep API_KEY=none # safe placeholder',
-          `URL: ${safeUrl}`,
+          `URL: ${longGithubUrl}`,
         ].join('\n'),
       }, send);
       expect(assignDigest.status).toBe('sent');
       const assignCalls = f.calls.slice(beforeAssign);
       expect(assignCalls).toHaveLength(4);
       const assignWire = JSON.stringify(assignCalls.map(call => call.body));
-      for (const leaked of ['none#S3cret!', 'S3cret!', 'my secret pass', 'secret pass', 'my #secret pass', '#secret']) {
+      for (const leaked of [
+        'none#S3cret!', 'S3cret!', 'foo\\ #bar', '#bar', 'my secret pass', 'secret pass', 'my #secret pass', '#secret',
+        longPgUser, 'shortDbPass', 'db.internal.example', 'shortTok9', 'json secret', 'dXNlcjpzZWNyZXQ=', 'yaml secret pass', 'short-bearer',
+      ]) {
         expect(assignWire).not.toContain(leaked);
       }
       expect(assignWire).toContain('API_KEY=none # safe placeholder');
       expect(assignWire).toContain('PASSWORD=<unset>');
-      expect(assignWire).toContain(safeUrl);
+      expect(assignWire).toContain(longGithubUrl);
+      const assignBotData = assignCalls[0]!.body.data as { repository: string; items: Array<{ url: string }> };
+      expect(assignBotData.repository).toBe(`${longOwner}/${longRepo}`);
+      expect(assignBotData.items[0]!.url).toBe(longGithubUrl);
     } finally { f.cleanup(); }
   });
 
@@ -451,12 +479,14 @@ describe('notify relay', () => {
         data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
         text: longDigest,
       }, send);
-      expect(first).toEqual({
+      expect(first).toMatchObject({
         status: 'failed',
         succeeded_channels: ['webhook', 'slack', 'telegram'],
         failed_channels: ['discord'],
         channel_chunks_sent: { discord: 1 },
       });
+      expect(first.channel_targets?.discord).toMatch(/^[0-9a-f]{64}$/u);
+      expect(first.channel_chunks_sha256?.discord).toMatch(/^[0-9a-f]{64}$/u);
       const firstDiscordChunk = String(f.calls.find(call => call.url === DISCORD)!.body.content);
       const beforeRetry = f.calls.length;
       failSecondDiscordChunk = false;
@@ -468,14 +498,36 @@ describe('notify relay', () => {
         text: longDigest,
         skip_channels: first.succeeded_channels,
         skip_chunks: first.channel_chunks_sent,
+        skip_channel_targets: first.channel_targets,
+        skip_chunks_sha256: first.channel_chunks_sha256,
       }, send);
-      expect(retry).toEqual({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
+      expect(retry).toMatchObject({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
       const retryCalls = f.calls.slice(beforeRetry);
       expect(retryCalls.every(call => call.url === DISCORD)).toBe(true);
       expect(retryCalls.length).toBeGreaterThanOrEqual(2);
       const retryChunks = retryCalls.map(call => String(call.body.content));
       expect(retryChunks[0]).not.toBe(firstDiscordChunk);
       expect([firstDiscordChunk, ...retryChunks].join('\n')).toBe(longDigest);
+
+      // Replacing DISCORD_WEBHOOK_URL before retry invalidates the old destination's chunk cursor and sends from chunk 0.
+      const NEW_DISCORD = 'https://discord.example/hook/new-discord-dest';
+      writeFileSync(notifyConfigPath(f.env), FULL_CONFIG.replace(DISCORD, NEW_DISCORD), { mode: 0o600 });
+      const beforeSwap = f.calls.length;
+      const swapped = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 20, text: longDigest, items: [{ target_number: 100 }] },
+        text: longDigest,
+        skip_channels: first.succeeded_channels,
+        skip_chunks: first.channel_chunks_sent,
+        skip_channel_targets: first.channel_targets,
+        skip_chunks_sha256: first.channel_chunks_sha256,
+      }, send);
+      expect(swapped).toMatchObject({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
+      const swapCalls = f.calls.slice(beforeSwap);
+      expect(swapCalls.every(call => call.url === NEW_DISCORD)).toBe(true);
+      expect(swapCalls.map(call => String(call.body.content)).join('\n')).toBe(longDigest);
+      writeFileSync(notifyConfigPath(f.env), FULL_CONFIG, { mode: 0o600 });
 
       // Out-of-range skip_chunks (>= target.bodies.length) resets to chunk 0 rather than reporting sent with 0 POSTs.
       const beforeShort = f.calls.length;
@@ -488,7 +540,7 @@ describe('notify relay', () => {
         skip_channels: ['webhook', 'slack', 'telegram'],
         skip_chunks: { discord: 2 },
       }, send);
-      expect(overrun).toEqual({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
+      expect(overrun).toMatchObject({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
       const shortCalls = f.calls.slice(beforeShort);
       expect(shortCalls).toHaveLength(1);
       expect(shortCalls[0]!.url).toBe(DISCORD);

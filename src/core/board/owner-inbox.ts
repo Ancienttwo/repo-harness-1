@@ -27,6 +27,7 @@ export const OWNER_DIGEST_STATE_PROTOCOL = 1 as const;
 export const OWNER_DIGEST_STATE_RELATIVE_PATH = 'repo-harness/owner-digest-state.json' as const;
 export const OWNER_DIGEST_LOCK_RELATIVE_PATH = `${OWNER_DIGEST_STATE_RELATIVE_PATH}.lock` as const;
 export const DEFAULT_OWNER_DIGEST_TIMES = Object.freeze(['09:00', '18:00'] as const);
+export const OWNER_DIGEST_TIMES_ENV_KEY = 'REPO_HARNESS_OWNER_DIGEST_TIMES' as const;
 
 export const OWNER_DIGEST_EVENT_KIND = 'owner.digest' as const;
 export const MERGE_OUTCOME_UNKNOWN_EVENT_KIND = 'merge.outcome_unknown' as const;
@@ -112,6 +113,10 @@ export interface OwnerDigestPendingSlotV1 {
   readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
   /** SHA-256 hex digest of the exact outbound text for which `sent_chunks` cursors were recorded. */
   readonly content_sha256?: string;
+  /** Non-secret SHA-256 destination fingerprints for completed channels and partial chunk cursors. */
+  readonly channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+  /** SHA-256 fingerprints of the rendered chunk sequence per channel in `sent_chunks`. */
+  readonly chunk_sequence_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
 }
 
 export interface OwnerDigestStateV1 {
@@ -540,6 +545,20 @@ export function parseDigestTimes(raw: string | readonly string[]): readonly [str
   return Object.freeze([validated[0]!.value, validated[1]!.value] as const);
 }
 
+/**
+ * Resolve the two local owner digest times from an explicit `--times` value, else
+ * `REPO_HARNESS_OWNER_DIGEST_TIMES` when set and non-empty, else `DEFAULT_OWNER_DIGEST_TIMES` (`09:00,18:00`).
+ */
+export function resolveConfiguredOwnerDigestTimes(
+  explicit: string | readonly string[] | undefined,
+  env: NodeJS.ProcessEnv = {},
+): readonly [string, string] {
+  if (explicit !== undefined) return parseDigestTimes(explicit);
+  const fromEnv = env[OWNER_DIGEST_TIMES_ENV_KEY]?.trim();
+  if (fromEnv !== undefined && fromEnv !== '') return parseDigestTimes(fromEnv);
+  return DEFAULT_OWNER_DIGEST_TIMES;
+}
+
 /** Parse an explicit `--now <iso>` CLI argument into a valid Date. */
 export function parseOwnerDigestNow(raw: string): Date {
   const trimmed = raw.trim();
@@ -636,17 +655,51 @@ export function reusableSentChunks(
   return Object.keys(storedChunks).length > 0 ? storedChunks : undefined;
 }
 
+const PENDING_SLOT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'slot',
+  'sent_channels',
+  'sent_chunks',
+  'content_sha256',
+  'channel_targets',
+  'chunk_sequence_sha256',
+]);
+
+function decodeChannelShaMap(
+  raw: unknown,
+  fieldName: string,
+  allowedChannels: ReadonlySet<NotifyChannel>,
+): Readonly<Partial<Record<NotifyChannel, string>>> {
+  if (!isRecord(raw)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest pending_slot.${fieldName} must be an object`);
+  }
+  const out: Partial<Record<NotifyChannel, string>> = {};
+  for (const [channel, digest] of Object.entries(raw)) {
+    if (!NOTIFY_CHANNEL_SET.has(channel) || !allowedChannels.has(channel as NotifyChannel)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', `invalid pending_slot.${fieldName} channel: ${JSON.stringify(channel)}`);
+    }
+    if (typeof digest !== 'string' || !SHA256_HEX_PATTERN.test(digest)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', `invalid pending_slot.${fieldName} digest for ${channel}`);
+    }
+    out[channel as NotifyChannel] = digest;
+  }
+  if (Object.keys(out).length === 0) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', `owner digest pending_slot.${fieldName} must not be empty when present`);
+  }
+  return Object.freeze(out);
+}
+
 function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDigestPendingSlotV1 | null {
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest state pending_slot must be an object or null');
   }
-  const actual = Object.keys(value).sort().join(',');
-  if (actual !== 'sent_channels,slot' && actual !== 'content_sha256,sent_channels,sent_chunks,slot') {
-    throw new OwnerInboxError(
-      'owner_inbox_invalid_state',
-      `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot] or [content_sha256,sent_channels,sent_chunks,slot]`,
-    );
+  for (const key of Object.keys(value)) {
+    if (!PENDING_SLOT_ALLOWED_KEYS.has(key)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', `unknown owner digest pending_slot field: ${JSON.stringify(key)}`);
+    }
+  }
+  if (!('slot' in value) || !('sent_channels' in value)) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot requires slot and sent_channels');
   }
   const slot = value.slot;
   if (typeof slot !== 'string' || !DIGEST_SLOT_PATTERN.test(slot)) {
@@ -673,9 +726,13 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     if (typeof value.content_sha256 !== 'string' || !SHA256_HEX_PATTERN.test(value.content_sha256)) {
       throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.content_sha256 must be a 64-char lowercase hex SHA-256');
     }
+    if (value.sent_chunks === undefined) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.content_sha256 requires sent_chunks');
+    }
     contentSha256 = value.content_sha256;
   }
   let sentChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined;
+  const chunkChannels = new Set<NotifyChannel>();
   if (value.sent_chunks !== undefined) {
     if (contentSha256 === undefined) {
       throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks requires content_sha256');
@@ -692,8 +749,9 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
         throw new OwnerInboxError('owner_inbox_invalid_state', `invalid pending_slot sent_chunks count for ${channel}: ${JSON.stringify(count)}`);
       }
       decodedChunks[channel as NotifyChannel] = count;
+      chunkChannels.add(channel as NotifyChannel);
     }
-    if (Object.keys(decodedChunks).length === 0) {
+    if (chunkChannels.size === 0) {
       throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks must not be empty when present');
     }
     sentChunks = Object.freeze(decodedChunks);
@@ -701,11 +759,20 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
   if (channels.length === 0 && sentChunks === undefined) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot requires at least one completed channel or confirmed chunk count');
   }
+  const activeChannels = new Set<NotifyChannel>([...seen, ...chunkChannels]);
+  const channelTargets = value.channel_targets === undefined
+    ? undefined
+    : decodeChannelShaMap(value.channel_targets, 'channel_targets', activeChannels);
+  const chunkSequenceSha = value.chunk_sequence_sha256 === undefined
+    ? undefined
+    : decodeChannelShaMap(value.chunk_sequence_sha256, 'chunk_sequence_sha256', chunkChannels);
   return Object.freeze({
     slot,
     sent_channels: Object.freeze(channels),
     ...(sentChunks === undefined ? {} : { sent_chunks: sentChunks }),
     ...(contentSha256 === undefined ? {} : { content_sha256: contentSha256 }),
+    ...(channelTargets === undefined ? {} : { channel_targets: channelTargets }),
+    ...(chunkSequenceSha === undefined ? {} : { chunk_sequence_sha256: chunkSequenceSha }),
   });
 }
 
@@ -743,34 +810,78 @@ export function decodeOwnerDigestState(value: unknown): OwnerDigestStateV1 {
   });
 }
 
-/** Merge completed channels and per-channel confirmed chunk cursors across retry attempts without regressing progress. */
+/** Merge completed channels, destination target fingerprints, and per-channel chunk cursors across retries. */
 export function mergeNotifyChannelProgress(
   previousChannels: readonly NotifyChannel[],
   previousChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined,
   succeededChannels: readonly NotifyChannel[],
   channelChunksSent: Readonly<Partial<Record<NotifyChannel, number>>> | undefined,
+  previousTargets?: Readonly<Partial<Record<NotifyChannel, string>>>,
+  newTargets?: Readonly<Partial<Record<NotifyChannel, string>>>,
+  previousChunkSequenceSha?: Readonly<Partial<Record<NotifyChannel, string>>>,
+  newChunkSequenceSha?: Readonly<Partial<Record<NotifyChannel, string>>>,
+  failedChannels?: readonly NotifyChannel[],
 ): {
   readonly sent_channels: readonly NotifyChannel[];
   readonly sent_chunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined;
+  readonly channel_targets: Readonly<Partial<Record<NotifyChannel, string>>> | undefined;
+  readonly chunk_sequence_sha256: Readonly<Partial<Record<NotifyChannel, string>>> | undefined;
 } {
+  const failed = new Set<NotifyChannel>(failedChannels ?? []);
   const completed = new Set<NotifyChannel>();
-  for (const channel of [...previousChannels, ...succeededChannels]) {
+  for (const channel of previousChannels) {
+    if (NOTIFY_CHANNEL_SET.has(channel) && !failed.has(channel)) completed.add(channel);
+  }
+  for (const channel of succeededChannels) {
     if (NOTIFY_CHANNEL_SET.has(channel)) completed.add(channel);
   }
   const chunks: Partial<Record<NotifyChannel, number>> = {};
-  for (const source of [previousChunks, channelChunksSent]) {
-    if (source === undefined) continue;
-    for (const [channel, count] of Object.entries(source)) {
-      if (!NOTIFY_CHANNEL_SET.has(channel) || completed.has(channel as NotifyChannel)) continue;
+  const chunkSeqSha: Partial<Record<NotifyChannel, string>> = {};
+  if (previousChunks !== undefined) {
+    for (const [channel, count] of Object.entries(previousChunks)) {
+      if (!NOTIFY_CHANNEL_SET.has(channel)) continue;
+      const key = channel as NotifyChannel;
+      if (completed.has(key)) continue;
+      const targetChanged = previousTargets?.[key] !== undefined && newTargets?.[key] !== undefined && previousTargets[key] !== newTargets[key];
+      const seqChanged = previousChunkSequenceSha?.[key] !== undefined && newChunkSequenceSha?.[key] !== undefined && previousChunkSequenceSha[key] !== newChunkSequenceSha[key];
+      if (targetChanged || seqChanged) continue;
       if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
-        const key = channel as NotifyChannel;
-        chunks[key] = Math.max(chunks[key] ?? 0, count);
+        chunks[key] = count;
+        const prevSeq = previousChunkSequenceSha?.[key];
+        if (typeof prevSeq === 'string' && SHA256_HEX_PATTERN.test(prevSeq)) chunkSeqSha[key] = prevSeq;
       }
+    }
+  }
+  if (channelChunksSent !== undefined) {
+    for (const [channel, count] of Object.entries(channelChunksSent)) {
+      if (!NOTIFY_CHANNEL_SET.has(channel)) continue;
+      const key = channel as NotifyChannel;
+      if (completed.has(key)) continue;
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
+        const targetChanged = previousTargets?.[key] !== undefined && newTargets?.[key] !== undefined && previousTargets[key] !== newTargets[key];
+        const seqChanged = previousChunkSequenceSha?.[key] !== undefined && newChunkSequenceSha?.[key] !== undefined && previousChunkSequenceSha[key] !== newChunkSequenceSha[key];
+        chunks[key] = targetChanged || seqChanged ? count : Math.max(chunks[key] ?? 0, count);
+        const nextSeq = newChunkSequenceSha?.[key];
+        if (typeof nextSeq === 'string' && SHA256_HEX_PATTERN.test(nextSeq)) chunkSeqSha[key] = nextSeq;
+      }
+    }
+  }
+  const targets: Partial<Record<NotifyChannel, string>> = {};
+  const active = new Set<NotifyChannel>([...completed, ...(Object.keys(chunks) as NotifyChannel[])]);
+  for (const source of [previousTargets, newTargets]) {
+    if (source === undefined) continue;
+    for (const [channel, digest] of Object.entries(source)) {
+      if (!NOTIFY_CHANNEL_SET.has(channel)) continue;
+      const key = channel as NotifyChannel;
+      if (!active.has(key)) continue;
+      if (typeof digest === 'string' && SHA256_HEX_PATTERN.test(digest)) targets[key] = digest;
     }
   }
   return Object.freeze({
     sent_channels: Object.freeze([...completed]),
     sent_chunks: Object.keys(chunks).length > 0 ? Object.freeze(chunks) : undefined,
+    channel_targets: Object.keys(targets).length > 0 ? Object.freeze(targets) : undefined,
+    chunk_sequence_sha256: Object.keys(chunkSeqSha).length > 0 ? Object.freeze(chunkSeqSha) : undefined,
   });
 }
 
@@ -781,6 +892,8 @@ export function recordOwnerDigestPartialState(
   sentChannels: readonly NotifyChannel[],
   sentChunks?: Readonly<Partial<Record<NotifyChannel, number>>>,
   contentSha256?: string,
+  channelTargets?: Readonly<Partial<Record<NotifyChannel, string>>>,
+  chunkSequenceSha256?: Readonly<Partial<Record<NotifyChannel, string>>>,
 ): OwnerDigestStateV1 {
   if (!DIGEST_SLOT_PATTERN.test(slot)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', `invalid digest slot: ${JSON.stringify(slot)}`);
@@ -788,7 +901,7 @@ export function recordOwnerDigestPartialState(
   if (previous.last_sent_slot !== null && slot <= previous.last_sent_slot) {
     throw new OwnerInboxError('owner_inbox_invalid_state', `partial digest slot ${slot} is not newer than last_sent_slot ${previous.last_sent_slot}`);
   }
-  const merged = mergeNotifyChannelProgress([], undefined, sentChannels, sentChunks);
+  const merged = mergeNotifyChannelProgress([], undefined, sentChannels, sentChunks, undefined, channelTargets, undefined, chunkSequenceSha256);
   if (merged.sent_channels.length === 0 && merged.sent_chunks === undefined) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest state requires at least one succeeded channel or confirmed chunk count');
   }
@@ -803,6 +916,8 @@ export function recordOwnerDigestPartialState(
       slot,
       sent_channels: merged.sent_channels,
       ...(merged.sent_chunks === undefined ? {} : { sent_chunks: merged.sent_chunks, content_sha256: contentSha256! }),
+      ...(merged.channel_targets === undefined ? {} : { channel_targets: merged.channel_targets }),
+      ...(merged.chunk_sequence_sha256 === undefined ? {} : { chunk_sequence_sha256: merged.chunk_sequence_sha256 }),
     }),
   });
 }

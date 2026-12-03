@@ -51,26 +51,67 @@ export const SECRET_TOKEN_PATTERNS = [
   { type: 'slack_token', pattern: /xox[abposr]-[A-Za-z0-9-]{10,}/g, replacement: 'xox[REDACTED]' },
 ] as const;
 
-const SECRET_ASSIGNMENT_HEADER = /(?:^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*)[ \t]*[:=][ \t]*/g;
-const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|<unset>|redacted|\[redacted\]|sha256:[0-9a-f]{64})$/i;
+const SECRET_ASSIGNMENT_CORE = '(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL)';
+const SECRET_ASSIGNMENT_EXTENDED_CORE = '(?:API_KEY|API-KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL|AUTHORIZATION)';
+const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?:^|[^\\w])((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)[ \\t]*[:=][ \\t]*`, 'g');
+const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+$`, 'i');
+export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
+
+export interface RedactSecretAssignmentsOptions {
+  readonly caseInsensitiveKeys?: boolean;
+  readonly allowQuotedKeys?: boolean;
+}
+
+/** True when a structured object key names a credential/authorization field. */
+export function isSecretFieldName(key: string): boolean {
+  return SECRET_FIELD_NAME_PATTERN.test(key);
+}
+
+function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): RegExp {
+  const caseInsensitive = options.caseInsensitiveKeys === true;
+  const allowQuoted = options.allowQuotedKeys === true;
+  if (!caseInsensitive && !allowQuoted) {
+    return new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
+  }
+  const core = caseInsensitive ? SECRET_ASSIGNMENT_EXTENDED_CORE : SECRET_ASSIGNMENT_CORE;
+  const keyClass = caseInsensitive ? '[A-Za-z0-9_-]' : '[A-Z0-9_]';
+  const bare = `(?=${keyClass}*${core})${keyClass}+`;
+  const keyExpr = allowQuoted ? `(?:(["'])${bare}\\1|${bare})` : bare;
+  const boundary = allowQuoted ? '(?:^|[^\\w"\'])' : '(?:^|[^\\w])';
+  return new RegExp(`${boundary}${keyExpr}[ \\t]*[:=][ \\t]*`, caseInsensitive ? 'gi' : 'g');
+}
 
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {
   let limit = lineEnd;
+  let prevUnescapedSpace = false;
   for (let i = start; i < lineEnd; i += 1) {
-    if (text[i] === '#' && i > start && (text[i - 1] === ' ' || text[i - 1] === '\t')) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < lineEnd) {
+      i += 1;
+      prevUnescapedSpace = false;
+      continue;
+    }
+    if (ch === '#' && prevUnescapedSpace) {
       limit = i;
       break;
     }
+    prevUnescapedSpace = ch === ' ' || ch === '\t';
   }
-  while (limit > start && (text[limit - 1] === ' ' || text[limit - 1] === '\t')) limit -= 1;
+  while (limit > start && (text[limit - 1] === ' ' || text[limit - 1] === '\t')) {
+    let backslashes = 0;
+    for (let j = limit - 2; j >= start && text[j] === '\\'; j -= 1) backslashes += 1;
+    if (backslashes % 2 === 1) break;
+    limit -= 1;
+  }
   return limit;
 }
 
 /**
  * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
- * Distinguishes whitespace-preceded `#` comments from literal `#` characters inside secrets
- * (such as `PASSWORD=none#S3cret!` or `PASSWORD=#secret`), and captures complete single- or
- * double-quoted values containing spaces or `#` (plus any directly concatenated suffix).
+ * Distinguishes unescaped whitespace-preceded `#` comments from literal or escaped `#` characters
+ * inside secrets (such as `PASSWORD=none#S3cret!`, `PASSWORD=#secret`, `PASSWORD=foo\ #bar`), and
+ * captures complete single- or double-quoted values containing spaces or `#` (plus any directly
+ * concatenated suffix).
  */
 function scanAssignmentValue(text: string, start: number, lineEnd: number): { readonly end: number; readonly value: string } {
   if (start >= lineEnd) return { end: start, value: '' };
@@ -116,12 +157,13 @@ function lineEndAt(text: string, from: number): number {
 
 /**
  * Redact complete credential assignment values (`KEY=value`, `KEY: "my secret pass"`,
- * `PASSWORD=none#S3cret!`, `PASSWORD='my #secret pass'`) while preserving empty/absent
- * placeholder values (`""`, `''`, `null`, `none`, `<unset>`, `redacted`, `[REDACTED]`,
- * `sha256:<64hex>`) and whitespace-preceded inline `#` comments.
+ * `PASSWORD=none#S3cret!`, `PASSWORD=foo\ #bar`, `PASSWORD='my #secret pass'`, and optionally
+ * lowercase/quoted YAML/JSON/Authorization keys) while preserving empty/absent placeholder values
+ * (`""`, `''`, `null`, `none`, `<unset>`, `redacted`, `[REDACTED]`, `sha256:<64hex>`) and
+ * unescaped whitespace-preceded inline `#` comments.
  */
-export function redactSecretAssignments(text: string): string {
-  const header = new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
+export function redactSecretAssignments(text: string, options: RedactSecretAssignmentsOptions = {}): string {
+  const header = buildAssignmentHeaderRegex(options);
   let out = '';
   let cursor = 0;
   let match: RegExpExecArray | null;

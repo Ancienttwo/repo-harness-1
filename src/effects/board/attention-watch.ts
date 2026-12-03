@@ -252,6 +252,8 @@ interface UrgentNotifyDeliveryState {
   readonly sent_channels: readonly NotifyChannel[];
   readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
   readonly content_sha256?: string;
+  readonly channel_targets?: Readonly<Partial<Record<NotifyChannel, string>>>;
+  readonly chunk_sequence_sha256?: Readonly<Partial<Record<NotifyChannel, string>>>;
 }
 const notifiedUrgentFindings = new Map<string, Map<string, UrgentNotifyDeliveryState>>();
 
@@ -480,11 +482,15 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
       const contentSha256 = notifyContentSha256(notifyEvent.text);
       const alreadySent = existing?.sent_channels ?? [];
       const alreadyChunks = reusableSentChunks(existing?.sent_chunks, existing?.content_sha256, contentSha256);
+      const alreadyTargets = existing?.channel_targets;
+      const alreadyChunksSha = alreadyChunks === undefined ? undefined : existing?.chunk_sequence_sha256;
       try {
         const delivery = await input.notify(input.env ?? process.env, {
           ...notifyEvent,
           ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
           ...(alreadyChunks !== undefined ? { skip_chunks: alreadyChunks } : {}),
+          ...(alreadyTargets !== undefined && Object.keys(alreadyTargets).length > 0 ? { skip_channel_targets: alreadyTargets } : {}),
+          ...(alreadyChunksSha !== undefined && Object.keys(alreadyChunksSha).length > 0 ? { skip_chunks_sha256: alreadyChunksSha } : {}),
         });
         if (delivery.status === 'sent') {
           retainedNotified.set(key, {
@@ -497,12 +503,19 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
             alreadyChunks,
             delivery.succeeded_channels,
             delivery.channel_chunks_sent,
+            alreadyTargets,
+            delivery.channel_targets,
+            alreadyChunksSha,
+            delivery.channel_chunks_sha256,
+            delivery.failed_channels,
           );
           if (merged.sent_channels.length > 0 || merged.sent_chunks !== undefined) {
             retainedNotified.set(key, {
               complete: false,
               sent_channels: merged.sent_channels,
               ...(merged.sent_chunks !== undefined ? { sent_chunks: merged.sent_chunks, content_sha256: contentSha256 } : {}),
+              ...(merged.channel_targets !== undefined ? { channel_targets: merged.channel_targets } : {}),
+              ...(merged.chunk_sequence_sha256 !== undefined ? { chunk_sequence_sha256: merged.chunk_sequence_sha256 } : {}),
             });
           } else {
             retainedNotified.delete(key);

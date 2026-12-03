@@ -14,8 +14,8 @@ import {
   OwnerInboxError,
   assertOwnerDigestNowAllowed,
   formatOwnerInboxText,
-  parseDigestTimes,
   parseOwnerDigestNow,
+  resolveConfiguredOwnerDigestTimes,
   type OwnerInboxV1,
 } from '../../core/board/owner-inbox';
 import { githubRemoteRepository } from '../../core/board/source';
@@ -34,6 +34,7 @@ import {
   type OwnerDigestResultV1,
 } from '../../effects/board/owner-inbox';
 import { readParkedItems } from '../../effects/board/post';
+import { ExclusiveLockContentionError } from '../../effects/locking/exclusive-directory-lock';
 import { advisorTimerHostPorts, boardHostPorts } from '../../effects/terminal/herdr-core';
 
 const CLI_ENTRY = fileURLToPath(new URL('../index.ts', import.meta.url));
@@ -162,6 +163,11 @@ export interface OwnerCommandPorts {
 }
 
 function handleOwnerInboxError(error: unknown): void {
+  if (error instanceof ExclusiveLockContentionError) {
+    process.stderr.write(`${JSON.stringify({ ok: false, error: 'owner_inbox_lock_busy', message: error.message })}\n`);
+    process.exitCode = 1;
+    return;
+  }
   if (!(error instanceof OwnerInboxError)) throw error;
   process.stderr.write(`${JSON.stringify({ ok: false, error: error.code, message: error.message })}\n`);
   process.exitCode = error.code === 'owner_inbox_invalid_option' ? 2 : 1;
@@ -195,14 +201,15 @@ export function buildOwnerCommand(ports: OwnerCommandPorts = {}): Command {
 
   owner.command('digest')
     .description('Send the scheduled morning/evening owner inbox digest when due and non-empty')
-    .option('--times <HH:MM,HH:MM>', 'Two local digest times as HH:MM,HH:MM (default 09:00,18:00)')
+    .option('--times <HH:MM,HH:MM>', 'Two local digest times as HH:MM,HH:MM (default REPO_HARNESS_OWNER_DIGEST_TIMES or 09:00,18:00)')
     .option('--now <iso>', 'Override the current time as an ISO-8601 timestamp')
     .option('--dry-run', 'Preview digest eligibility and text without sending or writing state')
     .option('--json', 'Output JSON instead of human-readable text')
     .action(async (options: { times?: string; now?: string; dryRun?: boolean; json?: boolean }) => {
       try {
         const repoRoot = cwd();
-        const times = options.times === undefined ? undefined : parseDigestTimes(options.times);
+        const effectiveEnv = env();
+        const times = resolveConfiguredOwnerDigestTimes(options.times, effectiveEnv);
         const currentNow = now();
         const at = options.now === undefined ? currentNow : parseOwnerDigestNow(options.now);
         const dry_run = options.dryRun === true;
@@ -212,7 +219,7 @@ export function buildOwnerCommand(ports: OwnerCommandPorts = {}): Command {
           : await runOwnerInboxDigest({
               repo_root: repoRoot,
               host: resolveHost(),
-              env: env(),
+              env: effectiveEnv,
               times,
               at,
               real_now: () => currentNow,
