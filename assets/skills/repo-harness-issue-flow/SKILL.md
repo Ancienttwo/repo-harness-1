@@ -167,6 +167,9 @@ map ─▶ split ─▶ gap review ─▶ publish ─▶ dispatch ─▶ worker 
   evidence, with no acceptance record. The board `tier_low` status is
   provisional; confirm the evidence before the merge (`references/acceptor.md` §1). The rolling projection PR
   (`archctx/projection`) merges on green CI; its merge is its acceptance.
+  Scheduled `follow` runs publish it once per day (or immediately when the
+  freshness gate would fail), and release prep invokes
+  `rh arch projection publish once`.
 - Review rounds. A review grades only the lines that the PR changes and
   has at most two rounds. Round 2 is a fix check under `references/acceptor.md` §2.2.
   A round-1 `PASS` row carries forward while the fix stays inside the
