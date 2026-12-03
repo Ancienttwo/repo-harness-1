@@ -401,21 +401,84 @@ function lineEndAt(text: string, from: number): number {
   return text.length;
 }
 
-function scanShellArgEnd(text: string, start: number, lineEnd: number): number {
-  const quote: '"' | "'" | null = text[start] === '"' || text[start] === "'" ? (text[start] as '"' | "'") : null;
-  let i = quote !== null ? start + 1 : start;
+function detectCurlOuterQuote(text: string, curlStart: number): '"' | "'" | null {
+  let pos = curlStart;
+  while (pos > 0) {
+    const ch = text[pos - 1]!;
+    if (ch === '"' || ch === "'") {
+      return pos >= 2 && text[pos - 2] === '\\' ? null : ch;
+    }
+    if (/[^\s"'`;|&()]/.test(ch)) {
+      pos -= 1;
+      continue;
+    }
+    break;
+  }
+  return null;
+}
+
+function scanShellArgEnd(
+  text: string,
+  start: number,
+  lineEnd: number,
+  outerQuote: '"' | "'" | null = null,
+): number {
+  let quote: '"' | "'" | null = null;
+  let escapedQuote: '"' | "'" | null = null;
+  let i = start;
   while (i < lineEnd) {
     const ch = text[i]!;
+    if (escapedQuote !== null) {
+      if (ch === '\\' && i + 1 < lineEnd) {
+        const next = text[i + 1]!;
+        i += 2;
+        if (next === escapedQuote) escapedQuote = null;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < lineEnd) {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < lineEnd && (text[i + 1] === '"' || text[i + 1] === "'")) {
+      const prev = i > start ? text[i - 1] : undefined;
+      const after = i + 2 < lineEnd ? text[i + 2] : undefined;
+      const startsEscapedQuote = i === start || prev === '='
+        || (prev === ':' && after !== undefined && after !== ',' && after !== '}' && after !== ']');
+      if (startsEscapedQuote) {
+        escapedQuote = text[i + 1] as '"' | "'";
+        i += 2;
+        continue;
+      }
+    }
     if (ch === '\\' && i + 1 < lineEnd) {
       i += 2;
       continue;
     }
-    if (quote !== null) {
-      i += 1;
-      if (ch === quote) break;
-      continue;
+    if (outerQuote !== null && ch === outerQuote) {
+      break;
     }
-    if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')' || ch === '"' || ch === "'") {
+    if (ch === '"' || ch === "'") {
+      const prev = i > start ? text[i - 1] : undefined;
+      const next = i + 1 < lineEnd ? text[i + 1] : undefined;
+      const startsInlineQuote = (i === start && next !== undefined && next !== ',' && next !== '}' && next !== ']')
+        || prev === '='
+        || (prev === ':' && next !== undefined && next !== ',' && next !== '}' && next !== ']');
+      if (startsInlineQuote) {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') {
       break;
     }
     i += 1;
@@ -478,6 +541,7 @@ function visitCurlBasicAuth(
   let lineEnd = -1;
   let match: RegExpExecArray | null;
   while ((match = curl.exec(text)) !== null) {
+    const outerQuote = detectCurlOuterQuote(text, match.index);
     let i = match.index + match[0].length;
     if (i > lineEnd) lineEnd = lineEndAt(text, i);
     while (i < lineEnd) {
@@ -490,12 +554,18 @@ function visitCurlBasicAuth(
         continue;
       }
       if (ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') break;
-      if (ch === '"' || ch === "'") break;
+      if (outerQuote !== null && ch === outerQuote) break;
+      if (outerQuote === null && (ch === '"' || ch === "'")) {
+        const nextAfterQuote = i + 1 < lineEnd ? text[i + 1] : undefined;
+        if (nextAfterQuote === undefined || nextAfterQuote === ',' || nextAfterQuote === '}' || nextAfterQuote === ']') {
+          break;
+        }
+      }
       const matched = matchCurlAuthFlag(text, i, lineEnd);
       if (matched !== null) {
         lineEnd = matched.lineEnd;
         if (matched.valueStart < lineEnd) {
-          const valueEnd = scanShellArgEnd(text, matched.valueStart, lineEnd);
+          const valueEnd = scanShellArgEnd(text, matched.valueStart, lineEnd, outerQuote);
           i = valueEnd;
           if (valueEnd > matched.valueStart && !ABSENT_ASSIGNMENT_VALUE.test(text.slice(matched.valueStart, valueEnd))) {
             if (onSecret(matched.valueStart, valueEnd) === false) return;
@@ -503,7 +573,7 @@ function visitCurlBasicAuth(
           continue;
         }
       }
-      const tokenEnd = scanShellArgEnd(text, i, lineEnd);
+      const tokenEnd = scanShellArgEnd(text, i, lineEnd, outerQuote);
       i = Math.max(tokenEnd, i + 1);
     }
     curl.lastIndex = Math.max(i, match.index + match[0].length);

@@ -573,7 +573,21 @@ describe('notify relay', () => {
       expect(replaceSecrets('curl --oauth2-bearer=bearer-tok17 https://svc.example/')).toBe('curl --oauth2-bearer=[REDACTED] https://svc.example/');
       expect(replaceSecrets('/usr/bin/curl --user \\\n  alice:test-only18 \\\n  https://svc.example/')).toBe('/usr/bin/curl --user \\\n  [REDACTED] \\\n  https://svc.example/');
       expect(replaceSecrets('{"cmd": "curl -u alice:test-only19 https://svc.example/"}')).toBe('{"cmd": "curl -u [REDACTED] https://svc.example/"}');
+      expect(replaceSecrets('{"q": "Check curl -u alice:test-only21", "url": "https://svc.example/"}')).toBe('{"q": "Check curl -u [REDACTED]", "url": "https://svc.example/"}');
+      expect(replaceSecrets('{"cmd": "Run curl -u \\"alice:pass word27\\""}')).toBe('{"cmd": "Run curl -u [REDACTED]"}');
       expect(replaceSecrets('(curl -u alice:test-only20)')).toBe('(curl -u [REDACTED])');
+      for (const [curlIn, curlOut] of [
+        ['Check curl -H "Accept: application/json" -u alice:sec22 https://svc.example/', 'Check curl -H "Accept: application/json" -u [REDACTED] https://svc.example/'],
+        ['Check curl "https://svc.example/" -u "alice:sec23"', 'Check curl "https://svc.example/" -u [REDACTED]'],
+        ['curl "https://api.example.com" --user sam:moss!river7', 'curl "https://api.example.com" --user [REDACTED]'],
+        ["Check curl -H 'Accept: application/json' -u alice:sec24 https://svc.example/", "Check curl -H 'Accept: application/json' -u [REDACTED] https://svc.example/"],
+        ['Check curl --header="Accept: application/json" -u alice:sec25 https://svc.example/', 'Check curl --header="Accept: application/json" -u [REDACTED] https://svc.example/'],
+        ['curl -u alice:"pass word26" https://svc.example/', 'curl -u [REDACTED] https://svc.example/'],
+      ] as const) {
+        expect(containsSecret(curlIn)).toBe(true);
+        expect(replaceSecrets(curlIn)).toBe(curlOut);
+      }
+      expect(containsSecret('{"q": "Check curl https://svc.example/", "other": "-u notcurl"}')).toBe(false);
       expect(replaceSecrets('curl \\\n  --user alice:test-only12 \\\n  https://svc.example/')).toBe('curl \\\n  --user [REDACTED] \\\n  https://svc.example/');
       expect(replaceSecrets('curl --url https://svc.example/ && git diff -u file.ts')).toBe('curl --url https://svc.example/ && git diff -u file.ts');
       expect(containsSecret('curl --url https://svc.example/ && git diff -u file.ts')).toBe(false);
