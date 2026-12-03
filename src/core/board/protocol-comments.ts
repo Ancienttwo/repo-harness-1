@@ -267,7 +267,7 @@ const RECORD_FINDING = /^- (P[0-3]) ([^\s:]+)(?: at (.+?):([1-9][0-9]*): | at |:
  * Parse every non-empty line after `Findings:` in an `acceptance record` using one shared shape.
  * A missing section, no line, or any malformed line returns null so callers fail closed.
  */
-function parseRecordFindingEntries(comment: BoardCommentV1): readonly AcceptanceRecordFindingV1[] | null {
+export function parseRecordFindingEntries(comment: BoardCommentV1): readonly AcceptanceRecordFindingV1[] | null {
   const lines = comment.body.replace(/\r\n/gu, '\n').split('\n');
   const start = lines.findIndex(line => line.trim() === 'Findings:');
   if (start < 0) return null;

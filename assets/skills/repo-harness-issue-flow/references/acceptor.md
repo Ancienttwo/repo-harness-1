@@ -96,8 +96,9 @@ pre-commit `verify`/`resolve` evidence in the PR body).
 
 ### 2.2 Rounds
 
-A review has at most two rounds. Each round grades only the lines that the
-PR changes.
+A review has at most three rounds (round 3 only as one same-branch focused fix
+check after a round-2 blocking finding). Each round grades only the lines that
+the PR changes.
 
 1. **Round 1** is the full tier review of one subject SHA. A Medium head
    has one reviewer (`gatekeeper` for non-OpenAI writers, `reviewer` for
@@ -119,10 +120,13 @@ PR changes.
 
    **Auto-pilot.** When local auto-pilot is on (`orchestrator.md` §9.4), a
    Medium head keeps this ordinary Medium rule (one cross-family seat, delta
-   check only on a fix or conflict head, and carried round-1 `PASS` rows).
-   A High or unknown-tier head requires two distinct claimed `PASS` rows on
-   the current head (at least one `different-family`), with no round-1
-   carry. A Low head uses the verified accept-seat skip when `low_tier_skip`
+   check only on a fix or conflict head, and confined carry). A High or
+   unknown-tier head requires two distinct claimed `PASS` rows (at least one
+   `different-family`), allowing confined carry on R1->R2 and R2->R3 only when
+   every hop's `fix_delta_files` is observed, strictly inside the failing
+   reviewer's P0/P1 finding files plus `tests/`, and touches no I1/I2 path (any
+   delta touching an I1/I2 path continues to require both seats on the current
+   head). A Low head uses the verified accept-seat skip when `low_tier_skip`
    is on, or dual current-head sign-off when `low_tier_skip` is off.
 
    The full-review packet groups findings by bug family. List every sibling
@@ -164,13 +168,24 @@ PR changes.
    and does not reach it at the round-1 head. Every other new finding is at
    most a P2, also when the fix moved or rewrote the lines of a defect that
    the round-1 head already had. The exceptions are a P0, and an I1 or I2
-   finding with a trigger. A round-1 `PASS` row counts for the fix head when the fix
-   stays inside the files of the failing reviewer's findings. A fix outside
-   those files takes a delta check from the passing reviewer.
-3. **Merge or stop.** The orchestrator merges on round 2 when only P2 or
-   P3 findings remain. There is no round 3: a blocking finding after round
-   2 ends the loop. The orchestrator then narrows the PR to the part that
-   passed, or closes it and dispatches the bundle again with a new packet.
+   finding with a trigger. An earlier-round `PASS` row counts for the fix head when each hop delta
+   stays observed and inside the failing reviewer's P0/P1 finding files plus `tests/` (and under auto-pilot High, touches no I1/I2 path). A fix outside
+   those files takes a delta check from the passing reviewer (or requires both seats on an I1/I2 delta).
+3. **Round 3 or stop.** The orchestrator merges on round 2 (or after a passing
+   round-3 fix check) when only P2 or P3 findings remain. After a round-2
+   blocking finding, order one focused fix check on the same PR (`Round: 3`,
+   `Reading: fix check`) by the failing reviewer only, covering round-2
+   findings and hunks changed since the round-2 head. An earlier-round `PASS`
+   row carries into round 3 only when every hop's `fix_delta_files` is observed
+   and stays inside the failing reviewer's P0/P1 finding files plus `tests/`
+   (and under auto-pilot High, touches no I1/I2 path), both seats did not fail
+   round 2, and no round-3 row exists on an earlier head (`review_round_cap`
+   stops round 4). Close and redispatch (or narrow the PR) when any holds:
+   - the round-3 fix check fails;
+   - the fix modifies files outside the failing reviewer's P0/P1 finding
+     files plus `tests/` (or `fix_delta_files === null` fail-closed);
+   - `orchestrator` and `advisor` log a joint decision that scope is wrong;
+   - both seats fail round 2.
    A joint decision is needed only to grow the scope of the open PR, to
    skip a required review row or to accept an I1/I2/I3 residual. A new P0
    finding, or a new P1 finding on I1 or I2, goes to the owner as a notice.
@@ -206,7 +221,7 @@ The decision is one of:
 
 | Decision | Meaning | Effect |
 |---|---|---|
-| `adopt` | The finding is real. | It is a finding of the review loop (§2.2) with its severity. Include adopted blockers in the round-2 fix before the round starts. Once round 2 starts, record an adopted blocker as a blocking finding for that round and apply §2.2's stop rule. After round 2 there is no round 3: a non-blocking one is recorded as a P3 note, and a blocking one ends the loop by rule 3 of §2.2. |
+| `adopt` | The finding is real. | It is a finding of the review loop (§2.2) with its severity. Include adopted blockers in the next fix before the round starts. Once round 3 starts (or after round 3), record an adopted blocker as a blocking finding for that round and apply §2.2's stop rule: after round 3 there is no round 4, so a non-blocking one is recorded as a P3 note, and a blocking one ends the loop by rule 3 of §2.2. |
 | `decline` | The finding is wrong, out of scope or not worth a fix. | One-line reason. It is not a finding of the loop. |
 | `outdated` | The finding is on an older head, and the current head no longer contains the code. | No triage again. It is not a finding of the loop. |
 

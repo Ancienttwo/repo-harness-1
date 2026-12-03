@@ -496,10 +496,16 @@ export function collectBoardThrough(input: BoardCollectInput, sources: KeyedSour
   });
   for (const read of pullRequests) {
     if (read.state !== 'open') continue;
-    const subject = carriedPassContext(read).subject_sha;
-    if (subject === null) continue;
+    const hops = carriedPassContext(read).hops;
+    if (hops.length === 0) continue;
     const current = evidence.get(read.number);
-    if (current !== undefined) evidence.set(read.number, { ...current, fix_delta_files: fixDeltaFiles(gh, repository, subject, read.head_sha) });
+    if (current === undefined) continue;
+    const collectedHops = hops.map(hop => ({ from: hop.from, to: hop.to, files: fixDeltaFiles(gh, repository, hop.from, hop.to) }));
+    evidence.set(read.number, {
+      ...current,
+      fix_delta_files: collectedHops.length === 1 ? collectedHops[0]!.files : undefined,
+      fix_delta_hops: collectedHops,
+    });
   }
   const seats = execution(input.host, String(input.parent), parent.repository.database_id, new Set(parent.sub_issues.map(issue => String(issue.number))),
     new Set(linked.map(read => String(read.number))), observedAt, seatTerminalsWithBranches, seatScreenHash);

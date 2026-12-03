@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, reviewGateSkip, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
-import { executeReview, matchingWorkerTerminals, OPEN_REVIEW_THREADS_PAGE_CAP, readOpenReviewThreads, withReviewLock, type ReviewPorts } from '../src/effects/board/review';
+import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
+import { ensureReviewInputExclude, ensureWorktreeReviewInputFile, executeReview, matchingWorkerTerminals, OPEN_REVIEW_THREADS_PAGE_CAP, readOpenReviewThreads, syncWorktreeCodeGraph, withReviewLock, type ReviewPorts } from '../src/effects/board/review';
+import { withoutRepositorySelectingGitEnv } from '../src/effects/git/runner';
 import { AGY_REVIEW_LAUNCH_ENV, AGY_REVIEW_LAUNCH_LINE, AGY_REVIEW_PROMPT_OPTION } from '../src/effects/board/agy-review-session';
 import { effectiveGatekeeper, reviewSeatRoute, seatAccountQuotas } from '../src/core/board/seat-routing';
 import { HerdrCoreError, RH_LABEL, seatLoginShell, type HcTerminal, type HerdrAppTab, type HerdrSeatPlacement } from '../src/effects/terminal/herdr-core';
@@ -14,7 +15,7 @@ import { parseAcceptanceRecord, renderAcceptanceDispositionComment } from '../sr
 import { labeledSeatArgv, SeatProviderUnavailableError } from '../src/cli/commands/seats';
 import type { SeatRouteV1 } from '../src/core/board/seat-routing';
 import { DEFAULT_SEATS_CONFIG, type SeatConfigV1, type SeatId } from '../src/core/board/seats-settings';
-import { acceptance, draftFastCheck, gatekeeperReview, mediumCarriedPasses, reviewRule, secondReview } from '../src/core/board/review-rules';
+import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, gatekeeperReview, mediumCarriedPasses, reviewRule, secondReview } from '../src/core/board/review-rules';
 import { renderAcceptanceClaim, renderAcceptanceRecord, type ReviewPublishReceipt } from '../src/core/review/review-publish';
 
 const SHA = 'a'.repeat(40);
@@ -186,6 +187,8 @@ function ports(overrides: Partial<ReviewPorts> = {}): ReviewPorts & { comments: 
     comments, tabs,
     worktree: () => ({ path: '/tmp/w' }),
     comment: (_pr, body) => { comments.push(body); return `https://example.test/c${comments.length}`; },
+    syncCodeGraph: () => ({ status: 'ready' }),
+    writeReviewInputFile: () => '/tmp/w/.repo-harness/review-input/1-1.md',
     listSpaceTabs: () => [],
     seatTerminals: () => [],
     placePane: placement => { if (placement.command === 'tab.new') tabs.push(placement.args); },
@@ -1348,4 +1351,282 @@ test('draft PRs allow Round 1 on passing fast checks and skip Round 2+ until mar
   expect(plan([
     pr(11, { is_draft: false, base_ref: 'main', tier: 'medium', writer_family: 'anthropic', draft_fast_check: fastSuccess, required_check: greenRequired }),
   ], priorRecord)[0]).toMatchObject({ pr: 11, action: 'start', round: 2 });
+});
+
+test('executeReview writes offline review-input packet into real linked worktrees without mutating shared exclude unnecessarily (#3861)', async () => {
+  const env = withoutRepositorySelectingGitEnv();
+  const gitIn = (cwd: string, ...args: readonly string[]) => {
+    const res = spawnSync('git', ['-C', cwd, ...args], { env, encoding: 'utf8' });
+    expect(res.status, res.stderr).toBe(0);
+    return res.stdout;
+  };
+  const makePrimaryAndLinked = (ignored: boolean) => {
+    const base = mkdtempSync(join(tmpdir(), 'rh-wt-review-input-'));
+    const primary = join(base, 'primary');
+    const worktree = join(base, 'linked-wt');
+    mkdirSync(primary, { recursive: true });
+    gitIn(primary, 'init', '-b', 'main');
+    if (ignored) writeFileSync(join(primary, '.gitignore'), '.repo-harness/\n', 'utf8');
+    writeFileSync(join(primary, 'src.ts'), 'export const x = 1;\n', 'utf8');
+    gitIn(primary, 'add', '.');
+    gitIn(primary, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-m', 'init');
+    gitIn(primary, 'worktree', 'add', '-b', 'feat/1', worktree, 'HEAD');
+    // Confirm linked worktree `.git` is a pointer file, not a directory (would fail direct `.git/info/exclude` writes with ENOTDIR).
+    expect(lstatSync(join(worktree, '.git')).isFile()).toBe(true);
+    return { base, primary, worktree };
+  };
+
+  // Case A: `.repo-harness/` is already in `.gitignore` -> shared `info/exclude` stays byte-identical and both checkouts remain clean.
+  const ignoredCase = makePrimaryAndLinked(true);
+  try {
+    const excludeFile = gitIn(ignoredCase.primary, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').trim();
+    const excludeBefore = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : null;
+    const p = ports({
+      worktree: () => ({ path: ignoredCase.worktree }),
+      writeReviewInputFile: undefined,
+      syncCodeGraph: () => ({ status: 'unavailable', reason: 'codegraph offline' }),
+      pullRequests: new Map([[1, pr(1, { closes: [10], required_check: { status: 'success', completed_at: '2026-12-03T12:00:00Z', contexts: [{ name: 'Required / CI', status: 'success' }] } })]]),
+      readIssueBody: () => ({ status: 'unavailable', issue: 10, reason: 'gh issue read timeout' }),
+      readPullRequestBody: () => ({ status: 'observed', text: 'Closes #10\ndemo_secret_token=secret-value-123' }),
+    });
+    const res = await executeReview(plan([pr(1, { closes: [10] })]), context, p);
+    expect(res.started).toHaveLength(1);
+    const writtenPath = join(ignoredCase.worktree, reviewInputRelativePath(1, 1));
+    expect(existsSync(writtenPath)).toBe(true);
+    const content = readFileSync(writtenPath, 'utf8');
+    expect(content).toContain('unavailable: gh issue read timeout');
+    expect(content).toContain('demo_secret_token=[REDACTED]');
+    expect(content).not.toContain('secret-value-123');
+    expect(content).toContain('codegraph: unavailable (codegraph offline)');
+    expect(content).toContain('Required / CI: success');
+    const excludeAfter = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : null;
+    expect(excludeAfter).toBe(excludeBefore);
+    expect(gitIn(ignoredCase.worktree, 'status', '--porcelain')).toBe('');
+    expect(gitIn(ignoredCase.primary, 'status', '--porcelain')).toBe('');
+
+    const packet = (p.tabs[0]!.argv as string[]).at(-1)!;
+    expect(packet).toContain('Read .repo-harness/review-input/1-1.md first (online fallback: gh pr view 1 --comments)');
+    expect(packet).toContain('codegraph: unavailable (codegraph offline)');
+    gitIn(ignoredCase.primary, 'worktree', 'remove', '--force', ignoredCase.worktree);
+    expect(existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : null).toBe(excludeBefore);
+  } finally {
+    rmSync(ignoredCase.base, { recursive: true, force: true });
+  }
+
+  // Case B: unignored repo using linked worktree -> resolves shared git info/exclude idempotently without ENOTDIR and keeps git status clean.
+  const unignoredCase = makePrimaryAndLinked(false);
+  try {
+    const excludeFile = gitIn(unignoredCase.primary, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').trim();
+    const first = ensureReviewInputExclude(unignoredCase.worktree);
+    expect(first.excludeModified).toBe(true);
+    const second = ensureReviewInputExclude(unignoredCase.worktree);
+    expect(second.excludeModified).toBe(false);
+    const outFile = ensureWorktreeReviewInputFile(unignoredCase.worktree, 77, 2, '# offline packet\n');
+    expect(existsSync(outFile)).toBe(true);
+    expect(readFileSync(excludeFile, 'utf8').match(/^\.repo-harness\/review-input\/$/gmu)).toHaveLength(1);
+    expect(gitIn(unignoredCase.worktree, 'status', '--porcelain')).toBe('');
+    expect(gitIn(unignoredCase.primary, 'status', '--porcelain')).toBe('');
+  } finally {
+    rmSync(unignoredCase.base, { recursive: true, force: true });
+  }
+});
+
+test('review-input writer and guarded CodeGraph sync refuse symlinks escaping worktree and degrade gracefully on sync failure (#3861)', () => {
+  const base = mkdtempSync(join(tmpdir(), 'rh-cg-symlink-'));
+  try {
+    const wt = join(base, 'wt');
+    const outside = join(base, 'outside');
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(wt, '.repo-harness'));
+    expect(() => ensureWorktreeReviewInputFile(wt, 1, 1, 'x')).toThrow('unsafe review-input path');
+
+    const cgWt = join(base, 'cg-wt');
+    mkdirSync(cgWt, { recursive: true });
+    symlinkSync(outside, join(cgWt, '.codegraph'));
+    let spawned = false;
+    const symlinkRes = syncWorktreeCodeGraph(cgWt, undefined, () => {
+      spawned = true;
+      return { status: 0, stdout: '{}', stderr: '' };
+    });
+    expect(spawned).toBe(false);
+    expect(symlinkRes.status).toBe('unavailable');
+
+    const okWt = join(base, 'ok-wt');
+    mkdirSync(join(okWt, 'scripts'), { recursive: true });
+    writeFileSync(join(okWt, 'scripts', 'ensure-codegraph.sh'), '#!/bin/sh\n', 'utf8');
+    const failRes = syncWorktreeCodeGraph(okWt, undefined, () => ({ status: 1, stdout: '', stderr: 'codegraph unavailable' }));
+    expect(failRes).toEqual({ status: 'unavailable', reason: 'codegraph unavailable' });
+    const readyRes = syncWorktreeCodeGraph(okWt, undefined, () => ({
+      status: 0,
+      stdout: JSON.stringify({ codegraph: { project_index: { status: 'up-to-date' } } }),
+      stderr: '',
+    }));
+    expect(readyRes).toEqual({ status: 'ready' });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confined carry, and review_round_cap (#3862)', () => {
+  const SHA1 = 'b'.repeat(40);
+  const SHA2 = 'c'.repeat(40);
+  const SHA3 = 'a'.repeat(40);
+  const SHA4 = 'd'.repeat(40);
+  const models = { codex: 'gpt-6.2-sol', claude: 'claude-opus-5-5', deepseek: 'magpie/group/deepseek-v4.1-flash' } as const;
+  const ghUrl = (n: number) => `https://github.com/example/repo/pull/1#issuecomment-${n}`;
+  const mkPair = (
+    seat: ReviewSeat,
+    harness: 'codex' | 'pi' | 'claude',
+    model: string,
+    subject: string,
+    round: number,
+    verdict: 'PASS' | 'FAIL',
+    relation: ReviewPublishReceipt['model_relation'],
+    findings: ReviewPublishReceipt['findings'],
+    idx: number,
+  ) => {
+    const receipt: ReviewPublishReceipt = {
+      protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [],
+      round, subject_sha: subject, risk_tier: 'high', reviewer: { harness, actual_model: model },
+      verdict, model_relation: relation, summary: 'Reviewed.', findings,
+    };
+    const claimUrl = ghUrl(1000 + idx);
+    return [
+      comment(renderAcceptanceClaim(receipt, undefined, seat), claimUrl),
+      comment(renderAcceptanceRecord(receipt, claimUrl, undefined, seat), ghUrl(2000 + idx)),
+    ];
+  };
+  const check = { status: 'pending', contexts: [] } as const;
+  const fA: ReviewPublishReceipt['findings'] = [{ id: 'F1', severity: 'P1', path: 'src/a.ts', line: 10, trigger: 'Run a.', evidence: 'Bug a.', fix: 'Fix a.' }];
+  const fB: ReviewPublishReceipt['findings'] = [{ id: 'F2', severity: 'P1', path: 'src/b.ts', line: 20, trigger: 'Run b.', evidence: 'Bug b.', fix: 'Fix b.' }];
+  const fI1: ReviewPublishReceipt['findings'] = [{ id: 'F3', severity: 'P1', path: 'src/core/security/credentials.ts', line: 5, trigger: 'Run sec.', evidence: 'Bug sec.', fix: 'Fix sec.' }];
+  const gkConfig: SeatRouteV1 = { id: 'gatekeeper', seat: { ...DEFAULT_SEATS_CONFIG.gatekeeper, runtime: 'codex', model: models.codex }, line: 'gatekeeper: gatekeeper (codex gpt-6.2-sol high)' };
+  const claudeReviewer: SeatConfigV1 = { ...DEFAULT_SEATS_CONFIG.reviewer, runtime: 'claude', model: models.claude, effort: null };
+
+  // 1) Direct R2 -> R3 single-seat fix check & acceptance under rule === 'dual' (failing files + tests/).
+  const directR2Pending = page(
+    marker(SHA2, 'https://example.test/m2-gk', 'gatekeeper'),
+    marker(SHA2, 'https://example.test/m2-rv', 'reviewer'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'PASS', 'different-family', [], 1),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fB, 2),
+  );
+  const directReadPending = { state: 'open', head_sha: SHA3, comments: directR2Pending } as unknown as BoardPullRequestReadV1;
+  expect(carriedPassContext(directReadPending)).toMatchObject({ source_round: 2, target_round: 3, subject_sha: SHA2 });
+  expect(secondReview(directReadPending, 'high', { low_tier_skip: true }, ['src/b.ts', 'tests/b.test.ts'])).toBe('pending');
+  expect(gatekeeperReview(directReadPending, confinedCarriedPasses(directReadPending, ['src/b.ts', 'tests/b.test.ts'], { forbidI1I2: true }))).toBe('pass');
+  const [directStart] = planReview({
+    board: { ...board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true })]), autopilot: { low_tier_skip: true } },
+    comments: new Map([[1, directR2Pending]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(directStart).toEqual({
+    pr: 1, action: 'start', head_ref: 'feat/1', head_sha: SHA3, tier: 'high', round: 3,
+    writer_models: [], writer_family: 'anthropic',
+    seats: [{ seat: 'reviewer', reviewer_family: 'anthropic', delta_from: SHA2 }],
+  });
+
+  const directR3Pass = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...directR2Pending.comments, ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'PASS', 'same-family', [], 3)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(directR3Pass, check, ['high'], 'dual', false, ['src/b.ts', 'tests/b.test.ts']).status).toBe('accepted');
+  expect(acceptance(directR3Pass, check, ['high'], 'dual', false, ['src/b.ts', 'src/outside.ts']).status).toBe('not_accepted');
+  expect(acceptance(directR3Pass, check, ['high'], 'dual', false, null).status).toBe('not_accepted');
+
+  // Negative: Round-3 FAIL blocks acceptance.
+  const directR3Fail = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...directR2Pending.comments, ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'FAIL', 'same-family', fB, 4)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(directR3Fail, check, ['high'], 'dual', false, ['src/b.ts']).status).toBe('not_accepted');
+
+  // 2) Multi-hop R1 -> R2 -> R3: carry requires BOTH hops observed & confined (and non-I1/I2 for dual).
+  const multiPendingComments = page(
+    marker(SHA1, 'https://example.test/m1-gk', 'gatekeeper'),
+    marker(SHA1, 'https://example.test/m1-rv', 'reviewer'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'PASS', 'different-family', [], 10),
+    ...mkPair('reviewer', 'claude', models.claude, SHA1, 1, 'FAIL', 'same-family', fA, 11),
+    marker(SHA2, 'https://example.test/m2-rv-only', 'reviewer'),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fB, 12),
+  );
+  const multiPassRead = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...multiPendingComments.comments, ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'PASS', 'same-family', [], 13)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(carriedPassContext(multiPassRead)).toMatchObject({
+    source_round: 1,
+    target_round: 3,
+    hops: [
+      { from: SHA1, to: SHA2, blocking_paths: ['src/a.ts'] },
+      { from: SHA2, to: SHA3, blocking_paths: ['src/b.ts'] },
+    ],
+  });
+  const goodHops = [
+    { from: SHA1, to: SHA2, files: ['src/a.ts', 'tests/a.test.ts'] },
+    { from: SHA2, to: SHA3, files: ['src/b.ts'] },
+  ];
+  expect(acceptance(multiPassRead, check, ['high'], 'dual', false, goodHops).status).toBe('accepted');
+  expect(acceptance(multiPassRead, check, ['high'], 'high', false, goodHops).status).toBe('accepted');
+  // Hop 1 unconfined, hop 1 missing, or flat single array on 2-hop chain all fail closed.
+  expect(acceptance(multiPassRead, check, ['high'], 'dual', false, [
+    { from: SHA1, to: SHA2, files: ['src/a.ts', 'src/other.ts'] },
+    { from: SHA2, to: SHA3, files: ['src/b.ts'] },
+  ]).status).toBe('not_accepted');
+  expect(acceptance(multiPassRead, check, ['high'], 'dual', false, [
+    { from: SHA1, to: SHA2, files: null },
+    { from: SHA2, to: SHA3, files: ['src/b.ts'] },
+  ]).status).toBe('not_accepted');
+  expect(acceptance(multiPassRead, check, ['high'], 'dual', false, ['src/b.ts']).status).toBe('not_accepted');
+
+  // 3) Negative: I1/I2 path in delta refuses carry under rule === 'dual' even when inside finding files, requiring both seats.
+  const i1R1Comments = page(
+    marker(SHA1, 'https://example.test/m-sec-gk', 'gatekeeper'),
+    marker(SHA1, 'https://example.test/m-sec-rv', 'reviewer'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'PASS', 'different-family', [], 20),
+    ...mkPair('reviewer', 'claude', models.claude, SHA1, 1, 'FAIL', 'same-family', fI1, 21),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'PASS', 'same-family', [], 22),
+  );
+  const i1Read = { state: 'open', head_sha: SHA2, comments: i1R1Comments } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(i1Read, check, ['high'], 'dual', false, ['src/core/security/credentials.ts']).status).toBe('not_accepted');
+  expect(secondReview(i1Read, 'high', { low_tier_skip: true }, ['src/core/security/credentials.ts'])).toBe('recorded'); // reviewer recorded R2, gatekeeper missing
+  const [i1Start] = planReview({
+    board: { ...board([pr(1, { head_sha: SHA2, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'none', second_review: 'pending', carried_fix_confined: false })]), autopilot: { low_tier_skip: true } },
+    comments: new Map([[1, page(...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'PASS', 'different-family', [], 23), ...mkPair('reviewer', 'claude', models.claude, SHA1, 1, 'FAIL', 'same-family', fI1, 24))]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(seatsOf(i1Start)).toEqual(['gatekeeper', 'reviewer']);
+
+  // 4) Negative: both seats failing Round 2 carry nothing to Round 3.
+  const bothFailR2 = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(
+      ...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'PASS', 'different-family', [], 30),
+      ...mkPair('reviewer', 'claude', models.claude, SHA1, 1, 'FAIL', 'same-family', fA, 31),
+      ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'FAIL', 'different-family', fB, 32),
+      ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fA, 33),
+      ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'PASS', 'same-family', [], 34),
+    ),
+  } as unknown as BoardPullRequestReadV1;
+  expect(carriedPassContext(bothFailR2).rows).toEqual([]);
+  expect(acceptance(bothFailR2, check, ['high'], 'high', false, ['src/a.ts']).status).toBe('not_accepted');
+  expect(acceptance(bothFailR2, check, ['high'], 'dual', false, ['src/a.ts']).status).toBe('not_accepted');
+
+  // 5) Negative: no round-3 row ever carries to a later head (SHA4), and round 4 skips as review_round_cap.
+  const afterR3Read = { state: 'open', head_sha: SHA4, comments: directR3Pass.comments } as unknown as BoardPullRequestReadV1;
+  expect(carriedPassContext(afterR3Read).rows).toEqual([]);
+  expect(acceptance(afterR3Read, check, ['high'], 'high', false, ['src/b.ts']).status).toBe('not_accepted');
+  const [round4Skip] = planReview({
+    board: board([pr(1, { head_sha: SHA4, tier: 'high', writer_family: 'anthropic', second_review: 'pending' })]),
+    comments: new Map([[1, directR3Pass.comments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(round4Skip).toMatchObject({ pr: 1, action: 'skip', reason: 'review_round_cap' });
 });

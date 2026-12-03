@@ -1257,7 +1257,135 @@ test('auto-pilot accepts Medium on one claimed cross-family PASS (with round-1 c
   expect(planFor(carryFix('tier:medium', { orientation: 'reviewer_pass', includeR2Pass: false }), outsideCompare, deepseekReviewer)).toMatchObject({ action: 'start', seats: [{ seat: 'reviewer', reviewer_family: 'deepseek', delta_from: OLD }] });
 
   expect(mergeReason(carryFix('tier:high'), { compare: insideCompare })).toBe('eligible');
-  expect(mergeReason(carryFix('tier:high'), { ...AUTOPILOT_ON, compare: insideCompare })).toBe('not_accepted');
+  // #3862: auto-pilot High (rule === 'dual') allows confined carry on non-I1/I2 paths and rejects unconfined, missing, or I1/I2 deltas.
+  expect(mergeReason(carryFix('tier:high'), { ...AUTOPILOT_ON, compare: insideCompare })).toBe('eligible');
+  expect(mergeReason(carryFix('tier:high'), { ...AUTOPILOT_ON, compare: outsideCompare })).toBe('not_accepted');
+  expect(mergeReason(carryFix('tier:high'), { ...AUTOPILOT_ON, compare: () => ({ status: 1, stdout: '', stderr: 'not found' }) })).toBe('not_accepted');
+  const i1Compare = () => compareAnswer([{ filename: 'src/core/security/credentials.ts', status: 'modified' }]);
+  expect(mergeReason(carryFix('tier:high'), { ...AUTOPILOT_ON, compare: i1Compare })).toBe('not_accepted');
+});
+
+test('collectBoard collects per-hop fix deltas for multi-hop R1->R2->R3 carry under rule === dual and skips round 4 with review_round_cap (#3862)', () => {
+  const SHA1 = 'e'.repeat(40);
+  const SHA2 = 'd'.repeat(40);
+  const SHA4 = 'f'.repeat(40);
+  const compareAnswer = (files: Json[]) => ({ status: 0, stdout: JSON.stringify({ status: 'ahead', behind_by: 0, files }) });
+  const multiHop = (options: { readonly includeR3Pass: boolean; readonly headOverride?: string }) => ({
+    parent: (data: Json) => {
+      const labels = issueNode(data, 1475).labels.nodes;
+      labels[labels.length - 1] = { name: 'tier:high' };
+      issueNode(data, 1475).comments.nodes.push(comment(
+        'repo-harness issue claim\nStatus: active\nRole: writer\nBranch: feat/1475-hc-transport\nRuntime: pi\nModel: claude-sonnet-5-5',
+        '2026-11-02T21:15:00Z',
+      ));
+    },
+    pulls: (data: Json) => {
+      const { pr1491 } = data.repository;
+      if (options.headOverride !== undefined) {
+        pr1491.headRefOid = options.headOverride;
+        pr1491.commits.nodes[0].commit.oid = options.headOverride;
+      }
+      const SHA3 = options.headOverride !== undefined ? 'a'.repeat(40) : (pr1491.headRefOid as string);
+      const claimUrl = (at: string) => `https://github.com/Ancienttwo/repo-harness/pull/1491#issuecomment-${Date.parse(at)}`;
+      const r1Pass: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 1,
+        subject_sha: SHA1, risk_tier: 'high', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' },
+        verdict: 'PASS', model_relation: 'different-family', summary: 'R1 passed.', findings: [],
+      };
+      const r1Fail: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 1,
+        subject_sha: SHA1, risk_tier: 'high', reviewer: { harness: 'claude', actual_model: 'claude-opus-5-5' },
+        verdict: 'FAIL', model_relation: 'same-family', summary: 'R1 failed.',
+        findings: [{ id: 'R1-1', severity: 'P1', path: 'src/a.ts', line: 1, trigger: 'Run a.', evidence: 'Broken a.', fix: 'Fix a.' }],
+      };
+      const r2Fail: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 2,
+        subject_sha: SHA2, risk_tier: 'high', reviewer: { harness: 'claude', actual_model: 'claude-opus-5-5' },
+        verdict: 'FAIL', model_relation: 'same-family', summary: 'R2 failed.',
+        findings: [{ id: 'R2-1', severity: 'P1', path: 'src/b.ts', line: 2, trigger: 'Run b.', evidence: 'Broken b.', fix: 'Fix b.' }],
+      };
+      const r3Pass: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 3,
+        subject_sha: SHA3, risk_tier: 'high', reviewer: { harness: 'claude', actual_model: 'claude-opus-5-5' },
+        verdict: 'PASS', model_relation: 'same-family', summary: 'R3 fixed.', findings: [],
+      };
+      pr1491.comments.nodes = [
+        comment(`repo-harness review start\nSubject: ${SHA1}\nSeat: gatekeeper`, '2026-11-02T19:58:00Z'),
+        comment(`repo-harness review start\nSubject: ${SHA1}\nSeat: reviewer`, '2026-11-02T19:59:00Z'),
+        comment(renderAcceptanceClaim(r1Pass, undefined, 'gatekeeper'), '2026-11-02T20:00:00Z'),
+        comment(renderAcceptanceRecord(r1Pass, claimUrl('2026-11-02T20:00:00Z'), undefined, 'gatekeeper'), '2026-11-02T20:01:00Z'),
+        comment(renderAcceptanceClaim(r1Fail, undefined, 'reviewer'), '2026-11-02T20:02:00Z'),
+        comment(renderAcceptanceRecord(r1Fail, claimUrl('2026-11-02T20:02:00Z'), undefined, 'reviewer'), '2026-11-02T20:03:00Z'),
+        comment(`repo-harness review start\nSubject: ${SHA2}\nSeat: reviewer`, '2026-11-02T20:04:00Z'),
+        comment(renderAcceptanceClaim(r2Fail, undefined, 'reviewer'), '2026-11-02T20:05:00Z'),
+        comment(renderAcceptanceRecord(r2Fail, claimUrl('2026-11-02T20:05:00Z'), undefined, 'reviewer'), '2026-11-02T20:06:00Z'),
+        ...(options.includeR3Pass ? [
+          comment(`repo-harness review start\nSubject: ${SHA3}\nSeat: reviewer`, '2026-11-02T20:07:00Z'),
+          comment(renderAcceptanceClaim(r3Pass, undefined, 'reviewer'), '2026-11-02T20:08:00Z'),
+          comment(renderAcceptanceRecord(r3Pass, claimUrl('2026-11-02T20:08:00Z'), undefined, 'reviewer'), '2026-11-02T20:09:00Z'),
+        ] : []),
+      ];
+    },
+  });
+  const goodCompare = (base: string, head: string) => {
+    if (base === SHA1 && head === SHA2) return compareAnswer([{ filename: 'src/a.ts', status: 'modified' }]);
+    return compareAnswer([{ filename: 'src/b.ts', status: 'modified' }, { filename: 'tests/b.test.ts', status: 'modified' }]);
+  };
+  const gkRoute = { id: 'gatekeeper' as const, seat: { ...DEFAULT_SEATS_CONFIG.gatekeeper, runtime: 'codex' as const, model: 'gpt-6.2-sol' }, line: 'gatekeeper: gatekeeper (codex gpt-6.2-sol high)' };
+  const planBoard = (edit: ReturnType<typeof multiHop>, compare: Replay['compare']) => {
+    const input = replayInput(mergeReplay(edit, { ...AUTOPILOT_ON, compare }));
+    const collected = collectBoard(input);
+    const pullsData = JSON.parse(fixture('pull-requests-1474.graphql.json'));
+    edit.pulls(pullsData.data);
+    const commentsMap = new Map([[1491, { truncated: false, comments: pullsData.data.repository.pr1491.comments.nodes.map((n: Json) => ({ url: n.url, created_at: n.createdAt, author_association: n.authorAssociation, body: n.body })) }]]);
+    return { collected, decision: planReview({ board: collected, comments: commentsMap, gatekeeper: gkRoute, reviewer: DEFAULT_SEATS_CONFIG.reviewer }).find(e => e.pr === 1491) };
+  };
+
+  // Pending R3: confined hop 1 & hop 2 schedule ONLY failing reviewer on round 3 with delta_from: SHA2.
+  const pending = planBoard(multiHop({ includeR3Pass: false }), goodCompare);
+  expect(pending.collected.pull_requests.find(pr => pr.number === 1491)).toMatchObject({
+    tier: 'high',
+    gatekeeper_review: 'pass',
+    second_review: 'pending',
+    carried_fix_confined: true,
+  });
+  expect(pending.decision).toMatchObject({
+    action: 'start',
+    round: 3,
+    seats: [{ seat: 'reviewer', reviewer_family: 'anthropic', delta_from: SHA2 }],
+  });
+
+  // R3 PASS on confined hops accepts & makes PR eligible under AUTOPILOT_ON.
+  const passed = replay(mergeReplay(multiHop({ includeR3Pass: true }), { ...AUTOPILOT_ON, compare: goodCompare }));
+  expect(passed.pull_requests.find(pr => pr.number === 1491)).toMatchObject({
+    carried_fix_confined: true,
+    acceptance: { status: 'accepted', via: 'record' },
+  });
+  expect(boardMergeDecisions(passed).find(entry => entry.pr === 1491)).toEqual({ pr: 1491, eligible: true });
+
+  // Unconfined hop 1 or I1/I2 hop 2 fails closed: carried_fix_confined false, not_accepted, and both seats needed if before R3.
+  const badHop1 = (base: string, head: string) => base === SHA1
+    ? compareAnswer([{ filename: 'src/a.ts', status: 'modified' }, { filename: 'src/outside.ts', status: 'modified' }])
+    : compareAnswer([{ filename: 'src/b.ts', status: 'modified' }]);
+  const badPending = planBoard(multiHop({ includeR3Pass: false }), badHop1);
+  expect(badPending.collected.pull_requests.find(pr => pr.number === 1491)?.carried_fix_confined).toBe(false);
+  expect(badPending.decision).toMatchObject({
+    action: 'start',
+    round: 3,
+    seats: [
+      { seat: 'gatekeeper', reviewer_family: 'openai' },
+      { seat: 'reviewer', reviewer_family: 'anthropic' },
+    ],
+  });
+  const i1Hop2 = (base: string) => base === SHA1
+    ? compareAnswer([{ filename: 'src/a.ts', status: 'modified' }])
+    : compareAnswer([{ filename: 'src/core/security/secret-patterns.ts', status: 'modified' }]);
+  expect(mergeReason(multiHop({ includeR3Pass: true }), { ...AUTOPILOT_ON, compare: i1Hop2 })).toBe('not_accepted');
+
+  // Round 4 head after Round 3 never carries and skips with review_round_cap.
+  const afterR3 = planBoard(multiHop({ includeR3Pass: true, headOverride: SHA4 }), goodCompare);
+  expect(afterR3.collected.pull_requests.find(pr => pr.number === 1491)?.acceptance.status).toBe('not_accepted');
+  expect(afterR3.decision).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
 });
 
 test('draft fast-CI review lifecycle: draft fast pass starts review, same head marked ready queues full CI, full Required / CI enables merge (#3825)', () => {

@@ -1,4 +1,4 @@
-import { ACCEPTANCE_RECORD_HEADER, type BoardPullRequestV1, type BoardV1 } from './board';
+import { ACCEPTANCE_RECORD_HEADER, type BoardPullRequestV1, type BoardRequiredCheckV1, type BoardV1 } from './board';
 import { planRefusal, prHasCommentHold, requiredCheckDetail } from './merge';
 import type { SeatRouteV1 } from './seat-routing';
 import { DEFAULT_SEATS_CONFIG, isReviewSeat, SEAT_IDS, type SeatConfigV1, type SeatId } from './seats-settings';
@@ -6,6 +6,7 @@ import { isRecord } from '../evidence/is-record';
 import { REVIEW_SEVERITY_BAR } from '../review/finding-severity';
 import { modelFamily } from '../review/model-family';
 import { acceptanceReviewRound, receiptSkeleton, type SeatReviewHarness } from '../review/review-publish';
+import { redactSecretAssignments, replaceSecrets } from '../security/secret-patterns';
 import {
   acceptanceRowSeat,
   carriedPassContext,
@@ -14,7 +15,20 @@ import {
   REVIEW_START_HEADER,
   REVIEW_START_STATUS_HEADER,
 } from './review-rules';
-import { claimStatusTarget, newestProtocolComment, parseAcceptanceRecord, parseClaimStatus, protocolComments, WRITE_ACCESS, type AcceptanceRowV1, type BoardCommentPageV1, type BoardCommentV1 } from './source';
+import {
+  ACCEPTANCE_DISPOSITION_HEADER,
+  claimStatusTarget,
+  newestProtocolComment,
+  parseAcceptanceDisposition,
+  parseAcceptanceRecord,
+  parseClaimStatus,
+  parseRecordFindingEntries,
+  protocolComments,
+  WRITE_ACCESS,
+  type AcceptanceRowV1,
+  type BoardCommentPageV1,
+  type BoardCommentV1,
+} from './source';
 
 export { REVIEW_START_HEADER, REVIEW_START_STATUS_HEADER };
 export const REVIEW_LAUNCH_BREAKER_LIMIT = 3;
@@ -45,7 +59,7 @@ export const REVIEW_LAUNCH_BREAKER_LIMIT = 3;
  * configured seats when two start markers existed), else the whole diff.
  */
 
-export type ReviewSkipReason = 'not_open' | 'draft' | 'ci_not_green' | 'accepted' | 'acceptance_unknown' | 'started' | 'launch_circuit_broken' | 'writer_family_unknown' | 'review_family_unavailable' | 'plan_hold' | 'plan_unavailable' | 'merge_hold';
+export type ReviewSkipReason = 'not_open' | 'draft' | 'ci_not_green' | 'accepted' | 'acceptance_unknown' | 'started' | 'launch_circuit_broken' | 'writer_family_unknown' | 'review_family_unavailable' | 'plan_hold' | 'plan_unavailable' | 'merge_hold' | 'review_round_cap';
 
 export type ReviewSeat = 'gatekeeper' | 'reviewer';
 
@@ -96,8 +110,8 @@ function reviewerFamilyGap(reviewer: string | null, writer: string | null, gatek
   return (tier === 'high' || allowWriterFamily) && gatekeepers.includes(reviewer) ? `the reviewer family ${reviewer} is the gatekeeper family, so the two rows are not independent` : null;
 }
 
-/** Resolve the unique seat that recorded the round-1 blocking FAIL on a confined Medium fix head. */
-function resolveMediumFailSeat(
+/** Resolve the unique seat that recorded the earlier blocking FAIL on a confined fix head. */
+function resolveSingleFailSeat(
   failRows: readonly AcceptanceRowV1[],
   carriedRows: readonly AcceptanceRowV1[],
   page: BoardCommentPageV1,
@@ -271,6 +285,204 @@ export function extractOpenReviewPublishThreads(rawThreads: readonly unknown[], 
   return threads.sort((left, right) => left.round - right.round || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
 
+export type ReviewCodeGraphStateV1 =
+  | { readonly status: 'ready' }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+export type ReviewTextReadV1 =
+  | { readonly status: 'observed'; readonly text: string }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+export type ReviewIssueReadV1 =
+  | { readonly status: 'observed'; readonly issue: number; readonly title: string | null; readonly body: string }
+  | { readonly status: 'unavailable'; readonly issue: number; readonly reason: string };
+
+export interface ReviewInputDocumentV1 {
+  readonly pr: number;
+  readonly round: number;
+  readonly head_sha: string;
+  readonly is_draft?: boolean;
+  readonly closed_issues: readonly number[];
+  readonly issue_reads: readonly ReviewIssueReadV1[];
+  readonly pr_body: ReviewTextReadV1;
+  readonly comments?: BoardCommentPageV1 | null;
+  readonly open_threads?: ReviewOpenThreadsStateV1;
+  readonly required_check?: BoardRequiredCheckV1;
+  readonly draft_fast_check?: BoardRequiredCheckV1;
+  readonly codegraph?: ReviewCodeGraphStateV1;
+}
+
+const ISSUE_REVIEW_SECTIONS = ['Goal', 'Do', 'Acceptance', 'Out of scope'] as const;
+
+export function reviewInputRelativePath(pr: number, round: number): string {
+  return `.repo-harness/review-input/${pr}-${round}.md`;
+}
+
+/** Extract only Goal, Do, Acceptance, and Out of scope markdown sections from an issue body. */
+export function extractIssueReviewSections(body: string): Readonly<Record<(typeof ISSUE_REVIEW_SECTIONS)[number], string | null>> {
+  const lines = body.replace(/\r\n/gu, '\n').split('\n');
+  const headings = new Map<string, string>();
+  let active: string | null = null;
+  let buffer: string[] = [];
+  const flush = () => {
+    if (active !== null) {
+      const text = buffer.join('\n').trim();
+      if (text !== '') headings.set(active, text);
+    }
+    active = null;
+    buffer = [];
+  };
+  for (const line of lines) {
+    const match = /^##\s+(.+?)\s*$/u.exec(line);
+    if (match !== null) {
+      flush();
+      const title = match[1]!.toLowerCase();
+      active = ISSUE_REVIEW_SECTIONS.find((section) => {
+        const lower = section.toLowerCase();
+        return title === lower || title.endsWith(`/ ${lower}`);
+      }) ?? null;
+      continue;
+    }
+    if (active !== null) buffer.push(line);
+  }
+  flush();
+  return {
+    Goal: headings.get('Goal') ?? null,
+    Do: headings.get('Do') ?? null,
+    Acceptance: headings.get('Acceptance') ?? null,
+    'Out of scope': headings.get('Out of scope') ?? null,
+  };
+}
+
+/** Redact credential assignments (including case-insensitive keys such as `demo_secret_*`) and secret token literals. */
+export function redactReviewInputText(text: string): string {
+  const redactedAssignments = redactSecretAssignments(text, {
+    caseInsensitiveKeys: true,
+    allowQuotedKeys: true,
+    notificationProse: true,
+  });
+  return replaceSecrets(redactedAssignments);
+}
+
+function renderCheckStatusLines(label: string, check?: BoardRequiredCheckV1): readonly string[] {
+  if (check === undefined) return [`${label}: unavailable: status not queried`];
+  if (check.status === 'unavailable') return [`${label}: unavailable: ${check.reason}`];
+  const completed = 'completed_at' in check ? ` (completed ${check.completed_at})` : '';
+  return [
+    `${label}: ${check.status}${completed}`,
+    ...check.contexts.map(ctx => `- ${ctx.name}: ${ctx.status}`),
+  ];
+}
+
+function renderProtocolFindingsLines(input: ReviewInputDocumentV1): readonly string[] {
+  const lines: string[] = ['### Acceptance Records and Findings'];
+  if (input.comments == null) {
+    lines.push('unavailable: PR comments not available');
+  } else {
+    const startLen = lines.length;
+    if (input.comments.truncated) {
+      lines.push('unavailable: older PR comments truncated; protocol records may be incomplete');
+    }
+    for (const record of protocolComments(input.comments, ACCEPTANCE_RECORD_HEADER)) {
+      const rows = parseAcceptanceRecord(record);
+      if (rows === null) {
+        lines.push(`- Record ${record.url}: unavailable: acceptance record unparsed`);
+        continue;
+      }
+      const earlier = rows.filter(row => row.round < input.round || row.subject_sha !== input.head_sha);
+      if (earlier.length === 0) continue;
+      for (const row of earlier) {
+        lines.push(`- Round ${row.round} | ${row.seat ?? 'unknown'} | ${row.verdict} | Subject ${row.subject_sha} | Claim ${row.claim ?? 'none'} | ${record.url}`);
+      }
+      const entries = parseRecordFindingEntries(record);
+      if (entries !== null) {
+        const bodyLines = record.body.replace(/\r\n/gu, '\n').split('\n');
+        const idx = bodyLines.findIndex(line => line.trim() === 'Findings:');
+        if (idx >= 0) {
+          for (const rawLine of bodyLines.slice(idx + 1)) {
+            if (/^- P[0-3]\s+/u.test(rawLine.trim())) lines.push(`  ${rawLine.trim()}`);
+          }
+        }
+      }
+    }
+    for (const dispComment of protocolComments(input.comments, ACCEPTANCE_DISPOSITION_HEADER)) {
+      const disp = parseAcceptanceDisposition(dispComment);
+      if (disp !== null) {
+        lines.push(`- Disposition ${dispComment.url} | Record ${disp.record} | Subject ${disp.subject_sha} | Findings: ${disp.findings.join(', ')}`);
+      }
+    }
+    if (lines.length === startLen) lines.push('None.');
+  }
+  lines.push('', '### Open Review-Publish Threads');
+  if (input.open_threads === undefined) {
+    lines.push(`None (round ${input.round}; open thread lookup applies to delta checks).`);
+  } else if (input.open_threads.status === 'unavailable') {
+    lines.push(`unavailable: ${input.open_threads.reason}`);
+  } else if (input.open_threads.threads.length === 0) {
+    lines.push('None.');
+  } else {
+    for (const thread of input.open_threads.threads) {
+      lines.push(`- ${thread.id} | ${thread.finding ?? '(no finding header)'} (round ${thread.round})${thread.url === null ? '' : ` | ${thread.url}`}`);
+    }
+  }
+  return lines;
+}
+
+/**
+ * Render `.repo-harness/review-input/<pr>-<round>.md` with strictly 4 structured parts:
+ * 1. Closed issues (`Goal`, `Do`, `Acceptance`, `Out of scope`),
+ * 2. PR body,
+ * 3. Earlier-round protocol findings, dispositions, and open review-publish threads (no third-party comments or emails),
+ * 4. CI status (`Required / CI` and draft fast check) for the subject SHA,
+ * redacted over the entire document before leaving this function.
+ */
+export function renderReviewInputDocument(input: ReviewInputDocumentV1): string {
+  const sections: string[] = [
+    `# Review Input: PR #${input.pr} (Round ${input.round})`,
+    '',
+    `Subject SHA: ${input.head_sha}`,
+    ...(input.codegraph?.status === 'unavailable' ? [`codegraph: unavailable (${input.codegraph.reason})`] : []),
+    '',
+    '## 1. Closed Issues',
+  ];
+  if (input.closed_issues.length === 0) {
+    sections.push('', `unavailable: no closed issues linked on PR #${input.pr}`);
+  } else {
+    const byNumber = new Map(input.issue_reads.map(read => [read.issue, read] as const));
+    for (const issueNumber of input.closed_issues) {
+      const read = byNumber.get(issueNumber);
+      if (read === undefined) {
+        sections.push('', `### Issue #${issueNumber}`, '', 'unavailable: issue read not available');
+        continue;
+      }
+      if (read.status === 'unavailable') {
+        sections.push('', `### Issue #${issueNumber}`, '', `unavailable: ${read.reason}`);
+        continue;
+      }
+      sections.push('', `### Issue #${issueNumber}${read.title ? `: ${read.title}` : ''}`);
+      const extracted = extractIssueReviewSections(read.body);
+      for (const section of ISSUE_REVIEW_SECTIONS) {
+        sections.push('', `#### ${section}`, extracted[section] ?? '(not specified)');
+      }
+    }
+  }
+  sections.push('', '## 2. PR Body', '');
+  if (input.pr_body.status === 'unavailable') {
+    sections.push(`unavailable: ${input.pr_body.reason}`);
+  } else {
+    const trimmed = input.pr_body.text.trim();
+    sections.push(trimmed === '' ? '(empty PR body)' : trimmed);
+  }
+  sections.push('', '## 3. Earlier-Round Protocol Findings and Dispositions', '', ...renderProtocolFindingsLines(input));
+  sections.push('', '## 4. CI Status for Subject SHA', '', `Subject SHA: ${input.head_sha}`);
+  sections.push(...renderCheckStatusLines('Required / CI', input.required_check));
+  if (input.is_draft) {
+    sections.push(...renderCheckStatusLines('Draft fast check', input.draft_fast_check));
+  }
+  sections.push('');
+  return redactReviewInputText(sections.join('\n'));
+}
+
 function deltaOpenThreadsLines(pr: number, deltaFrom: string | null, openThreads?: ReviewOpenThreadsStateV1): readonly string[] {
   if (deltaFrom === null) return [];
   if (openThreads?.status === 'observed') {
@@ -292,18 +504,21 @@ export function reviewPacket(
   start: ReviewSeatStartV1,
   harness: SeatReviewHarness,
   openThreads?: ReviewOpenThreadsStateV1,
+  codegraph?: ReviewCodeGraphStateV1,
 ): string {
   const receipt = receiptSkeleton({ round: decision.round, subject_sha: decision.head_sha, risk_tier: decision.tier, harness });
+  const inputPath = reviewInputRelativePath(decision.pr, decision.round);
   return [
     reviewPacketHeader(decision, start),
     `The worktree is at that head. ${reviewScope(decision.tier, start.seat, start.delta_from)}`,
-    `Read the PR body, the issue and the recorded evidence first: gh pr view ${decision.pr} --comments. You are read-only.`,
+    `Read ${inputPath} first (online fallback: gh pr view ${decision.pr} --comments). You are read-only.`,
     `Writer models from the head branch claims: ${JSON.stringify(decision.writer_models)}. Writer model family: ${decision.writer_family ?? 'unknown'}.`,
     `Planned reviewer model family: ${start.reviewer_family ?? 'unknown'}. Set model_relation using the writer family above and the family of the model you actually used. When you ran as planned, use the planned reviewer family. Use same-family when both families are known and equal, different-family when both are known and differ, and unknown when either family is unknown.`,
     'Grade only the lines that the PR changes; a defect that main already has is a P3.',
     REVIEW_SEVERITY_BAR,
     'In each P0 or P1 finding, "trigger" holds that command or input, or those steps in order, and "fix" names the smallest change that removes the trigger. Do not ask for a guard that the trigger does not need.',
     'Write at most five P3 notes, one line each.',
+    ...(codegraph?.status === 'unavailable' ? [`codegraph: unavailable (${codegraph.reason})`] : []),
     ...deltaOpenThreadsLines(decision.pr, start.delta_from, openThreads),
     'Do not publish. End your last reply with the line RECEIPT-JSON and then this receipt as one JSON object, with your values in place of each <...>. Include only your findings and write each line number as an integer.',
     receipt,
@@ -350,25 +565,29 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
     if (page === undefined) return skip('started', 'the comments of the pull request were not read');
     if (page.truncated) return skip('started', 'older comments were not read, so a start marker cannot be ruled out');
     const round = roundOf(page, pr.head_sha);
+    if (round > 3) {
+      return skip('review_round_cap', `pull request reached round ${round}; at most 3 review rounds are allowed on one PR`);
+    }
     if (pr.is_draft && round >= 2) {
       return skip('draft', 'round 2 and later reviews require a ready pull request with green Required / CI');
     }
     const reviewerSeat = input.reviewer ?? DEFAULT_SEATS_CONFIG.reviewer;
     const reviewer = reviewerSeat.model === null ? null : modelFamily(reviewerSeat.model);
     const gkFamily = gatekeeperFamily(input.gatekeeper);
-    // A High head that no seat reviewed starts both seats in parallel (#3190 section 2.3); after a gatekeeper PASS, also a carried one,
-    // only the reviewer starts, and after a gatekeeper FAIL only the gatekeeper. A Medium head prefers gatekeeper when it can give a
-    // different-family review (`gkFamily !== null && gkFamily !== pr.writer_family`), and falls back to `reviewer` when gatekeeper
-    // shares the writer's family or has no launchable route while `reviewer` is a known other family.
     const relayOpen = pr.gatekeeper_review === 'pass';
+    if (pr.review_fail !== null && pr.second_review === 'recorded' && relayOpen) {
+      return skip('started', `${pr.head_sha} already has a recorded FAIL; fix or close before another round`);
+    }
     const carryCtx = carriedPassContext({ head_sha: pr.head_sha, comments: page });
-    const carried = rule === 'high'
+    const carried = rule === 'high' && carryCtx.target_round !== 3
       ? carryCtx.rows
       : rule === 'medium' && pr.carried_fix_confined === true
         ? carryCtx.rows.filter(row => row.different_family)
-        : [];
+        : (rule === 'dual' || (rule === 'high' && carryCtx.target_round === 3)) && pr.carried_fix_confined === true
+          ? carryCtx.rows
+          : [];
     const carriedFamilies = carried.map(row => (row.model === null ? null : modelFamily(row.model))).filter((family): family is string => family !== null);
-    // When a High head carries an unattributed legacy Round-1 PASS (`pr.gatekeeper_review === 'none'` and `pr.second_review === 'pending'`),
+    // When a High head carries an unattributed legacy carried PASS (`pr.gatekeeper_review === 'none'` and `pr.second_review === 'pending'`),
     // match its model family against the configured seats so only the seat that failed re-runs.
     const carriedReviewerOnly = carried.length > 0 && pr.second_review === 'pending' && !relayOpen && pr.gatekeeper_review === 'none'
       && reviewer !== null && reviewer !== gkFamily && carriedFamilies.includes(reviewer);
@@ -376,9 +595,9 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
       && gkFamily !== null && gkFamily !== reviewer && carriedFamilies.includes(gkFamily);
     const mediumUseReviewer = (gkFamily === null && input.gatekeeper.id === null && reviewer !== null && reviewer !== pr.writer_family)
       || (gkFamily !== null && pr.writer_family === gkFamily);
-    // For a confined Medium fix head carrying a different-family round-1 PASS, route the fix check to the seat that raised the round-1 blocking FAIL.
+    // For a confined Medium fix head carrying a different-family PASS, route the fix check to the seat that raised the prior blocking FAIL.
     const mediumFailSeat = rule === 'medium' && pr.carried_fix_confined === true && carried.length > 0
-      ? resolveMediumFailSeat(carryCtx.fail_rows, carried, page, reviewer, gkFamily)
+      ? resolveSingleFailSeat(carryCtx.fail_rows, carried, page, reviewer, gkFamily)
       : null;
     const required: readonly ReviewSeat[] = tier === 'medium' ? [mediumFailSeat ?? (mediumUseReviewer ? 'reviewer' : 'gatekeeper')]
       : pr.second_review !== 'pending' ? ['gatekeeper']
@@ -412,7 +631,7 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
     if (gatekeeperGap !== null) return skip('review_family_unavailable', `${gatekeeperGap}; ${routeWithoutModel(input.gatekeeper)}`);
     if (seats.some(entry => entry.seat === 'reviewer')) {
       const families = tier === 'high' && relayOpen
-        ? gatekeeperReviewEvidence({ comments: page, head_sha: pr.head_sha }, rule === 'high').passFamilies
+        ? gatekeeperReviewEvidence({ comments: page, head_sha: pr.head_sha }, carried).passFamilies
         : carriedGatekeeperOnly || (tier === 'medium' && mediumFailSeat !== null)
           ? carriedFamilies
           : [gkFamily];

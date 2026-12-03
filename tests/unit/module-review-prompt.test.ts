@@ -10,6 +10,7 @@ import { sha256Hex } from '../../src/core/evidence/sha256';
 import type { JsonValue } from '../../src/core/evidence/types';
 import { canonicalize } from '../../src/core/evidence/canonical-json';
 import { redactMcpText } from '../../src/cli/mcp/redaction';
+import { renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
 import { containsSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { MODULE_DOC, MODULE_FLOW, MODULE_ID, MODULE_NODE, fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository, projectionCheckResult } from '../helpers/module-repository';
 
@@ -604,5 +605,144 @@ describe('issue 677 architecture readers', () => {
     fixtureWrite(root, '.archcontext/refactor-decisions/recommendation.deadbeefdeadbeef.json', '{ malformed\n');
     fixtureCommit(root);
     expect(() => new ArchitectureModelReader(root)).toThrow('model_invalid: .archcontext/refactor-decisions/recommendation.deadbeefdeadbeef.json');
+  });
+});
+
+describe('offline review-input document and packet rendering (#3861)', () => {
+  const HEAD = 'a'.repeat(40);
+  const PREV = 'b'.repeat(40);
+
+  test('renders strictly four redacted parts, excludes third-party chatter/emails, and handles GitHub/CodeGraph failures', () => {
+    const doc = renderReviewInputDocument({
+      pr: 42,
+      round: 2,
+      head_sha: HEAD,
+      is_draft: true,
+      closed_issues: [101, 102],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 101,
+          title: 'Offline packet',
+          body: [
+            '## Goal',
+            'Keep reviewers offline.',
+            'demo_secret_goal=top-secret-goal',
+            '',
+            '## Current state',
+            'Should be omitted from Part 1.',
+            '',
+            '## Do',
+            'Write .repo-harness/review-input/42-2.md.',
+            '',
+            '## Acceptance',
+            'No secrets leaked.',
+            '',
+            '## Out of scope',
+            'Model routing.',
+          ].join('\n'),
+        },
+        { status: 'unavailable', issue: 102, reason: 'gh issue view #102 failed: HTTP 502' },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: 'Closes #101, #102\ndemo_secret_pr_key: "super-secret-pr-value"\n\nRollback: git revert <sha>',
+      },
+      comments: {
+        truncated: false,
+        comments: [
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-1',
+            created_at: '2026-12-03T10:00:00Z',
+            author_association: 'NONE',
+            body: 'Third party noise from outsider@example.com should never appear',
+          },
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-2',
+            created_at: '2026-12-03T10:05:00Z',
+            author_association: 'OWNER',
+            body: [
+              'repo-harness acceptance record',
+              'Seat: reviewer',
+              'Claim: https://github.com/o/r/pull/42#issuecomment-9',
+              'Model relation: same-family',
+              '',
+              '| Round | Role | Subject | Verdict |',
+              '|---|---|---|---|',
+              `| 1 | reviewer (claude-opus-5-5) | ${PREV} | FAIL |`,
+              '',
+              'Findings:',
+              '- P1 f1 at src/a.ts:12: demo_secret_finding=leak-value',
+            ].join('\n'),
+          },
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-3',
+            created_at: '2026-12-03T10:06:00Z',
+            author_association: 'OWNER',
+            body: [
+              'repo-harness acceptance disposition',
+              'Record: https://github.com/o/r/pull/42#issuecomment-2',
+              `Subject: ${PREV}`,
+              'Findings: f1',
+              'Decision: https://github.com/o/r/pull/42#issuecomment-4',
+            ].join('\n'),
+          },
+        ],
+      },
+      open_threads: {
+        status: 'observed',
+        threads: [{ id: 'PRRT_kwDO_1', round: 1, finding: 'P1 f1', url: 'https://github.com/o/r/pull/42#discussion_r1' }],
+      },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [{ name: 'Required / CI', status: 'success' }] },
+      draft_fast_check: { status: 'failure', completed_at: '2026-12-03T10:09:00Z', contexts: [{ name: 'Typecheck', status: 'failure' }] },
+      codegraph: { status: 'unavailable', reason: 'ensure-codegraph.sh failed' },
+    });
+
+    expect(doc).toContain('codegraph: unavailable (ensure-codegraph.sh failed)');
+    expect(doc).toContain('## 1. Closed Issues');
+    expect(doc).toContain('#### Goal\nKeep reviewers offline.');
+    expect(doc).toContain('#### Do\nWrite .repo-harness/review-input/42-2.md.');
+    expect(doc).toContain('#### Acceptance\nNo secrets leaked.');
+    expect(doc).toContain('#### Out of scope\nModel routing.');
+    expect(doc).not.toContain('Should be omitted from Part 1.');
+    expect(doc).toContain('### Issue #102\n\nunavailable: gh issue view #102 failed: HTTP 502');
+    expect(doc).toContain('## 2. PR Body');
+    expect(doc).toContain('Rollback: git revert <sha>');
+    expect(doc).toContain('## 3. Earlier-Round Protocol Findings and Dispositions');
+    expect(doc).toContain(`- Round 1 | reviewer | FAIL | Subject ${PREV}`);
+    expect(doc).toContain('- Disposition https://github.com/o/r/pull/42#issuecomment-3 | Record 2 | Subject');
+    expect(doc).toContain('- PRRT_kwDO_1 | P1 f1 (round 1)');
+    expect(doc).not.toContain('outsider@example.com');
+    expect(doc).not.toContain('Third party noise');
+    expect(doc).toContain('## 4. CI Status for Subject SHA');
+    expect(doc).toContain('Required / CI: success');
+    expect(doc).toContain('Draft fast check: failure');
+
+    for (const secretValue of ['top-secret-goal', 'super-secret-pr-value', 'leak-value']) {
+      expect(doc).not.toContain(secretValue);
+    }
+    expect(doc).toContain('demo_secret_goal=[REDACTED]');
+    expect(doc).toContain('demo_secret_pr_key: [REDACTED]');
+    expect(doc).toContain('demo_secret_finding=[REDACTED]');
+
+    const packet = reviewPacket(
+      {
+        pr: 42,
+        action: 'start',
+        head_ref: 'feat/42',
+        head_sha: HEAD,
+        tier: 'medium',
+        round: 2,
+        seats: [{ seat: 'gatekeeper', reviewer_family: 'openai', delta_from: PREV }],
+        writer_models: [],
+        writer_family: 'anthropic',
+      },
+      { seat: 'gatekeeper', reviewer_family: 'openai', delta_from: PREV },
+      'codex',
+      { status: 'observed', threads: [] },
+      { status: 'unavailable', reason: 'ensure-codegraph.sh failed' },
+    );
+    expect(packet).toContain(`Read ${reviewInputRelativePath(42, 2)} first (online fallback: gh pr view 42 --comments). You are read-only.`);
+    expect(packet).toContain('codegraph: unavailable (ensure-codegraph.sh failed)');
   });
 });

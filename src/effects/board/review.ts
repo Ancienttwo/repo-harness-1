@@ -1,21 +1,27 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import type { BoardSeatTerminalReadV1 } from '../../core/board/board';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import type { BoardPullRequestV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { collectBoard, type BoardCollectInput, BoardCollectError, readRepositoryId, runGhText } from './collect';
+import { isPathInside } from '../path-containment';
 import { piSeatStartupFailedMessage } from '../../core/board/pi-seat-startup';
 import {
   extractOpenReviewPublishThreads,
   planReview,
+  renderReviewInputDocument,
   reviewGateSkip,
   reviewPacket,
   reviewPacketHeader,
   REVIEW_LAUNCH_LINE,
   REVIEW_START_HEADER,
   REVIEW_START_STATUS_HEADER,
+  type ReviewCodeGraphStateV1,
   type ReviewDecisionV1,
+  type ReviewIssueReadV1,
   type ReviewOpenThreadsStateV1,
   type ReviewSeatStartV1,
+  type ReviewTextReadV1,
 } from '../../core/board/review';
 import type { BoardCommentPageV1 } from '../../core/board/source';
 import { errorMessage } from '../../core/evidence/error-message';
@@ -80,6 +86,18 @@ export interface ReviewPorts {
   readonly seatTerminals: () => readonly BoardSeatTerminalReadV1[];
   /** Closing issue numbers per PR (from the board read), used to match the worker's `repo-harness.issue` label. */
   readonly closingIssues?: ReadonlyMap<number, readonly number[]>;
+  /** PR comment pages keyed by PR number, used to extract earlier-round protocol findings and dispositions. */
+  readonly commentPages?: ReadonlyMap<number, BoardCommentPageV1>;
+  /** Board PR projections keyed by PR number, used to populate CI status and closed issue links. */
+  readonly pullRequests?: ReadonlyMap<number, BoardPullRequestV1>;
+  /** Read a PR body for the offline review input file. */
+  readonly readPullRequestBody?: (pr: number) => ReviewTextReadV1;
+  /** Read a closed issue title and body for the offline review input file. */
+  readonly readIssueBody?: (issue: number) => ReviewIssueReadV1;
+  /** Guarded CodeGraph sync hook run in the PR worktree before launching review seats. */
+  readonly syncCodeGraph?: (worktreePath: string) => ReviewCodeGraphStateV1;
+  /** Write `.repo-harness/review-input/<pr>-<round>.md` safely into the worktree and return its absolute path. */
+  readonly writeReviewInputFile?: (worktreePath: string, pr: number, round: number, content: string) => string;
   /** Place one seat via `herdr-app do tab.new` or `hc run --keep --no-parent --cwd` tab adoption. */
   readonly placePane: (placement: HerdrSeatPlacement) => Record<string, unknown> | void;
   readonly launch: ReviewLaunch;
@@ -286,8 +304,203 @@ function worktreeAt(input: Pick<ReviewInput, 'repo_root'>, headRef: string, head
   return head.stdout.trim() === headSha ? { path } : { refusal: `the worktree of ${headRef} is at ${head.stdout.trim()}, not at the PR head ${headSha}` };
 }
 
+const CODEGRAPH_SYNC_TIMEOUT_MS = 30_000;
+const REVIEW_INPUT_IGNORE_ENTRY = '.repo-harness/review-input/';
+
+function readGhPullRequestBody(input: Pick<ReviewInput, 'repo_root'>, pr: number): ReviewTextReadV1 {
+  try {
+    const raw = runGhText(input, ['pr', 'view', String(pr), '--json', 'body']);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || typeof parsed.body !== 'string') {
+      return { status: 'unavailable', reason: `gh pr view #${pr} returned no body field` };
+    }
+    return { status: 'observed', text: parsed.body };
+  } catch (error) {
+    return { status: 'unavailable', reason: errorMessage(error) };
+  }
+}
+
+function readGhIssueBody(input: Pick<ReviewInput, 'repo_root'>, issue: number): ReviewIssueReadV1 {
+  try {
+    const raw = runGhText(input, ['issue', 'view', String(issue), '--json', 'title,body']);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || typeof parsed.body !== 'string') {
+      return { status: 'unavailable', issue, reason: `gh issue view #${issue} returned no body field` };
+    }
+    const title = typeof parsed.title === 'string' ? parsed.title : null;
+    return { status: 'observed', issue, title, body: parsed.body };
+  } catch (error) {
+    return { status: 'unavailable', issue, reason: errorMessage(error) };
+  }
+}
+
+function assertSafeWorktreeDirectory(realRoot: string, dirPath: string, label: string): string {
+  const existing = lstatSync(dirPath, { throwIfNoEntry: false });
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new BoardCollectError(`unsafe review-input path: ${label} must be a regular directory inside the worktree`);
+    }
+  } else {
+    mkdirSync(dirPath, { recursive: true });
+  }
+  const realDir = realpathSync.native(dirPath);
+  if (!isPathInside(realRoot, realDir)) {
+    throw new BoardCollectError(`unsafe review-input path: ${label} resolves outside the worktree`);
+  }
+  return realDir;
+}
+
+/**
+ * Ensure `<worktree>/.repo-harness/review-input/` is ignored by git without assuming `<worktree>/.git` is a directory
+ * and without mutating shared `info/exclude` when `.gitignore` or another exclude rule already covers it.
+ */
+export function ensureReviewInputExclude(worktreePath: string): { readonly excludeModified: boolean; readonly excludePath: string | null } {
+  const env = withoutRepositorySelectingGitEnv();
+  const check = gitSpawnSync(['-C', worktreePath, 'check-ignore', '-q', '.repo-harness/review-input/check.md'], { env, encoding: 'utf8' });
+  if (check.error !== undefined) {
+    throw new BoardCollectError(`git check-ignore failed in ${worktreePath}: ${check.error.message}`);
+  }
+  if (check.status === 0) {
+    return { excludeModified: false, excludePath: null };
+  }
+  if (check.status !== 1) {
+    throw new BoardCollectError(`git check-ignore exited ${String(check.status)} in ${worktreePath}: ${(check.stderr ?? '').trim()}`);
+  }
+  const revParse = gitSpawnSync(['-C', worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], { env, encoding: 'utf8' });
+  if (revParse.error !== undefined || revParse.status !== 0 || revParse.stdout.trim() === '') {
+    throw new BoardCollectError(`git rev-parse --git-path info/exclude failed in ${worktreePath}: ${(revParse.stderr ?? revParse.error?.message ?? '').trim()}`);
+  }
+  const excludePath = revParse.stdout.trim();
+  const stat = lstatSync(excludePath, { throwIfNoEntry: false });
+  if (stat !== undefined && (stat.isSymbolicLink() || !stat.isFile())) {
+    throw new BoardCollectError(`refusing non-regular git exclude file at ${excludePath}`);
+  }
+  mkdirSync(dirname(excludePath), { recursive: true });
+  const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
+  const alreadyListed = existing.split(/\r?\n/u).some(line => line.trim() === REVIEW_INPUT_IGNORE_ENTRY || line.trim() === '.repo-harness/review-input');
+  if (alreadyListed) {
+    return { excludeModified: false, excludePath };
+  }
+  const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
+  writeFileSync(excludePath, `${existing}${prefix}${REVIEW_INPUT_IGNORE_ENTRY}\n`, 'utf8');
+  return { excludeModified: true, excludePath };
+}
+
+/** Write `<worktree>/.repo-harness/review-input/<pr>-<round>.md`, verifying symlink containment and git ignore cleanliness. */
+export function ensureWorktreeReviewInputFile(worktreePath: string, pr: number, round: number, content: string): string {
+  if (!Number.isSafeInteger(pr) || pr < 1 || !Number.isSafeInteger(round) || round < 1) {
+    throw new BoardCollectError(`invalid PR or round for review-input path: PR #${pr}, round ${round}`);
+  }
+  const worktreeStat = lstatSync(worktreePath, { throwIfNoEntry: false });
+  if (worktreeStat === undefined || !worktreeStat.isDirectory()) {
+    throw new BoardCollectError(`worktree directory does not exist for review-input: ${worktreePath}`);
+  }
+  const realRoot = realpathSync.native(worktreePath);
+  const dotHarnessDir = join(realRoot, '.repo-harness');
+  assertSafeWorktreeDirectory(realRoot, dotHarnessDir, '.repo-harness');
+  const reviewInputDir = join(dotHarnessDir, 'review-input');
+  const realInputDir = assertSafeWorktreeDirectory(realRoot, reviewInputDir, '.repo-harness/review-input');
+  const filePath = join(realInputDir, `${pr}-${round}.md`);
+  const fileStat = lstatSync(filePath, { throwIfNoEntry: false });
+  if (fileStat !== undefined && (fileStat.isSymbolicLink() || !fileStat.isFile())) {
+    throw new BoardCollectError(`unsafe review-input file: ${filePath} must not be a symlink or directory`);
+  }
+  ensureReviewInputExclude(realRoot);
+  writeFileSync(filePath, content, 'utf8');
+  return filePath;
+}
+
+export type CodeGraphSyncRunner = (
+  command: string,
+  args: readonly string[],
+  options: { readonly cwd: string; readonly timeout: number },
+) => { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: Error };
+
+const defaultCodeGraphRunner: CodeGraphSyncRunner = (command, args, options) => {
+  const result = spawnSync(command, args, {
+    cwd: options.cwd,
+    encoding: 'utf8',
+    timeout: options.timeout,
+    env: withoutRepositorySelectingGitEnv(),
+  });
+  return {
+    status: result.status,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    ...(result.error ? { error: result.error } : {}),
+  };
+};
+
+function assertSafeWorktreeCodeGraphTarget(realRoot: string): void {
+  const configuredDir = process.env.CODEGRAPH_DIR;
+  if (configuredDir !== undefined && configuredDir !== '.codegraph') {
+    throw new BoardCollectError(`CodeGraph resolves ${configuredDir} instead of .codegraph; refusing unchecked destination`);
+  }
+  const cgDir = join(realRoot, '.codegraph');
+  const dirStat = lstatSync(cgDir, { throwIfNoEntry: false });
+  if (dirStat === undefined) return;
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !isPathInside(realRoot, realpathSync.native(cgDir))) {
+    throw new BoardCollectError('CodeGraph destination .codegraph must be a regular directory inside the worktree');
+  }
+  for (const childName of ['codegraph.db', '.gitignore'] as const) {
+    const childPath = join(cgDir, childName);
+    const childStat = lstatSync(childPath, { throwIfNoEntry: false });
+    if (childStat !== undefined && (childStat.isSymbolicLink() || !childStat.isFile() || !isPathInside(realRoot, realpathSync.native(childPath)))) {
+      throw new BoardCollectError(`CodeGraph destination .codegraph/${childName} must be a regular file inside the worktree`);
+    }
+  }
+}
+
+/**
+ * Run guarded CodeGraph sync in `<worktree>`: validates `.codegraph` destination against symlinks escaping `<worktree>`,
+ * then runs `scripts/ensure-codegraph.sh --sync --no-install-deps --json --repo <worktree>`.
+ * Degrades cleanly to `{ status: 'unavailable', reason }` whenever validation or sync fails.
+ */
+export function syncWorktreeCodeGraph(
+  worktreePath: string,
+  repoRoot?: string,
+  runCommand: CodeGraphSyncRunner = defaultCodeGraphRunner,
+): ReviewCodeGraphStateV1 {
+  try {
+    const realRoot = realpathSync.native(worktreePath);
+    assertSafeWorktreeCodeGraphTarget(realRoot);
+    const candidates = [join(realRoot, 'scripts', 'ensure-codegraph.sh'), ...(repoRoot ? [join(repoRoot, 'scripts', 'ensure-codegraph.sh')] : [])];
+    const scriptPath = candidates.find(candidate => lstatSync(candidate, { throwIfNoEntry: false })?.isFile() === true);
+    if (scriptPath === undefined) {
+      return { status: 'unavailable', reason: 'scripts/ensure-codegraph.sh not found' };
+    }
+    const result = runCommand('bash', [scriptPath, '--sync', '--no-install-deps', '--json', '--repo', realRoot], {
+      cwd: realRoot,
+      timeout: CODEGRAPH_SYNC_TIMEOUT_MS,
+    });
+    if (result.error !== undefined || result.status !== 0) {
+      const detail = (result.error?.message || result.stderr || `exit ${String(result.status)}`).replace(/\s+/gu, ' ').trim();
+      return { status: 'unavailable', reason: detail === '' ? 'ensure-codegraph.sh failed' : detail.slice(0, 240) };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.stdout);
+    } catch {
+      return { status: 'unavailable', reason: 'ensure-codegraph.sh returned invalid JSON' };
+    }
+    const cg = isRecord(parsed) && isRecord(parsed.codegraph) ? parsed.codegraph : null;
+    const projectIndex = cg !== null && isRecord(cg.project_index) ? cg.project_index : null;
+    if (projectIndex?.status !== 'up-to-date') {
+      const indexStatus = typeof projectIndex?.status === 'string' ? projectIndex.status : 'unknown';
+      return { status: 'unavailable', reason: `CodeGraph index status is ${indexStatus}` };
+    }
+    return { status: 'ready' };
+  } catch (error) {
+    return { status: 'unavailable', reason: errorMessage(error).slice(0, 240) };
+  }
+}
+
 function markerBody(decision: StartDecision, start: ReviewSeatStartV1): string {
-  const reading = start.delta_from === null ? 'full review' : `delta review since ${start.delta_from}`;
+  const reading = start.delta_from === null
+    ? 'full review'
+    : decision.round === 3
+      ? `fix check since ${start.delta_from}`
+      : `delta review since ${start.delta_from}`;
   return [REVIEW_START_HEADER, `Subject: ${decision.head_sha}`, `Seat: ${start.seat}`, `PR: #${decision.pr}`, `Reading: ${reading}`].join('\n');
 }
 
@@ -304,7 +517,7 @@ function agyBinding(header: string, ports: ReviewPorts): AgyReviewBinding & { re
  * without a second one of the other. A launch that may have created the tab keeps its marker and stops, because a retry could
  * start a second seat of that role for the head.
  */
-export async function executeReview(decisions: readonly ReviewDecisionV1[], context: { readonly repositoryId: string; readonly parent: number; readonly space: string; readonly dry_run: boolean; readonly gatekeeper: SeatRouteV1; readonly reviewer: SeatConfigV1; readonly observe?: ReviewObserver }, ports: ReviewPorts): Promise<Omit<ReviewResultV1, 'decisions'>> {
+export async function executeReview(decisions: readonly ReviewDecisionV1[], context: { readonly repositoryId: string; readonly parent: number; readonly space: string; readonly dry_run: boolean; readonly gatekeeper: SeatRouteV1; readonly reviewer: SeatConfigV1; readonly repo_root?: string; readonly observe?: ReviewObserver }, ports: ReviewPorts): Promise<Omit<ReviewResultV1, 'decisions'>> {
   const started: Array<ReviewResultV1['started'][number]> = [];
   const refused: Array<ReviewResultV1['refused'][number]> = [];
   if (context.dry_run) return { started, refused };
@@ -320,6 +533,32 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
     const openThreads = decision.seats.some(seat => seat.delta_from !== null) && ports.openReviewThreads !== undefined
       ? ports.openReviewThreads(decision.pr, decision.round)
       : undefined;
+    const codegraph = ports.syncCodeGraph
+      ? ports.syncCodeGraph(worktree.path)
+      : syncWorktreeCodeGraph(worktree.path, context.repo_root);
+    const prBoard = ports.pullRequests?.get(decision.pr);
+    const closedIssues = prBoard?.closes ?? ports.closingIssues?.get(decision.pr) ?? [];
+    const issueReads: ReviewIssueReadV1[] = closedIssues.map(issue => (
+      ports.readIssueBody ? ports.readIssueBody(issue) : { status: 'unavailable', issue, reason: 'issue reader unavailable' }
+    ));
+    const prBody: ReviewTextReadV1 = ports.readPullRequestBody
+      ? ports.readPullRequestBody(decision.pr)
+      : { status: 'unavailable', reason: 'PR body reader unavailable' };
+    const reviewInputDoc = renderReviewInputDocument({
+      pr: decision.pr,
+      round: decision.round,
+      head_sha: decision.head_sha,
+      is_draft: prBoard?.is_draft,
+      closed_issues: closedIssues,
+      issue_reads: issueReads,
+      pr_body: prBody,
+      comments: ports.commentPages?.get(decision.pr) ?? null,
+      open_threads: openThreads,
+      required_check: prBoard?.required_check,
+      draft_fast_check: prBoard?.draft_fast_check,
+      codegraph,
+    });
+    (ports.writeReviewInputFile ?? ensureWorktreeReviewInputFile)(worktree.path, decision.pr, decision.round, reviewInputDoc);
     const launches: Array<{
       readonly start: ReviewSeatStartV1;
       readonly runtime: SeatConfigV1['runtime'];
@@ -335,7 +574,7 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
       const native = configured?.runtime === 'agy' ? agyBinding(reviewPacketHeader(decision, start), ports) : undefined;
       const launchLabels = native === undefined ? labels : { ...labels, agyReview: native };
       const { runtime, argv, tab } = await ports.launch(start.seat, launchLabels, worktree.path, gatekeeper);
-      const packet = reviewPacket(decision, start, runtime, openThreads);
+      const packet = reviewPacket(decision, start, runtime, openThreads, codegraph);
       if (runtime === 'agy') {
         if (native === undefined) throw new BoardCollectError('The review launch returned agy for a seat planned on another runtime.');
         const { launchId, startup } = native;
@@ -447,10 +686,16 @@ export async function runReview(input: ReviewInput): Promise<ReviewResultV1> {
     const terminalsRead = input.host.seatTerminals(repositoryId);
     const seatTerminals = terminalsRead.status === 'observed' ? terminalsRead.terminals : [];
     const closingIssues = new Map(board.pull_requests.map(pr => [pr.number, pr.closes]));
-    return { decisions, ...await executeReview(decisions, { repositoryId, parent: input.parent, space: input.space, dry_run: input.dry_run, gatekeeper, reviewer: seats.reviewer, observe: input.observe }, {
+    const pullRequests = new Map(open.map(pr => [pr.number, pr]));
+    return { decisions, ...await executeReview(decisions, { repositoryId, parent: input.parent, space: input.space, dry_run: input.dry_run, gatekeeper, reviewer: seats.reviewer, repo_root: input.repo_root, observe: input.observe }, {
       worktree: (ref, sha) => worktreeAt(input, ref, sha),
       comment: (pr, body) => runGhText(input, ['pr', 'comment', String(pr), '--body-file', '-'], body),
       openReviewThreads: (pr, beforeRound) => readOpenReviewThreads(input, pr, beforeRound),
+      commentPages: comments,
+      pullRequests,
+      readPullRequestBody: pr => readGhPullRequestBody(input, pr),
+      readIssueBody: issue => readGhIssueBody(input, issue),
+      syncCodeGraph: worktreePath => syncWorktreeCodeGraph(worktreePath, input.repo_root),
       listSpaceTabs: space => herdrAppSpaceTabs(space),
       seatTerminals: () => seatTerminals,
       closingIssues,

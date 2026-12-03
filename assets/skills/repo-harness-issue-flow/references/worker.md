@@ -265,8 +265,8 @@ You are the head owner. Only you push to this branch.
   green before review. When Round 1 returns `FAIL` on a Medium or High draft, push the Round-1 fix once and mark
   the PR ready (`gh pr ready <pr>`, unless waiting on an unmerged stacked
   producer) so full `Required / CI` runs before Round 2 starts and Round 2
-  covers any affected-test issues alongside the R1 fixes inside the 2-round
-  cap. When full `Required / CI` fails after Round 1 `PASS` promoted the PR
+  covers any affected-test issues alongside the R1 fixes inside the
+  review round cap. When full `Required / CI` fails after Round 1 `PASS` promoted the PR
   ready (or on ready-first PRs without draft fast checks or targeting non-default
   branches), push the fix onto the ready branch once; existing R2/delta-check rules
   apply (`acceptor.md` §2.2) without resetting to Round 1.
@@ -318,7 +318,7 @@ You are the head owner. Only you push to this branch.
   ready for review. `BLOCKED` is a boundary question or a fix-loop stop:
   a stop or coordinator-decision gate of this section (three failed CI fix
   rounds, the second finding in one bug family) or of `acceptor.md` §2.2
-  (a blocking finding after round 2, a grown scope). Send no notice for a
+  (a blocking finding after round 3, an unconfined round-2 fix, a grown scope). Send no notice for a
   push, a green CI run or a FAIL that you fix yourself. Every host message
   to the coordinator starts with `[rh-notice] <kind> #<issue>`. Select the form by content:
   - **Simple:** a fact or a question that changes no board state and
