@@ -43,6 +43,7 @@ import {
   type AdvisorTimerWakeKind,
   type OpenIssueStampV1,
   type StandaloneEvaluatedCandidateV1,
+  type StandaloneIntakeScanResultV1,
 } from '../../core/board/autopilot-tick-delivery';
 import { bodyLinks, type BoardHostPortsV1, type BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { busyRepositoryWorkerCount } from '../../core/board/desk';
@@ -410,9 +411,9 @@ export interface ScanReadyStandaloneIssuesInput extends ScanStandaloneIntakeCand
 function scanStandaloneCandidatesInternal(
   input: ScanStandaloneIntakeCandidatesInput,
   readyFilter?: { readonly seats: SeatsConfigV1; readonly quota: SeatAccountQuotas; readonly overrides?: SeatOverridesV1 },
-): readonly StandaloneEvaluatedCandidateV1[] {
+): StandaloneIntakeScanResultV1 {
   if (input.open_issues.length > 0 && input.open_issues.every(issue => issue.sub_issues.total > 0 || (typeof issue.parent_number === 'number' && issue.parent_number > 0))) {
-    return [];
+    return Object.freeze({ candidates: Object.freeze([]), unavailable_issue_numbers: Object.freeze([]) });
   }
   const [owner, name] = input.repository.split('/') as [string, string];
   const candidates: BoardStandaloneIssueMetadataV1[] = [];
@@ -442,9 +443,14 @@ function scanStandaloneCandidatesInternal(
     .filter(terminal => terminal.state === 'live' && terminal.labels.seat !== undefined && isWorkerSeat(terminal.labels.seat as SeatId))
     .map(terminal => terminal.labels.issue));
   const evaluated: StandaloneEvaluatedCandidateV1[] = [];
+  const unavailableIssueNumbers = new Set<number>();
   for (const candidate of candidates) {
     if (candidate.state !== 'open') continue;
     const hasLiveWorker = liveIssues.has(String(candidate.number));
+    if (!hasLiveWorker && (candidate.labels_truncated || candidate.blocked_by_truncated)) {
+      unavailableIssueNumbers.add(candidate.number);
+      continue;
+    }
     const stage2Eligible = readyFilter === undefined
       ? isStandaloneCandidateStructurallyEligible({
         labels: candidate.labels,
@@ -475,7 +481,10 @@ function scanStandaloneCandidatesInternal(
         throw new BoardSourceError(`GitHub GraphQL returned errors for standalone candidate #${candidate.number}`);
       }
       const detail = decodeStandaloneCandidateDetail(detailResponse.data, input.repository, candidate.number);
-      if (detail.timeline_truncated) continue;
+      if (detail.timeline_truncated) {
+        unavailableIssueNumbers.add(candidate.number);
+        continue;
+      }
       const hasOpenPr = detail.open_pr_bodies.some((body) => {
         const { closes, refs } = bodyLinks(input.repository, body);
         return closes.includes(candidate.number) || refs.includes(candidate.number);
@@ -502,18 +511,25 @@ function scanStandaloneCandidatesInternal(
         has_external_open_blocker: hasExternalOpenBlocker,
       }));
     } catch (error) {
-      if (error instanceof BoardCollectError || error instanceof BoardSourceError) continue;
+      if (error instanceof BoardCollectError || error instanceof BoardSourceError) {
+        unavailableIssueNumbers.add(candidate.number);
+        continue;
+      }
       throw error;
     }
   }
-  return Object.freeze(evaluated.sort((left, right) => left.number - right.number));
+  return Object.freeze({
+    candidates: Object.freeze(evaluated.sort((left, right) => left.number - right.number)),
+    unavailable_issue_numbers: Object.freeze([...unavailableIssueNumbers].sort((left, right) => left - right)),
+  });
 }
 
 /**
  * Quota-independent structural intake scan for standalone (non-parent, non-sub-issue) issues (#3833).
- * Returns each candidate's open local blockers and external blocker bit so `validateAdvisorPlan` permits intra-bundle dependencies.
+ * Returns each candidate's open local blockers, external blocker bit, and per-candidate unavailable issue numbers
+ * so `validateAdvisorPlan` permits intra-bundle dependencies and degrades unavailable candidates cleanly.
  */
-export function scanStandaloneIntakeCandidates(input: ScanStandaloneIntakeCandidatesInput): readonly StandaloneEvaluatedCandidateV1[] {
+export function scanStandaloneIntakeCandidates(input: ScanStandaloneIntakeCandidatesInput): StandaloneIntakeScanResultV1 {
   return scanStandaloneCandidatesInternal(input);
 }
 
@@ -524,7 +540,7 @@ export function scanStandaloneIntakeCandidates(input: ScanStandaloneIntakeCandid
  */
 export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput): readonly number[] {
   return filterReadyStandaloneCandidates(
-    scanStandaloneCandidatesInternal(input, { seats: input.seats, quota: input.quota, overrides: input.overrides }),
+    scanStandaloneCandidatesInternal(input, { seats: input.seats, quota: input.quota, overrides: input.overrides }).candidates,
     input.seats,
     input.quota,
     input.overrides,

@@ -354,7 +354,7 @@ module is in the title so that a list view shows the write scopes.
   `route:frontend` with another route; its route is the join of the
   member routes (one `important_*` makes it important, one `*_deep` makes
   it deep). `--issues <n>` or `--issues <a>,<b>,<c>` selects one declared unit (singleton issue or bundle) by its exact
-  issue set; any other set is refused with `not a plan unit; post the
+  member set or, when some members are closed, its exact open-member set; any other set is refused with `not a plan unit; post the
   plan again with rh board post plan`. The claim is the worker's identity
   on the board, and the worker never posts one. Dispatch only after the
   claim is on each issue of the bundle.
@@ -772,10 +772,15 @@ the board. It holds no state of its own, so it cannot drift from the board.
   `rh board triage-apply`), and in the SAME turn: sign off proposed
   non-I1/I2/deployment standalone workshop intake and `#3823` bundles via
   `rh board post decision` + `rh board triage-apply --manifest <path>` (§4.2),
-  then run `rh board dispatch` for approved, ready units in the plan's listed
-  dispatch order without file conflicts up to the limit (`rh board dispatch --parent <n>`
-  honors a newer `advisor-plan`'s `ready_to_dispatch` order first, and
-  `rh board dispatch --issues <unit>` accepts both singleton issues and bundles) (§7). Never hold
+  then dispatch approved ready units without file conflicts up to the limit (§7):
+  run `rh board dispatch --parent <n> --space <id>` when the `advisor-plan` lives
+  on parent `<n>` (`rh board dispatch --parent <n>` honors a newer `advisor-plan`'s
+  `ready_to_dispatch` order first, including after `decision` + `triage-apply`),
+  or when the `advisor-plan` was posted on an owning issue outside parent `<n>`'s
+  thread, resolve each `Ready to dispatch` entry to its unit in the applied plan
+  and invoke `rh board dispatch --parent <n> --space <id> --issues <unit>` in the
+  advisor's listed order (`--issues` accepts both full declared units and the exact
+  open-member list of a partially closed bundle). Never hold
   non-I1/I2/deployment standalone issues for the owner. Act on ready reviews and
   merges, and if nothing can start log one line with the reason for every open
   issue. When auto-pilot is off, the plan starts no unattended dispatch or

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
@@ -734,8 +734,9 @@ describe('rh board post', () => {
     expect(JSON.parse(dryNonOpen.stderr)).toMatchObject({ ok: false, error: 'board_post_fields_invalid' });
     expect(contextFake.writes).toHaveLength(writesBeforeDry);
 
-    // Default gitHubPostPorts branch also runs advisorPlanContext on --dry-run identically to apply (zero gh writes).
+    // Default gitHubPostPorts branch runs decodePostFields before advisorPlanContext (fast schema fail) and forwards advisor_plan_fields on --dry-run cleanly.
     let dryContextCalls = 0;
+    let seenForwardedSummary: string | undefined;
     const dryProgram = new Command().name('rh');
     dryProgram.addCommand(buildBoardCommand(
       boardHostPorts(),
@@ -743,8 +744,9 @@ describe('rh board post', () => {
       advisorTimerHostPorts(),
       gitHubPostPorts,
       undefined,
-      async () => {
+      async (args) => {
         dryContextCalls += 1;
+        seenForwardedSummary = args.advisor_plan_fields?.summary;
         return {
           open_issues: [100, 101],
           open_issue_numbers: [3799, 100, 101, 102],
@@ -772,12 +774,19 @@ describe('rh board post', () => {
         process.exitCode = prevDryExit;
       }
     };
+    const badSchemaBeforeContext = await runDefaultDry(fieldsFile({
+      ...ADVISOR_PLAN_FIELDS,
+      bundle_audit: '',
+    }));
+    expect(badSchemaBeforeContext.exitCode).toBe(2);
+    expect(dryContextCalls).toBe(0);
     const defaultDryOk = await runDefaultDry(fieldsFile({
       ...ADVISOR_PLAN_FIELDS,
       block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['[[#100, #101]] — approved unit'] },
     }));
     expect(defaultDryOk.exitCode, defaultDryOk.stderr).toBe(0);
     expect(JSON.parse(defaultDryOk.stdout)).toEqual({ ok: true, kind: 'advisor-plan', url: null });
+    expect(seenForwardedSummary).toBe(ADVISOR_PLAN_FIELDS.summary);
     const defaultDrySplit = await runDefaultDry(fieldsFile({
       ...ADVISOR_PLAN_FIELDS,
       block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#100 — unapproved split'] },
@@ -917,12 +926,15 @@ describe('rh board post', () => {
       read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
       read_quota: async () => quota,
       read_state: () => null,
-      scan_standalone_intake: () => [{
-        number: 3850,
-        labels: ['tier:low', 'route:simple_fast'],
-        open_local_blockers: [],
-        has_external_open_blocker: false,
-      }],
+      scan_standalone_intake: () => ({
+        candidates: [{
+          number: 3850,
+          labels: ['tier:low', 'route:simple_fast'],
+          open_local_blockers: [],
+          has_external_open_blocker: false,
+        }],
+        unavailable_issue_numbers: [],
+      }),
     });
     expect(context).toEqual({
       open_issues: [3801, 3850],
@@ -971,7 +983,7 @@ describe('rh board post', () => {
       read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
       read_quota: async () => quota,
       read_state: () => null,
-      scan_standalone_intake: () => [],
+      scan_standalone_intake: () => ({ candidates: [], unavailable_issue_numbers: [] }),
     });
     expect(partialContext).toEqual({
       open_issues: [11, 3801],
@@ -1019,12 +1031,15 @@ describe('rh board post', () => {
       read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
       read_quota: async () => quota,
       read_state: () => null,
-      scan_standalone_intake: () => [{
-        number: 3850,
-        labels: ['tier:low', 'route:simple_fast'],
-        open_local_blockers: [],
-        has_external_open_blocker: false,
-      }],
+      scan_standalone_intake: () => ({
+        candidates: [{
+          number: 3850,
+          labels: ['tier:low', 'route:simple_fast'],
+          open_local_blockers: [],
+          has_external_open_blocker: false,
+        }],
+        unavailable_issue_numbers: [3851],
+      }),
     });
     expect(targetFailedContext).toEqual({
       open_issues: [3850],
@@ -1033,12 +1048,30 @@ describe('rh board post', () => {
       parent_sub_issue_numbers: [],
       approved_units: [],
       standalone_intake_candidates: [{ number: 3850, open_local_blockers: [], has_external_open_blocker: false }],
+      unavailable_standalone_issue_numbers: [3851],
       dispatchable_issues: [3850],
-      unavailable_scopes: ['parent #3799'],
+      unavailable_scopes: ['parent #3799', 'standalone #3851'],
       capacity_observed: true,
       busy: 0,
       target: 5,
     });
+    const unavailableStandalonePorts = fakePorts();
+    unavailableStandalonePorts.ports = { ...unavailableStandalonePorts.ports, advisor_plan_context: () => ({
+      ...targetFailedContext,
+      open_issue_numbers: [3850, 3851, 3852],
+    }) };
+    expect(runBoardPost({
+      target: 3799,
+      kind: 'advisor-plan',
+      fields: { ...ADVISOR_PLAN_FIELDS, block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#3851 — degraded candidate allowed cleanly'] } },
+      dry_run: true,
+    }, unavailableStandalonePorts.ports, {}).unavailable_scopes).toEqual(['parent #3799', 'standalone #3851']);
+    expect(() => runBoardPost({
+      target: 3799,
+      kind: 'advisor-plan',
+      fields: { ...ADVISOR_PLAN_FIELDS, block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#3852 — observed ineligible standalone still fails'] } },
+      dry_run: true,
+    }, unavailableStandalonePorts.ports, {})).toThrow(BoardPostFieldsError);
 
     // Standalone scan failure degrades cleanly too, and open standalone --target remains in open_issues.
     const standaloneFailedContext = await buildAdvisorPlanPostContext({
@@ -1141,12 +1174,15 @@ describe('rh board post', () => {
       read_parent_board: ({ parent }) => ({ parent: parentBoards[parent]! }),
       read_quota: async () => { throw new Error('quota unavailable'); },
       read_state: () => null,
-      scan_standalone_intake: () => [{
-        number: 3850,
-        labels: ['tier:low', 'route:simple_fast'],
-        open_local_blockers: [],
-        has_external_open_blocker: false,
-      }],
+      scan_standalone_intake: () => ({
+        candidates: [{
+          number: 3850,
+          labels: ['tier:low', 'route:simple_fast'],
+          open_local_blockers: [],
+          has_external_open_blocker: false,
+        }],
+        unavailable_issue_numbers: [],
+      }),
     });
     expect(quotaFailedContext).toEqual({
       open_issues: [3801, 3850],
@@ -1201,12 +1237,15 @@ describe('rh board post', () => {
       }),
       read_quota: async () => exhaustedQuota,
       read_state: () => null,
-      scan_standalone_intake: () => [{
-        number: 3850,
-        labels: ['tier:low', 'route:simple_fast'],
-        open_local_blockers: [],
-        has_external_open_blocker: false,
-      }],
+      scan_standalone_intake: () => ({
+        candidates: [{
+          number: 3850,
+          labels: ['tier:low', 'route:simple_fast'],
+          open_local_blockers: [],
+          has_external_open_blocker: false,
+        }],
+        unavailable_issue_numbers: [],
+      }),
     });
     expect(exhaustedQuotaContext).toEqual({
       open_issues: [3801, 3850],
@@ -1292,5 +1331,208 @@ describe('rh board post', () => {
     const validStrictRes = runBoardPost({ target: 3799, kind: 'advisor-plan', fields: validApproved, dry_run: true }, strictFake.ports, {});
     expect(validStrictRes.unavailable_scopes).toBeUndefined();
     expect(validStrictRes.body).not.toContain('Unavailable scopes:');
+
+    // Triage manifest overlay in buildAdvisorPlanPostContext: regroup [[101, 102]], mix child+standalone [[101, 103]], preserve other parent #200, reject stale singletons & duplicates, and fail closed on bad manifests.
+    const triageDir = realpathSync(mkdtempSync(join(tmpdir(), 'rh-post-manifest-')));
+    try {
+      const validManifestPath = join(triageDir, 'o-r-100.json');
+      const otherManifestPath = join(triageDir, 'o-r-100-second.json');
+      const validManifest = {
+        schemaVersion: TRIAGE_MANIFEST_SCHEMA_VERSION,
+        repository: 'o/r',
+        parent: 100,
+        coordinator: COORDINATOR,
+        baseline: 'main@abc1234',
+        issues: [
+          { number: 101, module: 'board', tier: 'medium', route: 'important_deep', target_files: ['src/core/a.ts'] },
+          { number: 102, module: 'board', tier: 'medium', route: 'important_deep', target_files: ['src/core/b.ts'] },
+          { number: 103, module: 'board', tier: 'medium', route: 'important_deep', attach_to_parent: true, target_files: ['src/core/c.ts'] },
+        ],
+        duplicates: [{ number: 104, canonical: 103, reason: 'duplicate of 103' }],
+        merge_order: [[101, 103], 102],
+      };
+      writeFileSync(validManifestPath, JSON.stringify(validManifest));
+      writeFileSync(otherManifestPath, JSON.stringify({ ...validManifest, merge_order: [[101, 102], 103] }));
+
+      const twoParentBoards: Record<number, BoardParentReadV1> = {
+        100: {
+          repository: { database_id: 42, name_with_owner: 'o/r', default_branch: 'main' },
+          parent: {
+            number: 100,
+            title: 'Parent 100',
+            url: 'https://github.com/o/r/issues/100',
+            state: 'open',
+            labels: [],
+            milestone: null,
+            comments: page([{
+              url: 'https://github.com/o/r/issues/100#issuecomment-10',
+              body: renderPostBody(decodePostFields('plan', {
+                coordinator: COORDINATOR,
+                baseline: 'main@abc1234',
+                block: { protocol: 3, kind: 'repo-harness.plan', merge_order: [101, 102], holds: [], seat_limits: { worker: 3 } },
+              })),
+            }]),
+          },
+          sub_issues: [101, 102].map(num => ({
+            number: num,
+            title: `Child #${num}`,
+            url: `https://github.com/o/r/issues/${num}`,
+            state: 'open' as const,
+            labels: ['tier:medium', 'route:important_deep'],
+            milestone: null,
+            comments: page([]),
+            blocked_by: [],
+            pull_request_candidates: [],
+          })),
+          repair_candidates: [],
+        },
+        200: {
+          repository: { database_id: 42, name_with_owner: 'o/r', default_branch: 'main' },
+          parent: {
+            number: 200,
+            title: 'Parent 200',
+            url: 'https://github.com/o/r/issues/200',
+            state: 'open',
+            labels: [],
+            milestone: null,
+            comments: page([{
+              url: 'https://github.com/o/r/issues/200#issuecomment-10',
+              body: renderPostBody(decodePostFields('plan', {
+                coordinator: COORDINATOR,
+                baseline: 'main@abc1234',
+                block: { protocol: 3, kind: 'repo-harness.plan', merge_order: [201], holds: [], seat_limits: { worker: 3 } },
+              })),
+            }]),
+          },
+          sub_issues: [{
+            number: 201,
+            title: 'Child #201',
+            url: 'https://github.com/o/r/issues/201',
+            state: 'open',
+            labels: ['tier:medium', 'route:important_deep'],
+            milestone: null,
+            comments: page([]),
+            blocked_by: [],
+            pull_request_candidates: [],
+          }],
+          repair_candidates: [],
+        },
+      };
+
+      const makeManifestContext = async (fields: Readonly<Record<string, unknown>>, readManifest?: (manifestPath: string) => unknown) =>
+        buildAdvisorPlanPostContext({
+          repo_root: '/tmp/unused',
+          target: 100,
+          host: observedEmptyHost,
+          advisor_plan_fields: decodePostFields('advisor-plan', fields).fields as Extract<ReturnType<typeof decodePostFields>, { readonly kind: 'advisor-plan' }>['fields'],
+          ...(readManifest === undefined ? {} : { read_triage_manifest: readManifest }),
+          read_parents: () => ({
+            repository_id: 42,
+            parents: {
+              protocol: BOARD_PARENTS_PROTOCOL,
+              kind: BOARD_PARENTS_KIND,
+              observed_at: observedAt,
+              repository: 'o/r',
+              parents: [
+                { number: 100, title: 'Parent 100', url: 'https://github.com/o/r/issues/100', updated_at: observedAt, sub_issues: { total: 2, completed: 0 } },
+                { number: 200, title: 'Parent 200', url: 'https://github.com/o/r/issues/200', updated_at: observedAt, sub_issues: { total: 1, completed: 0 } },
+              ],
+            },
+            open_issues: [100, 101, 102, 103, 104, 200, 201].map(num => ({
+              number: num,
+              title: `Issue #${num}`,
+              url: `https://github.com/o/r/issues/${num}`,
+              created_at: observedAt,
+              updated_at: observedAt,
+              sub_issues: { total: num === 100 ? 2 : num === 200 ? 1 : 0, completed: 0 },
+            })),
+          }),
+          read_parent_board: ({ parent }) => ({ parent: twoParentBoards[parent]! }),
+          read_issue_comments: () => page([]),
+          read_seats: () => ({ seats: DEFAULT_SEATS_CONFIG, overrides: {} }),
+          read_quota: async () => quota,
+          read_state: () => null,
+          scan_standalone_intake: () => ({
+            candidates: [103, 104].map(num => ({
+              number: num,
+              labels: ['tier:medium', 'route:important_deep'],
+              open_local_blockers: [],
+              has_external_open_blocker: false,
+            })),
+            unavailable_issue_numbers: [],
+          }),
+        });
+
+      const manifestFields = {
+        ...ADVISOR_PLAN_FIELDS,
+        summary: `Bundle #101+#103 per ${validManifestPath}`,
+        bundle_audit: `Verified split in ${validManifestPath} (placeholder /tmp/rh-triage/<repo>-<parent>.json ignored)`,
+      };
+      const manifestContext = await makeManifestContext(manifestFields);
+      expect(manifestContext.approved_units).toEqual([[101, 103], [102], [201]]);
+      expect(manifestContext.parent_sub_issue_numbers).toEqual([101, 102, 103, 104, 201]);
+
+      const manifestPorts = fakePorts();
+      manifestPorts.ports = { ...manifestPorts.ports, advisor_plan_context: () => manifestContext };
+      // Mixed child+standalone [[#101, #103]], regrouped child #102, and untouched #201 on parent #200 all pass.
+      const mixedValidRes = runBoardPost({
+        target: 100,
+        kind: 'advisor-plan',
+        fields: {
+          ...manifestFields,
+          block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['[[#101, #103]] — mixed child+standalone', '#102 — child singleton', '#201 — unchanged parent #200'] },
+        },
+        dry_run: true,
+      }, manifestPorts.ports, {});
+      expect(mixedValidRes.unavailable_scopes).toBeUndefined();
+
+      // Regrouping [[#101, #102]] + newly added child #103 also validates via read_triage_manifest.
+      const regroupFields = {
+        ...ADVISOR_PLAN_FIELDS,
+        summary: `Regroup [[#101, #102]] + new #103 via ${otherManifestPath}`,
+        bundle_audit: otherManifestPath,
+      };
+      const regroupCtx = await makeManifestContext(regroupFields);
+      const regroupPorts = fakePorts();
+      regroupPorts.ports = { ...regroupPorts.ports, advisor_plan_context: () => regroupCtx };
+      expect(() => runBoardPost({
+        target: 100,
+        kind: 'advisor-plan',
+        fields: {
+          ...regroupFields,
+          block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['[[#101, #102]] — regrouped children', '#103 — newly added child'] },
+        },
+        dry_run: true,
+      }, regroupPorts.ports, {})).not.toThrow();
+
+      // Rejects stale pre-regrouping singleton #101 and duplicate #104 closed by manifest.duplicates.
+      for (const staleReady of [
+        ['#101 — stale pre-regrouping singleton'],
+        ['#104 — closed duplicate in manifest.duplicates'],
+      ]) {
+        expect(() => runBoardPost({
+          target: 100,
+          kind: 'advisor-plan',
+          fields: { ...manifestFields, block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: staleReady } },
+          dry_run: true,
+        }, manifestPorts.ports, {})).toThrow(BoardPostFieldsError);
+      }
+
+      // Fails closed with BoardPostFieldsError on unreadable, invalid JSON/schema, wrong repo, or duplicate-parent manifests.
+      await expect(makeManifestContext({
+        ...ADVISOR_PLAN_FIELDS,
+        summary: `Missing ${join(triageDir, 'missing.json')}`,
+        bundle_audit: 'none',
+      })).rejects.toThrow(BoardPostFieldsError);
+      await expect(makeManifestContext(manifestFields, () => ({ schemaVersion: 'bad' }))).rejects.toThrow(BoardPostFieldsError);
+      await expect(makeManifestContext(manifestFields, () => ({ ...validManifest, repository: 'other/repo' }))).rejects.toThrow(BoardPostFieldsError);
+      await expect(makeManifestContext({
+        ...ADVISOR_PLAN_FIELDS,
+        summary: `First ${validManifestPath}`,
+        bundle_audit: `Second ${otherManifestPath}`,
+      })).rejects.toThrow(BoardPostFieldsError);
+    } finally {
+      rmSync(triageDir, { recursive: true, force: true });
+    }
   });
 });

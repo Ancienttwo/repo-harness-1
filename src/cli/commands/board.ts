@@ -1,6 +1,6 @@
 import { Command } from 'commander';
-import { readFileSync } from 'fs';
-import { devNull } from 'os';
+import { readFileSync, realpathSync } from 'fs';
+import { devNull, tmpdir } from 'os';
 import { basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { AdvisorSeatError, advisorSeatSendFailure, readAdvisorSeat, sendToAdvisorSeat } from '../../core/board/advisor-seat';
@@ -19,7 +19,7 @@ import {
   startAdvisorTimer,
   type AdvisorTimerIssueEventSubscriber,
 } from '../../effects/board/advisor-timer';
-import { filterReadyStandaloneCandidates, type StandaloneEvaluatedCandidateV1 } from '../../core/board/autopilot-tick-delivery';
+import { extractTriageManifestPaths, filterReadyStandaloneCandidates, type StandaloneEvaluatedCandidateV1, type StandaloneIntakeScanResultV1 } from '../../core/board/autopilot-tick-delivery';
 import { readAutopilotQuotaAuthority } from '../../effects/board/attention-autopilot';
 import { readQuotaReport } from '../../effects/board/quota';
 import type { QuotaReport } from '../../core/board/quota';
@@ -32,7 +32,7 @@ import { AttentionWatchError, attentionLogPath, attentionQuotaWatcher, attention
 import { evaluateBoardAttention, renderAttentionText } from '../../core/board/attention';
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../../core/board/attention-delivery';
 import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardSeatTerminalReadV1, BoardV1 } from '../../core/board/board';
-import { BoardSourceError, newestProtocolComment, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
+import { BoardSourceError, newestProtocolComment, type AdvisorPlanCommentFieldsV1, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
 import { decodePlanBlock, PLAN_COMMENT_HEADER, PlanBlockError, planOrderUnits } from '../../core/board/plan-block';
 import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readIssueComments, readParent, readPullRequests, readRepositoryId, type GhCallResult } from '../../effects/board/collect';
 import { createKeyedSources } from '../../effects/board/keyed-sources';
@@ -45,8 +45,8 @@ import { BoardSeatsError, collectBoardSeats } from '../../effects/board/seats';
 import { SEAT_ENV } from '../../core/board/seat-reset';
 import { SEAT_TOOLS_ENV } from '../../core/board/seat-launch-runtimes';
 import { gitHubPostPorts, runBoardPost, type AdvisorPlanPostContextV1, type BoardPostPorts } from '../../effects/board/post';
-import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS } from '../../core/board/post';
-import { TriageApplyValidationError } from '../../core/board/triage-apply';
+import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS, decodePostFields } from '../../core/board/post';
+import { decodeTriageManifest, TriageApplyValidationError, type TriageManifestV1 } from '../../core/board/triage-apply';
 import { gitHubTriageApplyPorts, readDefaultGitHubRepository, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
 import { DispatchError, planDispatch, type DispatchPlanV1 } from '../../core/board/dispatch';
 import { runDispatch } from '../../effects/board/dispatch';
@@ -462,6 +462,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     readonly repo_root: string;
     readonly target: number;
     readonly host: BoardHostPortsV1;
+    readonly advisor_plan_fields?: AdvisorPlanCommentFieldsV1;
   }) => Promise<AdvisorPlanPostContextV1> = buildAdvisorPlanPostContext): Command {
   const board = new Command('board')
     .description('Read a parent issue board, or list the parents and seats of this repository')
@@ -801,10 +802,16 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
         const target = Number(options.target);
         const repoRoot = process.cwd();
         const basePorts = postPorts(repoRoot);
-        const ports: BoardPostPorts = kind === 'advisor-plan'
+        const decodedAdvisorPlan = kind === 'advisor-plan' ? decodePostFields(kind, fields) : null;
+        const ports: BoardPostPorts = decodedAdvisorPlan !== null && decodedAdvisorPlan.kind === 'advisor-plan'
           && basePorts.advisor_plan_context === undefined
           && postPorts === gitHubPostPorts
-          ? await advisorPlanContext({ repo_root: repoRoot, target, host }).then(context => ({
+          ? await advisorPlanContext({
+            repo_root: repoRoot,
+            target,
+            host,
+            advisor_plan_fields: decodedAdvisorPlan.fields,
+          }).then(context => ({
             ...basePorts,
             advisor_plan_context: () => context,
           }))
@@ -910,6 +917,8 @@ export async function buildAdvisorPlanPostContext(input: {
   readonly repo_root: string;
   readonly target: number;
   readonly host: BoardHostPortsV1;
+  readonly advisor_plan_fields?: AdvisorPlanCommentFieldsV1;
+  readonly read_triage_manifest?: (manifestPath: string) => unknown;
   readonly read_parents?: () => BoardParentsReadWithRepositoryV1;
   readonly read_parent_board?: (args: {
     readonly repo_root: string;
@@ -925,7 +934,7 @@ export async function buildAdvisorPlanPostContext(input: {
     readonly repository: string;
     readonly open_issues: readonly BoardOpenIssueSummaryV1[];
     readonly terminals: readonly BoardSeatTerminalReadV1[];
-  }) => readonly StandaloneEvaluatedCandidateV1[];
+  }) => StandaloneIntakeScanResultV1;
 }): Promise<AdvisorPlanPostContextV1> {
   const parentsWithRepo = input.read_parents?.() ?? collectBoardParentsWithRepository({ repo_root: input.repo_root, host: input.host });
   const { seats, overrides } = input.read_seats?.() ?? readSeatsConfiguration(process.env);
@@ -942,10 +951,6 @@ export async function buildAdvisorPlanPostContext(input: {
   const openIssueNumbers = openIssuesRaw?.map(issue => issue.number);
   const openIssueList = openIssuesRaw ?? [];
   const parentNumbers = new Set(parentsWithRepo.parents.parents.map(parent => parent.number));
-  const parentIssueNumbers = [...parentNumbers].sort((left, right) => left - right);
-  const openIssues = openIssueList
-    .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
-    .map(issue => issue.number);
 
   const unavailableScopes: string[] = [];
   if (!capacityObserved) unavailableScopes.push('terminals');
@@ -956,7 +961,7 @@ export async function buildAdvisorPlanPostContext(input: {
   const parentBoards: BoardParentReadV1[] = [];
   const failedParentNumbers = new Set<number>();
   const parentSubIssueNumbers = new Set<number>();
-  const approvedUnits: (readonly number[])[] = [];
+  const approvedUnitsByParent = new Map<number, (readonly number[])[]>();
   for (const parent of parentsWithRepo.parents.parents) {
     if (parent.sub_issues.completed >= parent.sub_issues.total) continue;
     try {
@@ -975,11 +980,13 @@ export async function buildAdvisorPlanPostContext(input: {
       if (planComment !== null) {
         try {
           const plan = decodePlanBlock(planComment.body);
+          const currentUnits: (readonly number[])[] = [];
           for (const unit of planOrderUnits(plan)) {
             if (unit.some(member => openSubIssues.has(member))) {
-              approvedUnits.push(Object.freeze([...unit]));
+              currentUnits.push(Object.freeze([...unit]));
             }
           }
+          approvedUnitsByParent.set(boardParent.parent.number, currentUnits);
         } catch (error) {
           if (!(error instanceof PlanBlockError)) throw error;
         }
@@ -998,26 +1005,94 @@ export async function buildAdvisorPlanPostContext(input: {
     .map(issue => issue.number)
     .sort((left, right) => left - right);
 
+  const safeRealpath = (filePath: string): string => {
+    try {
+      return realpathSync(filePath);
+    } catch {
+      return filePath;
+    }
+  };
+  if (input.advisor_plan_fields !== undefined) {
+    const tempRoots = [safeRealpath(tmpdir()), tmpdir(), '/tmp', '/private/tmp'];
+    const manifestPaths = extractTriageManifestPaths(input.advisor_plan_fields, tempRoots);
+    const resolvedRoots = [...new Set(tempRoots.map(root => safeRealpath(root)))];
+    const readManifest = input.read_triage_manifest ?? ((manifestPath: string) => {
+      let realManifestPath: string | null = null;
+      try {
+        realManifestPath = realpathSync(manifestPath);
+      } catch {
+        // Missing/unreadable manifest still fails closed in readTriageManifestFile.
+      }
+      if (realManifestPath !== null
+        && extractTriageManifestPaths({ summary: realManifestPath, bundle_audit: '' }, resolvedRoots).length !== 1) {
+        throw new BoardPostFieldsError('block', `triage manifest ${manifestPath} resolves outside allowed temp roots`);
+      }
+      return readTriageManifestFile(manifestPath);
+    });
+    const seenManifestParents = new Set<number>();
+    for (const manifestPath of manifestPaths) {
+      let manifest: TriageManifestV1;
+      try {
+        manifest = decodeTriageManifest(readManifest(manifestPath));
+      } catch (error) {
+        if (error instanceof BoardPostFieldsError) throw error;
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new BoardPostFieldsError('block', `triage manifest ${manifestPath} is invalid or unreadable: ${detail}`);
+      }
+      if (manifest.repository !== parentsWithRepo.parents.repository) {
+        throw new BoardPostFieldsError(
+          'block',
+          `triage manifest ${manifestPath} targets repository ${manifest.repository}, expected ${parentsWithRepo.parents.repository}`,
+        );
+      }
+      if (seenManifestParents.has(manifest.parent)) {
+        throw new BoardPostFieldsError(
+          'block',
+          `multiple referenced triage manifests target parent #${manifest.parent}`,
+        );
+      }
+      seenManifestParents.add(manifest.parent);
+      parentNumbers.add(manifest.parent);
+      const manifestUnits = manifest.merge_order.map(entry =>
+        Object.freeze(typeof entry === 'number' ? [entry] : [...entry]));
+      approvedUnitsByParent.set(manifest.parent, manifestUnits);
+      for (const issue of manifest.issues) parentSubIssueNumbers.add(issue.number);
+      for (const member of manifestUnits.flat()) parentSubIssueNumbers.add(member);
+      for (const dup of manifest.duplicates ?? []) parentSubIssueNumbers.add(dup.number);
+    }
+  }
+  const parentIssueNumbers = [...parentNumbers].sort((left, right) => left - right);
+  const openIssues = openIssueList
+    .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
+    .map(issue => issue.number);
+  const approvedUnits = [...approvedUnitsByParent.values()].flat();
+
   let evaluatedStandalone: readonly StandaloneEvaluatedCandidateV1[] | undefined;
   let standaloneIntakeCandidates: readonly {
     readonly number: number;
     readonly open_local_blockers: readonly number[];
     readonly has_external_open_blocker: boolean;
   }[] | undefined;
+  let unavailableStandaloneIssueNumbers: readonly number[] = [];
   if (capacityObserved) {
     const scanStandaloneIntake = input.scan_standalone_intake ?? (args => scanStandaloneIntakeCandidates(args));
     try {
-      evaluatedStandalone = scanStandaloneIntake({
+      const scanResult = scanStandaloneIntake({
         repo_root: input.repo_root,
         repository: parentsWithRepo.parents.repository,
         open_issues: openIssueList,
         terminals,
       });
+      evaluatedStandalone = scanResult.candidates;
       standaloneIntakeCandidates = evaluatedStandalone.map(({ number, open_local_blockers, has_external_open_blocker }) => Object.freeze({
         number,
         open_local_blockers: Object.freeze([...open_local_blockers]),
         has_external_open_blocker,
       }));
+      unavailableStandaloneIssueNumbers = [...new Set(scanResult.unavailable_issue_numbers)].sort((left, right) => left - right);
+      for (const num of unavailableStandaloneIssueNumbers) {
+        unavailableScopes.push(`standalone #${num}`);
+      }
     } catch (error) {
       if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
       unavailableScopes.push('standalone');
@@ -1065,6 +1140,7 @@ export async function buildAdvisorPlanPostContext(input: {
     ...(unavailableParentSubIssueNumbers.length === 0 ? {} : { unavailable_parent_sub_issue_numbers: unavailableParentSubIssueNumbers }),
     approved_units: approvedUnits,
     ...(standaloneIntakeCandidates === undefined ? {} : { standalone_intake_candidates: standaloneIntakeCandidates }),
+    ...(unavailableStandaloneIssueNumbers.length === 0 ? {} : { unavailable_standalone_issue_numbers: unavailableStandaloneIssueNumbers }),
     ...(dispatchableIssues === undefined ? {} : { dispatchable_issues: dispatchableIssues }),
     ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: [...new Set(unavailableScopes)] }),
     capacity_observed: capacityObserved,

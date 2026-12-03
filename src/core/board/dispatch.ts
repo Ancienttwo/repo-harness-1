@@ -5,7 +5,7 @@ import { tierOf } from './review-rules';
 import type { SeatOverridesV1 } from './seat-overrides';
 import { selectSeatRoute, type SeatAccountQuotas, type SeatModelCheck } from './seat-routing';
 import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from './seats-settings';
-import { ADVISOR_PLAN_HEADER, closedClaimUrls, commentId, field, issueClaim, newestProtocolComment, parseAdvisorPlanComment, protocolComments, type BoardCommentPageV1, type BoardCommentV1, type BoardParentReadV1, type BoardSubIssueReadV1, type IssueClaimV1 } from './source';
+import { ADVISOR_PLAN_HEADER, DECISION_HEADER, closedClaimUrls, commentId, field, issueClaim, newestProtocolComment, parseAdvisorPlanComment, protocolComments, type BoardCommentPageV1, type BoardCommentV1, type BoardParentReadV1, type BoardSubIssueReadV1, type IssueClaimV1 } from './source';
 
 /** Dispatch (#2004): which sub-issues are ready and which seat each one gets. Planning writes nothing. */
 const PLAN_HEADER = 'repo-harness plan';
@@ -75,6 +75,63 @@ function planCommentOf(parent: BoardParentReadV1): { readonly comment: BoardComm
   }
 }
 
+interface PlannedUnitKeyV1 {
+  readonly index: number;
+  readonly unit: readonly number[];
+  readonly fullKey: string;
+  readonly openKey: string | null;
+}
+
+function buildPlannedUnitKeys(
+  planned: readonly (readonly number[])[],
+  issues: ReadonlyMap<number, BoardSubIssueReadV1>,
+): readonly PlannedUnitKeyV1[] {
+  return planned.map((unit, index) => {
+    const openMembers = unit.filter(number => issues.get(number)?.state === 'open');
+    return {
+      index,
+      unit,
+      fullKey: canonicalSubjectKey(unit),
+      openKey: openMembers.length > 0 ? canonicalSubjectKey(openMembers) : null,
+    };
+  });
+}
+
+function sameCommentRef(comment: BoardCommentV1, ref: string): boolean {
+  const refId = commentId(ref);
+  const ownId = commentId(comment.url);
+  return refId !== null && ownId !== null ? refId === ownId : comment.url === ref;
+}
+
+/**
+ * True when an `advisor-plan` still governs `planComment`:
+ * 1. `advisor-plan` is newer than `planComment`,
+ * 2. `planComment` supersedes an earlier `plan` comment that is older than `advisor-plan` (e.g. `triage-apply` posting `plan v2`), or
+ * 3. `planComment` has no `Supersedes:` and a write-access `decision` referencing `advisor-plan` falls strictly between `advisor-plan` and `planComment`.
+ */
+export function isAdvisorPlanActiveForPlan(
+  comments: BoardCommentPageV1,
+  planComment: BoardCommentV1,
+  advisorComment: BoardCommentV1,
+): boolean {
+  if (claimOrder(planComment, advisorComment) < 0) return true;
+  const supersedes = field(planComment.body, 'Supersedes');
+  if (supersedes !== null) {
+    const prevPlan = protocolComments(comments, PLAN_HEADER)
+      .find(candidate => candidate !== planComment && claimOrder(candidate, planComment) < 0 && sameCommentRef(candidate, supersedes));
+    return prevPlan !== undefined && claimOrder(prevPlan, advisorComment) < 0;
+  }
+  const advisorId = commentId(advisorComment.url);
+  if (advisorId === null) return false;
+  return protocolComments(comments, DECISION_HEADER).some((decision) => {
+    const re = field(decision.body, 'Re');
+    return re !== null
+      && commentId(re) === advisorId
+      && claimOrder(advisorComment, decision) < 0
+      && claimOrder(decision, planComment) < 0;
+  });
+}
+
 /**
  * Reorder planned units so units named in an advisor-plan's `ready_to_dispatch` list run first in listed order,
  * matching each unit by its exact member set or exact open-member set and preserving `merge_order` for remaining units.
@@ -84,15 +141,7 @@ function orderPlannedByAdvisorPlan(
   readyToDispatch: readonly string[],
   issues: ReadonlyMap<number, BoardSubIssueReadV1>,
 ): readonly (readonly number[])[] {
-  const unitMeta = planned.map((unit, index) => {
-    const openMembers = unit.filter(number => issues.get(number)?.state === 'open');
-    return {
-      index,
-      unit,
-      fullKey: canonicalSubjectKey(unit),
-      openKey: openMembers.length > 0 ? canonicalSubjectKey(openMembers) : null,
-    };
-  });
+  const unitMeta = buildPlannedUnitKeys(planned, issues);
   const picked = new Set<number>();
   const ordered: (readonly number[])[] = [];
   for (const entry of readyToDispatch) {
@@ -100,7 +149,7 @@ function orderPlannedByAdvisorPlan(
     if (subjects.length === 0 || new Set(subjects).size !== subjects.length) continue;
     const key = canonicalSubjectKey(subjects);
     const match = unitMeta.find(candidate => !picked.has(candidate.index)
-      && (candidate.fullKey === key || (candidate.openKey !== null && candidate.openKey === key)));
+      && (candidate.fullKey === key || candidate.openKey === key));
     if (match === undefined) continue;
     picked.add(match.index);
     ordered.push(match.unit);
@@ -220,12 +269,16 @@ export function planDispatch(input: DispatchInputV1): DispatchPlanV1 {
   let selected = planned;
   if (bundle !== null) {
     const wanted = new Set(bundle);
-    const unit = planned.find(entry => entry.length === wanted.size && entry.every(number => wanted.has(number)));
-    if (unit === undefined || wanted.size !== bundle.length) throw new DispatchError(NOT_A_PLAN_UNIT);
-    selected = [unit];
+    if (wanted.size !== bundle.length) throw new DispatchError(NOT_A_PLAN_UNIT);
+    const wantedKey = canonicalSubjectKey(bundle);
+    const match = buildPlannedUnitKeys(planned, issues).find(
+      candidate => candidate.fullKey === wantedKey || candidate.openKey === wantedKey,
+    );
+    if (match === undefined) throw new DispatchError(NOT_A_PLAN_UNIT);
+    selected = [match.unit];
   } else {
     const advisorComment = newestProtocolComment(comments, ADVISOR_PLAN_HEADER);
-    if (advisorComment !== null && claimOrder(planComment, advisorComment) < 0) {
+    if (advisorComment !== null && isAdvisorPlanActiveForPlan(comments, planComment, advisorComment)) {
       const advisorPlan = parseAdvisorPlanComment(advisorComment);
       if (advisorPlan !== null) selected = orderPlannedByAdvisorPlan(planned, advisorPlan.block.ready_to_dispatch, issues);
     }

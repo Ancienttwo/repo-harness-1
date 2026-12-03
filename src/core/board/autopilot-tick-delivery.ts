@@ -23,6 +23,7 @@ import {
   ADVISOR_PLAN_HEADER,
   DECISION_HEADER,
   issueClaim,
+  type AdvisorPlanCommentFieldsV1,
   type BoardCommentPageV1,
   type BoardIssueDependencyV1,
   type BoardOpenIssueSummaryV1,
@@ -249,6 +250,71 @@ export interface StandaloneEvaluatedCandidateV1 extends StandaloneIntakeCandidat
   readonly labels: readonly string[];
 }
 
+export interface StandaloneIntakeScanResultV1 {
+  readonly candidates: readonly StandaloneEvaluatedCandidateV1[];
+  readonly unavailable_issue_numbers: readonly number[];
+}
+
+const TEMP_MANIFEST_PATH_PATTERN = /(?:^|[\s"'`([,;:=])((?:\/|[A-Za-z]:[\\/])[^\s"'`()[\],;]*?\.json)(?=$|[\s"'`)\],;.:])/gu;
+
+function normalizeTempPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (trimmed === '' || trimmed.includes('<') || trimmed.includes('>') || /^\/\//u.test(trimmed)) {
+    return null;
+  }
+  const posixMatch = /^\/(.*)$/u.exec(trimmed);
+  const winMatch = /^([A-Za-z]):([\\/].*)$/u.exec(trimmed);
+  let prefix = '';
+  let rest = '';
+  if (posixMatch !== null) {
+    prefix = '/';
+    rest = posixMatch[1]!;
+  } else if (winMatch !== null) {
+    prefix = `${winMatch[1]!.toUpperCase()}:/`;
+    rest = winMatch[2]!;
+  } else {
+    return null;
+  }
+  const resolved: string[] = [];
+  for (const segment of rest.split(/[\\/]/u)) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') return null;
+    resolved.push(segment);
+  }
+  if (resolved.length === 0) return null;
+  return `${prefix}${resolved.join('/')}`;
+}
+
+/**
+ * Extract absolute `.json` triage manifest paths from `advisor-plan` `summary` and `bundle_audit` fields,
+ * ignoring `<...>` placeholders, rejecting `..` traversal, and restricting strictly to normalized `tempRoots`.
+ */
+export function extractTriageManifestPaths(
+  fields: Pick<AdvisorPlanCommentFieldsV1, 'summary' | 'bundle_audit'>,
+  tempRoots: readonly string[],
+): readonly string[] {
+  const normalizedRoots = [...new Set(
+    tempRoots
+      .map(root => normalizeTempPath(root))
+      .filter((root): root is string => root !== null),
+  )];
+  if (normalizedRoots.length === 0) return Object.freeze([]);
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const text of [fields.summary, fields.bundle_audit]) {
+    TEMP_MANIFEST_PATH_PATTERN.lastIndex = 0;
+    for (const match of text.matchAll(TEMP_MANIFEST_PATH_PATTERN)) {
+      const normalized = normalizeTempPath(match[1]!);
+      if (normalized === null) continue;
+      const inTempRoot = normalizedRoots.some(root => normalized.startsWith(`${root}/`));
+      if (!inTempRoot || seen.has(normalized)) continue;
+      seen.add(normalized);
+      found.push(normalized);
+    }
+  }
+  return Object.freeze(found);
+}
+
 export interface StandaloneCandidateStructuralInput {
   readonly labels: readonly string[];
   readonly has_live_worker: boolean;
@@ -370,6 +436,7 @@ export interface AdvisorPlanValidationInput {
   readonly unavailable_parent_sub_issue_numbers?: readonly number[];
   readonly approved_units?: readonly (readonly number[])[];
   readonly standalone_intake_candidates?: readonly StandaloneIntakeCandidateV1[];
+  readonly unavailable_standalone_issue_numbers?: readonly number[];
   readonly capacity_observed?: boolean;
   readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
@@ -478,6 +545,7 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
   const standaloneIntakeByNumber = input.standalone_intake_candidates !== undefined
     ? new Map(input.standalone_intake_candidates.map(candidate => [candidate.number, candidate] as const))
     : null;
+  const unavailableStandalone = new Set<number>(input.unavailable_standalone_issue_numbers ?? []);
   for (const entry of readyEntries) {
     const overlapsParent = entry.subjects.some(num => parentSubIssues.has(num));
     if (overlapsParent) {
@@ -499,6 +567,7 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       for (const num of entry.subjects) {
         const candidate = standaloneIntakeByNumber.get(num);
         if (candidate === undefined) {
+          if (unavailableStandalone.has(num)) continue;
           return fail(
             'non_dispatchable_standalone_issue',
             `Ready to dispatch standalone issue #${num} is not structurally eligible for intake/dispatch`,

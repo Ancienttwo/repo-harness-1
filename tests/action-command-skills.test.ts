@@ -705,6 +705,7 @@ describe("repo-harness action command skills", () => {
     expect(orchestrator).toContain("Never hold non-I1/I2/deployment standalone issues for the owner");
     expect(orchestrator).toContain("rh board advisor-timer event");
     expect(orchestrator).toContain("--issues <n>");
+    expect(orchestrator).toContain("exact open-member list of a partially closed bundle");
     expect(orchestrator).toContain("honors a newer `advisor-plan`'s `ready_to_dispatch` order first");
   });
 });

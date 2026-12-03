@@ -17,6 +17,7 @@ export interface AdvisorPlanPostContextV1 {
   readonly unavailable_parent_sub_issue_numbers?: readonly number[];
   readonly approved_units?: readonly (readonly number[])[];
   readonly standalone_intake_candidates?: readonly StandaloneIntakeCandidateV1[];
+  readonly unavailable_standalone_issue_numbers?: readonly number[];
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
   readonly capacity_observed?: boolean;
@@ -131,6 +132,7 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
           ...(context.unavailable_parent_sub_issue_numbers === undefined ? {} : { unavailable_parent_sub_issue_numbers: context.unavailable_parent_sub_issue_numbers }),
           ...(context.approved_units === undefined ? {} : { approved_units: context.approved_units }),
           ...(context.standalone_intake_candidates === undefined ? {} : { standalone_intake_candidates: context.standalone_intake_candidates }),
+          ...(context.unavailable_standalone_issue_numbers === undefined ? {} : { unavailable_standalone_issue_numbers: context.unavailable_standalone_issue_numbers }),
           ...(context.dispatchable_issues === undefined ? {} : { dispatchable_issues: context.dispatchable_issues }),
           ...(context.dispatchable_count === undefined ? {} : { dispatchable_count: context.dispatchable_count }),
           ...(context.capacity_observed === undefined ? {} : { capacity_observed: context.capacity_observed }),

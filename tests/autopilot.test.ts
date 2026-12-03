@@ -27,6 +27,7 @@ import {
   classifyAdvisorPlanPriority,
   classifyBotIssueEvent,
   diffOpenIssuesSinceTick,
+  extractTriageManifestPaths,
   formatCapacityReadyNotice,
   isStandaloneIssueReadyAfterIntake,
   isTimerSelfPostEcho,
@@ -2717,6 +2718,37 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     busy: 0,
     target: 5,
   })).toEqual({ ok: true, priority: 'P1', unavailable_scopes: ['parent #10'] });
+
+  // P2 unavailable standalone: unreadable/truncated standalone #24 is allowed without hiding observed ineligible #23.
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#21, #24]] — valid #21 bundled with degraded standalone #24'],
+    blocked: [],
+    open_issue_numbers: [21, 23, 24],
+    standalone_intake_candidates: bundleIntakeCandidates,
+    unavailable_standalone_issue_numbers: [24],
+    unavailable_scopes: ['standalone #24'],
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P1', unavailable_scopes: ['standalone #24'] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#23, #24]] — observed external-blocked #23 still fails'],
+    blocked: [],
+    open_issue_numbers: [21, 23, 24],
+    standalone_intake_candidates: bundleIntakeCandidates,
+    unavailable_standalone_issue_numbers: [24],
+    unavailable_scopes: ['standalone #24'],
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'non_dispatchable_standalone_issue', invalid_issues: [23] });
+
+  expect(extractTriageManifestPaths(
+    {
+      summary: 'Apply `/tmp/rh-triage/o-r-100.json`, ignore /tmp/rh-triage/<repo>-<parent>.json and /tmp/../etc/secret.json and /etc/passwd.json and rel/a.json',
+      bundle_audit: 'Manifest: /private/tmp/rh-triage/o-r-200.json; duplicate ref /tmp/rh-triage/o-r-100.json.',
+    },
+    ['/tmp/', '/private/tmp'],
+  )).toEqual(['/tmp/rh-triage/o-r-100.json', '/private/tmp/rh-triage/o-r-200.json']);
 });
 
 test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAdvisorTimerTickMessage cover standalone intake and #3833 directives', () => {
@@ -3757,11 +3789,14 @@ test('scanStandaloneIntakeCandidates returns local and external blockers quota-i
     terminals: [],
     gh_runner: intakeGhRunner,
   });
-  expect(intakeCandidates).toEqual([
-    { number: 21, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: false },
-    { number: 22, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [21], has_external_open_blocker: false },
-    { number: 23, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: true },
-  ]);
+  expect(intakeCandidates).toEqual({
+    candidates: [
+      { number: 21, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: false },
+      { number: 22, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [21], has_external_open_blocker: false },
+      { number: 23, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: true },
+    ],
+    unavailable_issue_numbers: [],
+  });
 
   expect(scanReadyStandaloneIssues({
     repo_root: '/tmp/unused',
@@ -3772,6 +3807,83 @@ test('scanStandaloneIntakeCandidates returns local and external blockers quota-i
     quota: seatAccountQuotas(healthyQuotaReport(Date.parse(clockIso)).accounts, DEFAULT_SEATS_CONFIG.routing),
     gh_runner: intakeGhRunner,
   })).toEqual([21]);
+
+  // Truncated edges without a live worker or detail/comment failures record unavailable_issue_numbers instead of dropping silently.
+  const degradedStandaloneGhRunner = (args: readonly string[]) => {
+    if (args.some(arg => arg.includes('issues/28/comments'))) {
+      return { status: 1, stdout: '', stderr: 'HTTP 502 comment read' };
+    }
+    const numberArg = args.find(arg => arg.startsWith('number='));
+    if (numberArg !== undefined) {
+      const num = Number(numberArg.slice('number='.length));
+      if (num === 27) return { status: 1, stdout: '', stderr: 'HTTP 502 detail read' };
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              nameWithOwner: 'aimpact-inc/repo-harness',
+              issue: {
+                number: num,
+                comments: { pageInfo: { hasPreviousPage: num === 28 }, nodes: [] },
+                timelineItems: { pageInfo: { hasPreviousPage: num === 26 }, nodes: [] },
+              },
+            },
+          },
+        }),
+      };
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            nameWithOwner: 'aimpact-inc/repo-harness',
+            issues: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [21, 24, 25, 26, 27, 28, 29].map(num => ({
+                number: num,
+                title: `Standalone #${num}`,
+                url: `https://github.com/aimpact-inc/repo-harness/issues/${num}`,
+                state: 'OPEN',
+                labels: { pageInfo: { hasNextPage: num === 24 || num === 29 }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+                parent: null,
+                subIssuesSummary: { total: 0 },
+                blockedBy: { pageInfo: { hasNextPage: num === 25 }, nodes: [] },
+              })),
+            },
+          },
+        },
+      }),
+    };
+  };
+  const degradedScan = scanStandaloneIntakeCandidates({
+    repo_root: '/tmp/unused',
+    repository: 'aimpact-inc/repo-harness',
+    open_issues: openIssues,
+    terminals: [{
+      address: 'tw-29',
+      name: 'rh-w29',
+      agent: 'claude',
+      state: 'live',
+      status: 'working',
+      status_kind: null,
+      status_msg: null,
+      status_ms: null,
+      turn: 1,
+      cwd: '/tmp/unused',
+      where: null,
+      agent_pid: 29,
+      labels: { seat: 'worker', issue: '29' },
+    }],
+    gh_runner: degradedStandaloneGhRunner,
+  });
+  expect(degradedScan).toEqual({
+    candidates: [
+      { number: 21, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: false },
+    ],
+    unavailable_issue_numbers: [24, 25, 26, 27, 28],
+  });
 });
 
 test('isTimerSelfPostEcho requires an advisor seat trace line and wakes on owner or orchestrator decisions (#3833)', async () => {
