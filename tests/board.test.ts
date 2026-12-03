@@ -21,9 +21,13 @@ import { collectPullRequestMergeReadiness } from '../src/effects/publication/mer
 import { collectBoard, collectBoardThrough, GH_MAX_BUFFER_BYTES, readGhJson, readParent, readLocalRepositoryId, readLocalRepositoryIdAsync, seatScreenHash, seatTerminalsWithBranches, type BoardCollectInput } from '../src/effects/board/collect';
 import { createKeyedSources, KEYED_SOURCE_MAX_AGE_MS } from '../src/effects/board/keyed-sources';
 import { runBoardMerge } from '../src/effects/board/merge';
-import { autopilotParkRequirement, autopilotParkRequirements, boardMergeDecisions, isAutopilotParkReleased, mergeHoldNeedsFullThread, prMergeNotes, readMergeHold, renderMergeHoldComment, renderMergeHoldReleaseComment } from '../src/core/board/merge';
-import { AUTOPILOT_LOCAL_AUTHORITY } from '../src/core/board/autopilot';
-import { startAutopilot } from '../src/effects/board/autopilot-store';
+import { autopilotParkRequirement, autopilotParkRequirements, boardMergeDecisions, classifyOwnerQuestionDefaultAction, expiredOwnerQuestionDefaults, isAutopilotParkReleased, mergeHoldNeedsFullThread, nextOwnerQuestionDefaultDueMs, prMergeNotes, readMergeHold, renderMergeHoldComment, renderMergeHoldReleaseComment } from '../src/core/board/merge';
+import { createOwnerQuestionDefaultRunner, executeExpiredOwnerQuestionDefaults, gitHubOwnerQuestionDefaultPorts } from '../src/effects/board/owner-question-defaults';
+import type { BoardPostPorts } from '../src/effects/board/post';
+import { canAbsorbIntoRunningUnit, clusterIssues, shouldHoldSingleIssueUnit, type ClusterIssue } from '../src/core/board/cluster';
+import { projectBoardRetro, type RetroRunV1 } from '../src/core/board/retro';
+import { AUTOPILOT_LOCAL_AUTHORITY, isAutopilotEnabled } from '../src/core/board/autopilot';
+import { readAutopilotState, startAutopilot, stopAutopilot } from '../src/effects/board/autopilot-store';
 import { runBoardCloseout, stopCodegraphServers } from '../src/effects/board/closeout';
 import type { RunArchctxProcess } from '../src/core/architecture/contracts';
 import { githubRemoteRepository, parseDecisionComment, parseRecordFindings, parseRefs } from '../src/core/board/source';
@@ -5089,7 +5093,7 @@ describe('rule R7', () => {
     });
     const boardWith = (pull_requests: BoardPullRequestV1[]): BoardV1 => ({ ...recorded, pull_requests });
 
-    // >= 2 disjoint accepted same-base PRs emit R9 routed to advisor proposing a batch/* integration branch.
+    // >= 2 disjoint accepted same-base PRs emit R9 directing sequential direct merge with no batch/* branch.
     const disjoint = evaluateBoardAttention(boardWith([
       readyPr(2001, ['src/a.ts'], { closes: [1475] }),
       readyPr(2002, ['src/b.ts'], { closes: [1476] }),
@@ -5104,7 +5108,11 @@ describe('rule R7', () => {
     const r9Findings = disjoint.findings.filter(finding => finding.rule === 'R9');
     expect(r9Findings).toHaveLength(1);
     expect(r9Findings[0]).toMatchObject({ rule: 'R9', priority: 'P2', route: 'advisor', pull_requests: [2001, 2002], issues: [1475, 1476] });
-    expect(r9Findings[0]!.message).toContain('batch/*');
+    expect(r9Findings[0]!.message).toContain('merge sequentially in plan merge order');
+    expect(r9Findings[0]!.message).toContain('rh board merge');
+    expect(r9Findings[0]!.message).toContain('rh publication merge');
+    expect(r9Findings[0]!.message).toContain('no integration branch, no new PR, and no new CI run');
+    expect(r9Findings[0]!.message).not.toContain('batch/*');
     expect(disjoint.unevaluated.filter(entry => entry.rule === 'R9').map(entry => [entry.reason, entry.subject])).toEqual([['files_unavailable', '#2004']]);
 
     // Older overlapping PR {a.ts, b.ts} must not hide a later disjoint pair {a.ts} + {b.ts}, and greedy extension adds {c.ts}.
@@ -5288,7 +5296,10 @@ else process.exit(2);
     const document = JSON.parse(result.stdout);
     expect(document).toMatchObject({
       protocol: 'repo-harness.board-retro/v1', repository_id: REPOSITORY_ID, scope: { parent: 1474 },
-      closed_issues: 1, merged_prs: 1, consolidation_ratio: 1, ci_runs_per_pr: 3, review_rounds_per_pr: 2, comments_truncated: [],
+      closed_issues: 1, merged_prs: 1, consolidation_ratio: 1, issues_per_merged_pr: 1, ci_runs_per_pr: 3, review_rounds_per_pr: 2, comments_truncated: [],
+      ci_jobs_per_closed_issue: { status: 'unavailable', reason: 'run_job_counts_unavailable' },
+      weekly_revert_count: { status: 'unavailable', reason: 'no_revert_source' },
+      owner_touch_count: { status: 'unavailable', reason: 'no_owner_touch_source' },
       spawned_issues_per_pr: { status: 'unavailable', reason: 'no_spawn_link' },
       p1_fixed: { status: 'unavailable', reason: 'record_findings_have_no_severity' },
       p1_downgraded_by_jd: { status: 'unavailable', reason: 'disposition_counts_records_not_findings' },
@@ -5315,7 +5326,9 @@ else process.exit(2);
     expect(document.scope.since).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
     expect(calls.find(args => args[0] === 'pr')).toEqual(['pr', 'list', '--state', 'merged', '--search', `merged:>=${document.scope.since}`, '--json', 'number', '--limit', '501']);
     // The recorded events of 2026-11-02 are older than any window that ends now.
-    expect([document.closed_issues, document.merged_prs, document.consolidation_ratio, document.top_friction_codes, document.phase_median_ms.write]).toEqual([2, 1, 2, [], { median_ms: null, n: 0 }]);
+    // PR #1494 body has `Refs #1474` and `Closes #1479`; issues_per_merged_pr counts only in-scope closed `Closes` (#1479), not `Refs #1474`.
+    expect([document.closed_issues, document.merged_prs, document.consolidation_ratio, document.issues_per_merged_pr, document.top_friction_codes, document.phase_median_ms.write])
+      .toEqual([2, 1, 2, 1, [], { median_ms: null, n: 0 }]);
   });
 
   test('a PR with more than one page of its own runs ends the retro with no document', () => {
@@ -6088,5 +6101,669 @@ process.stdout.write(JSON.stringify({ id: 1186405141 }));
       ['t402', 'kept', 'worktrees_unreadable'],
       ['t406', 'kept', 'worktrees_unreadable'],
     ]);
+  });
+});
+
+describe('non-owner gates (#3820) and default bundling (#3823)', () => {
+  test('expiredOwnerQuestionDefaults returns only overdue open owner_question defaults and never security or deployment parks', () => {
+    const base = replay(mergeReplay({}));
+    const board: BoardV1 = {
+      ...base,
+      merge_hold: {
+        status: 'held',
+        holds: [{
+          comment_url: 'https://github.com/o/r/issues/1474#issuecomment-1',
+          issues: null,
+          created_at: '2026-11-02T10:00:00Z',
+          park: { category: 'owner_question', reason: 'Keep order?', default_action: 'defer', after: '2h' },
+        }],
+      },
+      items: base.items.map((item) => {
+        if (item.number === 1475) {
+          return {
+            ...item,
+            state: 'open',
+            merge_hold: {
+              status: 'held',
+              holds: [
+                {
+                  comment_url: 'https://github.com/o/r/issues/1475#issuecomment-2',
+                  issues: null,
+                  created_at: '2026-11-02T11:30:00Z',
+                  park: { category: 'owner_question', reason: 'Not yet due', default_action: 'proceed', after: '2h' },
+                },
+                {
+                  comment_url: 'https://github.com/o/r/issues/1475#issuecomment-3',
+                  issues: null,
+                  created_at: '2026-11-02T09:00:00Z',
+                  // Forged security/deployment defaults must never trigger even if present in input data.
+                  park: { category: 'high_security_uncertain', reason: 'I1 check', default_action: 'proceed', after: '30m' },
+                },
+              ],
+            },
+          };
+        }
+        return item;
+      }),
+      pull_requests: base.pull_requests.map((pr) => {
+        if (pr.number === 1491) {
+          return {
+            ...pr,
+            state: 'open',
+            merge_hold: {
+              status: 'held',
+              holds: [
+                {
+                  comment_url: 'https://github.com/o/r/pull/1491#issuecomment-4',
+                  issues: null,
+                  created_at: '2026-11-02T11:00:00Z',
+                  park: { category: 'owner_question', reason: 'Confirm wording', default_action: 'release', after: '30m' },
+                },
+                {
+                  comment_url: 'https://github.com/o/r/pull/1491#issuecomment-5',
+                  issues: null,
+                  created_at: '2026-11-02T08:00:00Z',
+                  park: { category: 'deployment_request', reason: 'SQL deploy', default_action: 'proceed', after: '30m' },
+                },
+              ],
+            },
+          };
+        }
+        return pr;
+      }),
+    };
+    expect(expiredOwnerQuestionDefaults(board, '2026-11-02T12:00:00Z')).toEqual([
+      {
+        target_kind: 'pull_request', target_number: 1491,
+        comment_url: 'https://github.com/o/r/pull/1491#issuecomment-4',
+        created_at: '2026-11-02T11:00:00Z', due_at: '2026-11-02T11:30:00.000Z',
+        default_action: 'release', after: '30m', reason: 'Confirm wording',
+      },
+      {
+        target_kind: 'parent', target_number: 1474,
+        comment_url: 'https://github.com/o/r/issues/1474#issuecomment-1',
+        created_at: '2026-11-02T10:00:00Z', due_at: '2026-11-02T12:00:00.000Z',
+        default_action: 'defer', after: '2h', reason: 'Keep order?',
+      },
+    ]);
+    expect(() => expiredOwnerQuestionDefaults(board, 'not-a-timestamp')).toThrow(/invalid nowIso/);
+
+    // A strictly newer park on the same thread supersedes an older owner_question default.
+    const supersededBoard: BoardV1 = {
+      ...board,
+      pull_requests: board.pull_requests.map(pr => (pr.number !== 1491 ? pr : {
+        ...pr,
+        merge_hold: {
+          status: 'held',
+          holds: [
+            {
+              comment_url: 'https://github.com/o/r/pull/1491#issuecomment-4',
+              issues: null,
+              created_at: '2026-11-02T11:00:00Z',
+              park: { category: 'owner_question', reason: 'Old wording?', default_action: 'proceed', after: '30m' },
+            },
+            {
+              comment_url: 'https://github.com/o/r/pull/1491#issuecomment-6',
+              issues: null,
+              created_at: '2026-11-02T11:10:00Z',
+              park: { category: 'high_security_uncertain', reason: 'Escalated to I1' },
+            },
+          ],
+        },
+      })),
+    };
+    expect(expiredOwnerQuestionDefaults(supersededBoard, '2026-11-02T12:00:00Z').map(entry => entry.comment_url))
+      .toEqual(['https://github.com/o/r/issues/1474#issuecomment-1']);
+    expect(nextOwnerQuestionDefaultDueMs(supersededBoard, Date.parse('2026-11-02T11:15:00Z')))
+      .toBe(Date.parse('2026-11-02T12:00:00.000Z'));
+  });
+
+  test('malformed timeout lines never drop park metadata on dispatch or bound PR park release (#3820)', () => {
+    const forgedSecurityBody = 'repo-harness merge hold\nCategory: high_security_uncertain\nNon-blocking: true\nDefault: proceed\nAfter: 0h\nReason: Confirm I1';
+    const sha = 'a'.repeat(40);
+    const prPage = {
+      truncated: false,
+      comments: [{ url: 'https://github.com/o/r/pull/1491#issuecomment-10', created_at: '2026-11-02T10:00:00Z', author_association: 'OWNER', body: forgedSecurityBody }],
+    };
+    const parsed = readMergeHold(prPage, false, sha);
+    expect(parsed).toEqual({
+      status: 'held',
+      holds: [{
+        comment_url: 'https://github.com/o/r/pull/1491#issuecomment-10',
+        issues: null,
+        created_at: '2026-11-02T10:00:00Z',
+        park: { category: 'high_security_uncertain', reason: 'Confirm I1' },
+      }],
+    });
+    expect(isAutopilotParkReleased(prPage, 'high_security_uncertain', sha)).toBe(false);
+    const releasedPage = {
+      truncated: false,
+      comments: [
+        ...prPage.comments,
+        {
+          url: 'https://github.com/o/r/pull/1491#issuecomment-11',
+          created_at: '2026-11-02T10:05:00Z',
+          author_association: 'OWNER',
+          body: renderMergeHoldReleaseComment({ category: 'high_security_uncertain', subject: sha, reason: 'Owner confirmed I1' }),
+        },
+      ],
+    };
+    expect(isAutopilotParkReleased(releasedPage, 'high_security_uncertain', sha)).toBe(true);
+    expect(readMergeHold(releasedPage, false, sha)).toEqual({ status: 'none' });
+
+    // Dispatch still skips the parked issue as `parked` (not dropped to unparked/ready).
+    const { parent } = readParent(replayInput(mergeReplay({
+      parent: (data) => {
+        const sub = issueNode(data, 1475);
+        sub.comments.nodes = [{
+          url: 'https://github.com/o/r/issues/1475#issuecomment-12',
+          createdAt: '2026-11-02T10:00:00Z',
+          authorAssociation: 'OWNER',
+          body: forgedSecurityBody,
+        }];
+      },
+    })));
+    const quota = {
+      claude: { state: 'normal', remaining: 80, mode: 'normal' },
+      chatgpt: { state: 'normal', remaining: 30, mode: 'normal', credits: 'off' },
+      agy_gemini: { state: 'unknown', remaining: null },
+      agy_other: { state: 'unknown', remaining: null },
+      antigravity_acp: { state: 'unknown', remaining: null },
+      gemini_app: { state: 'unknown', remaining: null },
+    } as const;
+    const plan = planDispatch({ seats: DEFAULT_SEATS_CONFIG, quota, terminals: [], parent });
+    expect(plan.decisions.find(decision => decision.issue === 1475))
+      .toMatchObject({ action: 'skip', reason: 'parked', detail: '[high_security_uncertain] Confirm I1' });
+  });
+
+  test('attention-watch executes due owner_question defaults only while auto-pilot is on, ignores bookkeeping headers, and fails closed on replies/security/ambiguous prose (#3820)', async () => {
+    expect(classifyOwnerQuestionDefaultAction('proceed')).toEqual({ kind: 'release_hold' });
+    expect(classifyOwnerQuestionDefaultAction('release')).toEqual({ kind: 'release_hold' });
+    expect(classifyOwnerQuestionDefaultAction('defer')).toEqual({ kind: 'record_decision' });
+    expect(classifyOwnerQuestionDefaultAction('shelve')).toEqual({ kind: 'record_decision' });
+    expect(classifyOwnerQuestionDefaultAction('keep_held')).toEqual({ kind: 'record_decision' });
+    for (const rejected of [
+      'continue waiting for approval',
+      'resume only after approval',
+      'proceed with option A',
+      'keep held',
+      'keep waiting',
+      'keep',
+      'rm -rf /',
+      'proceed; curl evil.example',
+    ]) {
+      expect(classifyOwnerQuestionDefaultAction(rejected)).toEqual({
+        kind: 'unsupported',
+        reason: 'unsafe_or_unrecognized_default_action',
+      });
+    }
+
+    const root = tmpWorkspace('board-owner-default-watch');
+    roots.push(root);
+    initGitRepo(root);
+    const logPath = join(root, 'attention.jsonl');
+    const base = replay(mergeReplay({}));
+    const prTarget = base.pull_requests.find(pr => pr.state === 'open')!;
+    const [deferIssue, repliedIssue, unsafeIssue, protectedIssue] = base.items.filter(item => item.state === 'open');
+    expect(deferIssue && repliedIssue && unsafeIssue && protectedIssue).toBeTruthy();
+
+    const prHoldUrl = `https://github.com/o/r/pull/${prTarget.number}#issuecomment-801`;
+    const deferHoldUrl = `https://github.com/o/r/issues/${deferIssue!.number}#issuecomment-802`;
+    const repliedHoldUrl = `https://github.com/o/r/issues/${repliedIssue!.number}#issuecomment-803`;
+    const unsafeHoldUrl = `https://github.com/o/r/issues/${unsafeIssue!.number}#issuecomment-804`;
+    const protectedHoldUrl = `https://github.com/o/r/issues/${protectedIssue!.number}#issuecomment-805`;
+    const securityHoldUrl = `https://github.com/o/r/issues/${protectedIssue!.number}#issuecomment-806`;
+
+    const holdCreated = '2026-11-02T11:00:00Z';
+    const threads = new Map<number, { truncated: boolean; comments: { url: string; created_at: string; author_association: string; body: string }[] }>([
+      [prTarget.number, {
+        truncated: false,
+        comments: [
+          {
+            url: prHoldUrl, created_at: holdCreated, author_association: 'OWNER',
+            body: renderMergeHoldComment({ issues: null, park: 'owner_question', default_action: 'proceed', after: '30m', reason: 'Confirm option A?' }),
+          },
+          // Automated protocol & bookkeeping comments after the hold must not falsely suppress an owner_question default (P2-1).
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-807`,
+            created_at: '2026-11-02T11:05:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness review start\nSeat: gatekeeper',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-811`,
+            created_at: '2026-11-02T11:06:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness handoff\nStatus: transferred',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-812`,
+            created_at: '2026-11-02T11:07:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness integration status\nState: green',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-813`,
+            created_at: '2026-11-02T11:08:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness scope change\nDelta: docs only',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-814`,
+            created_at: '2026-11-02T11:09:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness unblocked\nBlocker: #1475',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-815`,
+            created_at: '2026-11-02T11:10:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness refactor binding\nRefactor IDs: R-1',
+          },
+          {
+            url: `https://github.com/o/r/pull/${prTarget.number}#issuecomment-816`,
+            created_at: '2026-11-02T11:11:00Z',
+            author_association: 'OWNER',
+            body: 'repo-harness review reply\nFinding: P3-1',
+          },
+        ],
+      }],
+      [deferIssue!.number, {
+        truncated: false,
+        comments: [
+          {
+            url: deferHoldUrl, created_at: holdCreated, author_association: 'OWNER',
+            body: renderMergeHoldComment({ issues: null, park: 'owner_question', default_action: 'defer', after: '30m', reason: 'Ship now or defer?' }),
+          },
+          // An unrelated `Re: parent` decision on the issue must not suppress its timed owner_question default.
+          {
+            url: `https://github.com/o/r/issues/${deferIssue!.number}#issuecomment-809`,
+            created_at: '2026-11-02T11:08:00Z',
+            author_association: 'OWNER',
+            body: `repo-harness decision\nRe: parent\nDecision: keep issue in batch\nWhy: unrelated intake confirmation\nApplies to: #${deferIssue!.number}`,
+          },
+        ],
+      }],
+      [repliedIssue!.number, {
+        truncated: false,
+        comments: [
+          {
+            url: repliedHoldUrl, created_at: holdCreated, author_association: 'OWNER',
+            body: renderMergeHoldComment({ issues: null, park: 'owner_question', default_action: 'proceed', after: '30m', reason: 'Option B?' }),
+          },
+          {
+            url: `https://github.com/o/r/issues/${repliedIssue!.number}#issuecomment-808`,
+            created_at: '2026-11-02T11:10:00Z',
+            author_association: 'OWNER',
+            body: 'Hold off — use option C instead.',
+          },
+        ],
+      }],
+      [unsafeIssue!.number, {
+        truncated: false,
+        comments: [{
+          url: unsafeHoldUrl, created_at: holdCreated, author_association: 'OWNER',
+          body: 'repo-harness merge hold\nCategory: owner_question\nNon-blocking: true\nDefault: continue waiting for approval\nAfter: 30m\nReason: Approve the wording?',
+        }],
+      }],
+      [protectedIssue!.number, {
+        truncated: false,
+        comments: [
+          {
+            url: securityHoldUrl, created_at: '2026-11-02T10:30:00Z', author_association: 'OWNER',
+            body: renderMergeHoldComment({ issues: null, park: 'high_security_uncertain', reason: 'Confirm I1' }),
+          },
+          {
+            url: protectedHoldUrl, created_at: holdCreated, author_association: 'OWNER',
+            body: renderMergeHoldComment({ issues: null, park: 'owner_question', default_action: 'proceed', after: '30m', reason: 'Also has I1 park' }),
+          },
+        ],
+      }],
+    ]);
+
+    startAutopilot({ repo_root: root, source: AUTOPILOT_LOCAL_AUTHORITY, now: new Date('2026-11-02T10:00:00Z') });
+    const boardWithDefaults = (): BoardV1 => {
+      const state = readAutopilotState(root).state;
+      const autopilot = isAutopilotEnabled(state) ? { low_tier_skip: state.low_tier_skip } : undefined;
+      return {
+        ...base,
+        ...(autopilot === undefined ? {} : { autopilot }),
+        execution: { status: 'observed', terminals: [] },
+        items: base.items.map((item) => {
+          if (item.number === unsafeIssue!.number) {
+            // Also inject a synthetic non-canonical default directly on BoardV1 to prove runtime classification fails closed.
+            return {
+              ...item,
+              merge_hold: {
+                status: 'held',
+                holds: [{
+                  comment_url: unsafeHoldUrl,
+                  issues: null,
+                  created_at: holdCreated,
+                  park: { category: 'owner_question', reason: 'Approve the wording?', default_action: 'continue waiting for approval', after: '30m' },
+                }],
+              },
+            };
+          }
+          const page = threads.get(item.number);
+          return page === undefined ? item : { ...item, merge_hold: readMergeHold(page, false) };
+        }),
+        pull_requests: base.pull_requests.map((pr) => {
+          const page = threads.get(pr.number);
+          return page === undefined ? pr : { ...pr, merge_hold: readMergeHold(page, false, pr.head_sha) };
+        }),
+      };
+    };
+
+    let nowIso = '2026-11-02T11:15:00Z';
+    let nextCommentId = 900;
+    const posted: { target: number; body: string; url: string }[] = [];
+    const postPorts: BoardPostPorts = {
+      comments: target => threads.get(target) ?? { truncated: false, comments: [] },
+      is_pull_request: target => target === prTarget.number,
+      comment: (target, body) => {
+        nextCommentId += 1;
+        const path = target === prTarget.number ? 'pull' : 'issues';
+        const url = `https://github.com/o/r/${path}/${target}#issuecomment-${nextCommentId}`;
+        posted.push({ target, body, url });
+        const page = threads.get(target)!;
+        page.comments.push({ url, created_at: nowIso, author_association: 'OWNER', body });
+        return url;
+      },
+    };
+    const seatEnv = { REPO_HARNESS_SEAT: 'orchestrator', HC_TERMINAL_ID: 't42' };
+    const runner = createOwnerQuestionDefaultRunner(gitHubOwnerQuestionDefaultPorts(root, seatEnv, postPorts));
+    const host: AttentionHostPortsV1 = {
+      ownTerminal: () => ({ status: 'failed', reason: 'not_watcher', detail: 'unused' }),
+      watchers: () => ({ status: 'observed', watchers: [] }),
+      startWatcher: () => ({ status: 'failed', reason: 'unused', detail: 'unused' }),
+      send: () => ({ status: 'sent' }),
+      state: () => ({ status: 'observed', ended: false, state: 'idle' }),
+      wait: () => ({ status: 'observed', ended: false, reason: 'status', state: 'idle' }),
+    };
+    const sleeps: number[] = [];
+    const tick = (runDefaults = runner) => runAttentionWindow({
+      parent: 1474,
+      deliver: true,
+      log_path: logPath,
+      collect: boardWithDefaults,
+      host,
+      run_owner_question_defaults: runDefaults,
+      now: () => new Date(nowIso),
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+
+    // Tick 1 (11:15Z, auto-pilot ON, before After: 30m -> due 11:30Z): zero writes and sleep bounded to 15 minutes (due time).
+    await tick();
+    expect(posted).toEqual([]);
+    expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(15 * 60_000);
+
+    // P1-2: Stopping auto-pilot (`rh autopilot stop`) before expiry suppresses expired owner_question default execution completely.
+    stopAutopilot({ repo_root: root, reason: 'Pause unattended actions', now: new Date('2026-11-02T11:20:00Z') });
+    nowIso = '2026-11-02T11:31:00Z';
+    await tick();
+    expect(posted).toEqual([]);
+    expect(executeExpiredOwnerQuestionDefaults({
+      board: boardWithDefaults(),
+      now_iso: nowIso,
+      ports: gitHubOwnerQuestionDefaultPorts(root, seatEnv, postPorts),
+    })).toEqual([]);
+
+    // Re-enable auto-pilot -> Tick 2 (11:31Z, overdue): executes only the two eligible canonical defaults (bound PR release + issue decision).
+    startAutopilot({ repo_root: root, source: AUTOPILOT_LOCAL_AUTHORITY, now: new Date('2026-11-02T11:30:30Z') });
+    await tick();
+    expect(posted).toHaveLength(2);
+    const prPost = posted.find(entry => entry.target === prTarget.number)!;
+    expect(prPost.body).toContain('repo-harness merge hold released');
+    expect(prPost.body).toContain('Category: owner_question');
+    expect(prPost.body).toContain(`Subject: ${prTarget.head_sha.toLowerCase()}`);
+    expect(prPost.body).toContain('Seat: orchestrator t42');
+    expect(prPost.body).toContain(prHoldUrl);
+    // Bound PR release cleared the PR's owner_question hold.
+    expect(readMergeHold(threads.get(prTarget.number)!, false, prTarget.head_sha)).toEqual({ status: 'none' });
+
+    const deferPost = posted.find(entry => entry.target === deferIssue!.number)!;
+    expect(deferPost.body).toContain('repo-harness decision');
+    expect(deferPost.body).toContain(`Re: ${deferHoldUrl}`);
+    expect(deferPost.body).toContain('Decision: Execute timed owner_question default: defer');
+    expect(deferPost.body).toContain(`Applies to: #${deferIssue!.number}`);
+
+    // Tick 3 (same runner) and Tick 4 (fresh runner simulating restart): idempotent, zero duplicate writes.
+    nowIso = '2026-11-02T11:35:00Z';
+    await tick();
+    const freshRunner = createOwnerQuestionDefaultRunner(gitHubOwnerQuestionDefaultPorts(root, seatEnv, postPorts));
+    await tick(freshRunner);
+    expect(posted).toHaveLength(2);
+
+    // Audit log records executed and skipped outcomes (owner_replied, unsupported_default_action, protected_or_blocking_hold_active).
+    const records = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { kind: string; outcome?: { status: string; target_number: number; reason?: string } });
+    const defaultRecords = records.filter(entry => entry.kind === 'owner_question_default').map(entry => entry.outcome!);
+    expect(defaultRecords).toContainEqual(expect.objectContaining({ status: 'executed', target_number: prTarget.number, post_kind: 'release' }));
+    expect(defaultRecords).toContainEqual(expect.objectContaining({ status: 'executed', target_number: deferIssue!.number, post_kind: 'decision' }));
+    expect(defaultRecords).toContainEqual(expect.objectContaining({ status: 'skipped', target_number: repliedIssue!.number, reason: 'owner_replied' }));
+    expect(defaultRecords).toContainEqual(expect.objectContaining({ status: 'skipped', target_number: unsafeIssue!.number, reason: 'unsupported_default_action' }));
+    expect(defaultRecords).toContainEqual(expect.objectContaining({ status: 'skipped', target_number: protectedIssue!.number, reason: 'protected_or_blocking_hold_active' }));
+
+    // `keep_held` records a decision and leaves the park held (never posts a release).
+    const keepHeldUrl = `https://github.com/o/r/issues/${deferIssue!.number}#issuecomment-810`;
+    const keepHeldThread = {
+      truncated: false,
+      comments: [{
+        url: keepHeldUrl,
+        created_at: holdCreated,
+        author_association: 'OWNER',
+        body: renderMergeHoldComment({ issues: null, park: 'owner_question', default_action: 'keep_held', after: '30m', reason: 'Wait for confirmation?' }),
+      }],
+    };
+    const keepHeldBoard: BoardV1 = {
+      ...base,
+      autopilot: { low_tier_skip: true },
+      items: base.items.map(item => (item.number === deferIssue!.number ? { ...item, merge_hold: readMergeHold(keepHeldThread, false) } : item)),
+    };
+    const keepHeldPosts: { target: number; body: string }[] = [];
+    const keepHeldPorts = gitHubOwnerQuestionDefaultPorts(root, seatEnv, {
+      comments: target => (target === deferIssue!.number ? keepHeldThread : { truncated: false, comments: [] }),
+      is_pull_request: () => false,
+      comment: (target, body) => {
+        const url = `https://github.com/o/r/issues/${target}#issuecomment-990`;
+        keepHeldPosts.push({ target, body });
+        keepHeldThread.comments.push({ url, created_at: '2026-11-02T11:31:00Z', author_association: 'OWNER', body });
+        return url;
+      },
+    });
+    const keepHeldOutcomes = executeExpiredOwnerQuestionDefaults({
+      board: keepHeldBoard,
+      now_iso: '2026-11-02T11:31:00Z',
+      ports: keepHeldPorts,
+    });
+    expect(keepHeldOutcomes).toEqual([expect.objectContaining({
+      status: 'executed',
+      target_kind: 'issue',
+      target_number: deferIssue!.number,
+      comment_url: keepHeldUrl,
+      action_kind: 'record_decision',
+      post_kind: 'decision',
+    })]);
+    expect(keepHeldPosts).toHaveLength(1);
+    expect(keepHeldPosts[0]!.body).toContain('repo-harness decision');
+    expect(keepHeldPosts[0]!.body).not.toContain('repo-harness merge hold released');
+    expect(readMergeHold(keepHeldThread, false)).toMatchObject({
+      status: 'held',
+      holds: [{ comment_url: keepHeldUrl, park: { category: 'owner_question', default_action: 'keep_held', after: '30m' } }],
+    });
+  });
+
+  test('clusterIssues reports unbundled_candidates for ready same-module issues sharing target_files or pattern without mixing tier:high', () => {
+    const scope = { mode: 'open', parent: null, truncated: false } as const;
+    const mk = (number: number, labels: readonly string[], extra: Partial<ClusterIssue> = {}): ClusterIssue => ({
+      number, title: `Issue ${number}`, labels, blocked_by: [], in_flight: false, ...extra,
+    });
+    const splitBySize = clusterIssues({
+      scope,
+      max_size: 1,
+      issues: [
+        mk(1, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/core/board/merge.ts'] }),
+        mk(2, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/core/board/merge.ts'] }),
+        mk(3, ['module:board', 'tier:high', 'route:simple_fast'], { target_files: ['src/core/board/merge.ts'] }), // tier:high never mixes with medium
+        mk(4, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/core/board/merge.ts'], blocked_by: [99] }), // blocked -> not ready
+      ],
+    });
+    expect(splitBySize.unbundled_candidates).toEqual([
+      { module: 'board', tier_bucket: 'standard', issues: [1, 2], shared_files: ['src/core/board/merge.ts'], shared_patterns: [] },
+    ]);
+
+    const splitByPattern = clusterIssues({
+      scope,
+      max_size: 2,
+      issues: [
+        mk(10, ['module:board', 'tier:medium', 'route:simple_fast', 'pattern:retry'], { target_files: ['src/a.ts'] }),
+        mk(11, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/a.ts'] }),
+        mk(12, ['module:board', 'tier:medium', 'route:simple_fast', 'pattern:retry'], { target_files: ['src/b.ts'] }),
+      ],
+    });
+    expect(splitByPattern.unbundled_candidates).toEqual([
+      { module: 'board', tier_bucket: 'standard', issues: [10, 12], shared_files: [], shared_patterns: ['retry'] },
+    ]);
+
+    const alreadyBundled = clusterIssues({
+      scope,
+      max_size: 5,
+      issues: [
+        mk(20, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/a.ts'] }),
+        mk(21, ['module:board', 'tier:medium', 'route:simple_fast'], { target_files: ['src/a.ts'] }),
+      ],
+    });
+    expect(alreadyBundled.unbundled_candidates).toEqual([]);
+  });
+
+  test('shouldHoldSingleIssueUnit holds at most one cadence for recent or untargeted siblings and never holds urgent/pinned/idle cases', () => {
+    const base = {
+      issue: { number: 301, module: 'board', priority: 'P2' as const, created_at: '2026-11-02T10:00:00Z', target_files: ['src/a.ts'] },
+      same_module_siblings: [{ number: 302, created_at: '2026-11-02T10:15:00Z', target_files: ['src/b.ts'] }],
+      advisor_cadence_minutes: 60,
+      now: '2026-11-02T10:30:00Z',
+      free_writer_seats: 1,
+      other_ready_units: 1,
+    };
+    expect(shouldHoldSingleIssueUnit(base)).toEqual({
+      hold: true, reason: 'recent_same_module_sibling', hold_until: '2026-11-02T11:00:00.000Z', sibling_issues: [302],
+    });
+    expect(shouldHoldSingleIssueUnit({
+      ...base,
+      same_module_siblings: [{ number: 303, created_at: '2026-11-02T05:00:00Z', target_files: [] }],
+    })).toEqual({
+      hold: true, reason: 'sibling_missing_target_files', hold_until: '2026-11-02T11:00:00.000Z', sibling_issues: [303],
+    });
+    // Cadence elapsed (> 60m) releases the hold.
+    expect(shouldHoldSingleIssueUnit({ ...base, now: '2026-11-02T11:00:00Z' })).toEqual({ hold: false, reason: 'cadence_elapsed' });
+    // Old sibling with explicit target_files yields no hold signal.
+    expect(shouldHoldSingleIssueUnit({
+      ...base,
+      same_module_siblings: [{ number: 304, created_at: '2026-11-02T05:00:00Z', target_files: ['src/b.ts'] }],
+    })).toEqual({ hold: false, reason: 'no_sibling_signal' });
+    // Negative exclusions: P0, P1, release-set blocker, owner-named, and free writer seat with no other ready unit.
+    expect(shouldHoldSingleIssueUnit({ ...base, issue: { ...base.issue, priority: 'P0' } })).toEqual({ hold: false, reason: 'urgent_or_pinned' });
+    expect(shouldHoldSingleIssueUnit({ ...base, issue: { ...base.issue, priority: 'P1' } })).toEqual({ hold: false, reason: 'urgent_or_pinned' });
+    expect(shouldHoldSingleIssueUnit({ ...base, issue: { ...base.issue, release_set_blocker: true } })).toEqual({ hold: false, reason: 'urgent_or_pinned' });
+    expect(shouldHoldSingleIssueUnit({ ...base, issue: { ...base.issue, owner_named: true } })).toEqual({ hold: false, reason: 'urgent_or_pinned' });
+    expect(shouldHoldSingleIssueUnit({ ...base, free_writer_seats: 1, other_ready_units: 0 })).toEqual({ hold: false, reason: 'free_seat_no_other_unit' });
+  });
+
+  test('canAbsorbIntoRunningUnit enforces pre-PR scope, post-PR cap+dual-signoff, and blocks post-R1 and tier:high mixing', () => {
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'pre_pr', unit_tier: 'medium', candidate_tier: 'low',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/merge.ts'],
+    })).toEqual({ absorb: true, mode: 'pre_pr_in_scope' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'pre_pr', unit_tier: 'medium', candidate_tier: 'medium',
+      claimed_write_scope: ['src/core/board/merge.ts'], candidate_target_files: ['src/core/board/retro.ts'],
+    })).toEqual({ absorb: false, reason: 'outside_claimed_write_scope' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'post_pr_before_round_1', unit_tier: 'medium', candidate_tier: 'low',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/retro.ts'],
+      combined_product_lines: 500, dual_signoff: true,
+    })).toEqual({ absorb: true, mode: 'post_pr_dual_signoff' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'post_pr_before_round_1', unit_tier: 'medium', candidate_tier: 'low',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/retro.ts'],
+      combined_product_lines: 501, dual_signoff: true,
+    })).toEqual({ absorb: false, reason: 'exceeds_product_line_cap' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'post_pr_before_round_1', unit_tier: 'medium', candidate_tier: 'low',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/retro.ts'],
+      combined_product_lines: 200, dual_signoff: false,
+    })).toEqual({ absorb: false, reason: 'dual_signoff_required' });
+    // Negative: never after round 1, never mix tier:high with Low/Medium, never post-PR high, never mix frontend/backend.
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'in_or_after_round_1', unit_tier: 'medium', candidate_tier: 'medium',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/merge.ts'],
+      combined_product_lines: 100, dual_signoff: true,
+    })).toEqual({ absorb: false, reason: 'after_review_round_1' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'pre_pr', unit_tier: 'high', candidate_tier: 'medium',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/merge.ts'],
+    })).toEqual({ absorb: false, reason: 'tier_high_mix_forbidden' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'post_pr_before_round_1', unit_tier: 'high', candidate_tier: 'high',
+      claimed_write_scope: ['src/core/board'], candidate_target_files: ['src/core/board/merge.ts'],
+      combined_product_lines: 100, dual_signoff: true,
+    })).toEqual({ absorb: false, reason: 'tier_high_post_pr_forbidden' });
+    expect(canAbsorbIntoRunningUnit({
+      stage: 'pre_pr', unit_tier: 'medium', candidate_tier: 'medium',
+      unit_route: 'frontend', candidate_route: 'simple_fast',
+      claimed_write_scope: ['src/operator-web'], candidate_target_files: ['src/operator-web/App.tsx'],
+    })).toEqual({ absorb: false, reason: 'route_frontend_mix_forbidden' });
+  });
+
+  test('projectBoardRetro computes issues_per_merged_pr from closed_issues only, observed ci_jobs_per_closed_issue, and #3820 guardrails without estimating missing inputs', () => {
+    const mkRun = (id: number, job_count?: number | null): RetroRunV1 => ({
+      id, name: 'Required / CI', conclusion: 'success',
+      created_at: '2026-11-02T20:00:00Z', started_at: '2026-11-02T20:00:00Z', updated_at: '2026-11-02T20:05:00Z', completed: true,
+      ...(job_count === undefined ? {} : { job_count }),
+    });
+    const mkPr = (number: number, issues: readonly number[], closed_issues: readonly number[], runs: readonly RetroRunV1[]) => ({
+      read: {
+        number, url: `https://github.com/o/r/pull/${number}`, state: 'merged' as const, is_draft: false, body: '',
+        base_ref: 'main', base_sha: 'a'.repeat(40), head_ref: `feat/${number}`, head_sha: 'b'.repeat(40),
+        head_committed_at: '2026-11-02T19:55:00Z', merged_at: '2026-11-02T21:00:00Z', files: [], changed_lines: 10,
+        comments: { truncated: false, comments: [] },
+        readiness_inputs: { changed_files: 0, mergeable: 'MERGEABLE', review_decision: null, cross_repository: false, review_states: [], threads: { total: 0, resolved: [] }, rollup: [] },
+      },
+      issues,
+      closed_issues,
+      runs,
+    });
+    const observed = projectBoardRetro({
+      observed_at: '2026-11-02T22:00:00Z', repository_id: 1, scope: { parent: 100 },
+      closed_issues: 4,
+      // PR #1 also references unclosed #99 in `issues` (for lifecycle correlation); `issues_per_merged_pr` counts only `closed_issues` (10,11,12,13 -> 4/2 = 2).
+      pull_requests: [mkPr(1, [10, 11, 12, 99], [10, 11, 12], [mkRun(1, 6)]), mkPr(2, [13, 100], [13], [mkRun(2, 4), mkRun(3, 2)])],
+      events: [],
+      weekly_revert_count: 1,
+      owner_touch_count: 2,
+    });
+    expect(observed.issues_per_merged_pr).toBe(2);
+    expect(observed.ci_jobs_per_closed_issue).toBe(3); // (6 + 4 + 2) / 4
+    expect(observed.weekly_revert_count).toBe(1);
+    expect(observed.owner_touch_count).toBe(2);
+
+    // Partial job counts or omitted guardrails fail closed to unavailable rather than estimating.
+    const partial = projectBoardRetro({
+      observed_at: '2026-11-02T22:00:00Z', repository_id: 1, scope: { parent: 100 },
+      closed_issues: 2,
+      pull_requests: [mkPr(1, [10, 11], [10], [mkRun(1, 5), mkRun(2)])],
+      events: [],
+    });
+    expect(partial.issues_per_merged_pr).toBe(1);
+    expect(partial.ci_jobs_per_closed_issue).toEqual({ status: 'unavailable', reason: 'run_job_counts_unavailable' });
+    expect(partial.weekly_revert_count).toEqual({ status: 'unavailable', reason: 'no_revert_source' });
+    expect(partial.owner_touch_count).toEqual({ status: 'unavailable', reason: 'no_owner_touch_source' });
+
+    const empty = projectBoardRetro({
+      observed_at: '2026-11-02T22:00:00Z', repository_id: 1, scope: { parent: 100 },
+      closed_issues: 0, pull_requests: [], events: [],
+    });
+    expect(empty.issues_per_merged_pr).toBeNull();
+    expect(empty.ci_jobs_per_closed_issue).toEqual({ status: 'unavailable', reason: 'no_closed_issues' });
   });
 });
