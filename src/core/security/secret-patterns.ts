@@ -84,11 +84,10 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
   if (!allowQuoted) {
     return new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   }
-  const preWrap = `[*\`~_"']{1,8}`;
-  const postWrap = `[*\`~_"']{0,8}`;
-  const postColonWrap = `[:=][*\`~_"']{1,6}(?=[ \\t]|$)`;
-  const wrappedKey = `${keyBoundary}${preWrap}${bare}(?:${postColonWrap}|${postWrap}\\s*[:=])`;
-  return new RegExp(`(?:${wrappedKey}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  const emphasisAfterColon = `${keyBoundary}[*~_]{1,6}${bare}[:=][*~_]{1,6}(?=[ \\t"'\`]|$)`;
+  const backtickAfterColon = `${keyBoundary}[*~_]{0,4}\`${bare}[:=]\`[*~_]{0,4}(?=[ \\t"'\`]|$)`;
+  const wrappedBeforeColon = `${keyBoundary}[*\`~_"']{1,8}${bare}[*\`~_"']{0,8}\\s*[:=]`;
+  return new RegExp(`(?:${emphasisAfterColon}|${backtickAfterColon}|${wrappedBeforeColon}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
 }
 
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {

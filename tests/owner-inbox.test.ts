@@ -1886,6 +1886,153 @@ describe('human-channel immediate push gating and urgent producers', () => {
       },
     );
     expect(bundledWorkerSecondaryPark).toEqual({ owner_park_category: 'owner_question', touches_i1_or_i2: true });
+
+    // Closed linked issue (e.g. historical `Refs #520`) skips comment/hold/label escalation.
+    const closedCommentsRequested: string[] = [];
+    const closedRefIgnored = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't15',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: undefined,
+        labels: { 'repo-harness.pr': '622' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls/622') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                head: { sha: SHA },
+                base: { repo: { full_name: REPO } },
+                body: 'Refs #520',
+                changed_files: 1,
+                labels: [],
+              }),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/622/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'src/core/board/owner-inbox.ts' }]]) };
+          }
+          if (endpoint.includes('/issues/622/comments')) return { status: 0, stdout: '[]' };
+          if (endpoint === 'repos/{owner}/{repo}/issues/520') {
+            return { status: 0, stdout: JSON.stringify({ state: 'closed', labels: [{ name: 'touches:credentials' }] }) };
+          }
+          if (endpoint.includes('/issues/520/comments')) {
+            closedCommentsRequested.push(endpoint);
+            return {
+              status: 0,
+              stdout: JSON.stringify([{
+                html_url: `https://github.com/${REPO}/issues/520#issuecomment-8299`,
+                created_at: '2026-12-03T01:00:00.000Z',
+                author_association: 'OWNER',
+                body: 'repo-harness merge hold\nCategory: owner_question\nNon-blocking: true\nReason: Old closed hold.',
+              }]),
+            };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(closedRefIgnored).toBeNull();
+    expect(closedCommentsRequested).toEqual([]);
+
+    // Linked-issue inspection caps at 12 issues in priority order: terminal issue, then closes, then refs.
+    const inspectedIssues: number[] = [];
+    const cappedResult = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't16',
+        cwd: branchRepo,
+        repository: 'repo-harness',
+        task: '700',
+        labels: { 'repo-harness.issue': '700', 'repo-harness.pr': '623' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => branchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls/623') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                head: { sha: SHA },
+                base: { repo: { full_name: REPO } },
+                body: 'Closes #701, Closes #702, Closes #703, Closes #704, Closes #705, Closes #706\nRefs #707, Refs #708, Refs #709, Refs #710, Refs #711, Refs #712, Refs #713, Refs #714, Refs #715',
+                changed_files: 1,
+                labels: [],
+              }),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/623/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'src/core/board/owner-inbox.ts' }]]) };
+          }
+          if (endpoint.includes('/comments')) return { status: 0, stdout: '[]' };
+          const issueMatch = /^repos\/\{owner\}\/\{repo\}\/issues\/(\d+)$/.exec(endpoint);
+          if (issueMatch !== null) {
+            const num = Number(issueMatch[1]);
+            inspectedIssues.push(num);
+            return { status: 0, stdout: JSON.stringify({ state: 'open', labels: num === 712 ? [{ name: 'touches:credentials' }] : [] }) };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(cappedResult).toBeNull();
+    expect(inspectedIssues).toEqual([700, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710, 711]);
+
+    // When `base.repo.full_name` is absent, PR repo falls back to `pr.url` or `pr.html_url` so same-repo
+    // qualified `Closes o/r#<n>` resolves while cross-repo `Closes other/repo#999` is ignored.
+    for (const fallbackCase of [
+      { prNumber: 624, issueNumber: 524, prExtra: { url: `https://api.github.com/repos/${REPO}/pulls/624` } },
+      { prNumber: 625, issueNumber: 525, prExtra: { html_url: `https://github.com/${REPO}/pull/625` } },
+    ] as const) {
+      const seenFallbackIssues: number[] = [];
+      const fallbackResult = classifyBlockedTurnFromBoard(
+        {
+          terminal: `t-${fallbackCase.prNumber}`,
+          cwd: branchRepo,
+          repository: 'repo-harness',
+          task: undefined,
+          labels: { 'repo-harness.pr': String(fallbackCase.prNumber) },
+          blocked_kind: 'permission',
+        },
+        {
+          resolve_repo_root: () => branchRepo,
+          gh_runner: (args) => {
+            const endpoint = args.at(-1) ?? '';
+            if (endpoint === `repos/{owner}/{repo}/pulls/${fallbackCase.prNumber}`) {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  head: { sha: SHA },
+                  ...fallbackCase.prExtra,
+                  body: `Closes ${REPO}#${fallbackCase.issueNumber}\nCloses other/repo#999`,
+                  changed_files: 1,
+                  labels: [],
+                }),
+              };
+            }
+            if (endpoint === `repos/{owner}/{repo}/pulls/${fallbackCase.prNumber}/files?per_page=100`) {
+              return { status: 0, stdout: JSON.stringify([[{ filename: 'src/core/board/owner-inbox.ts' }]]) };
+            }
+            if (endpoint.includes('/comments')) return { status: 0, stdout: '[]' };
+            const issueMatch = /^repos\/\{owner\}\/\{repo\}\/issues\/(\d+)$/.exec(endpoint);
+            if (issueMatch !== null) {
+              const num = Number(issueMatch[1]);
+              seenFallbackIssues.push(num);
+              return { status: 0, stdout: JSON.stringify({ state: 'open', labels: [{ name: 'touches:credentials' }] }) };
+            }
+            return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+          },
+        },
+      );
+      expect(fallbackResult).toEqual({ owner_park_category: null, touches_i1_or_i2: true });
+      expect(seenFallbackIssues).toEqual([fallbackCase.issueNumber]);
+    }
   });
 
   test('splitHumanChannelText preserves every item URL, footer, and surrogate-pair unicode boundary inside channel limits', () => {

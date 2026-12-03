@@ -479,6 +479,10 @@ export interface BlockedTurnBoardClassifyPorts {
     readonly linked_issues?: readonly number[];
   } | null;
   readonly read_issue_labels?: (repoRoot: string, issueNumber: number) => readonly string[];
+  readonly read_issue_metadata?: (repoRoot: string, issueNumber: number) => {
+    readonly state: 'open' | 'closed' | null;
+    readonly labels: readonly string[];
+  };
 }
 
 function positiveInteger(raw: string | undefined): number | null {
@@ -534,6 +538,25 @@ function extractLabelNames(rawLabels: unknown): string[] {
   return names;
 }
 
+const MAX_LINKED_ISSUES_FOR_BLOCKED_CLASSIFY = 12;
+const PR_API_REPO_PATTERN = /^https:\/\/api\.github\.com\/repos\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\//i;
+const PR_HTML_REPO_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/pull\/[1-9][0-9]*(?:$|[/?#])/i;
+
+function pullRequestRepositoryFullName(pr: Record<string, unknown>): string {
+  if (isRecord(pr.base) && isRecord(pr.base.repo) && typeof pr.base.repo.full_name === 'string' && pr.base.repo.full_name.trim() !== '') {
+    return pr.base.repo.full_name.trim();
+  }
+  if (typeof pr.url === 'string') {
+    const apiMatch = PR_API_REPO_PATTERN.exec(pr.url.trim());
+    if (apiMatch !== null) return apiMatch[1]!;
+  }
+  if (typeof pr.html_url === 'string') {
+    const htmlMatch = PR_HTML_REPO_PATTERN.exec(pr.html_url.trim());
+    if (htmlMatch !== null) return htmlMatch[1]!;
+  }
+  return '';
+}
+
 function defaultReadPullRequestMetadata(
   repoRoot: string,
   prNumber: number,
@@ -549,9 +572,7 @@ function defaultReadPullRequestMetadata(
   if (!isRecord(pr)) return null;
   const head = isRecord(pr.head) && typeof pr.head.sha === 'string' ? pr.head.sha : null;
   const labels = extractLabelNames(pr.labels);
-  const repoFullName = isRecord(pr.base) && isRecord(pr.base.repo) && typeof pr.base.repo.full_name === 'string'
-    ? pr.base.repo.full_name
-    : '';
+  const repoFullName = pullRequestRepositoryFullName(pr);
   const body = typeof pr.body === 'string' ? pr.body : '';
   const links = bodyLinks(repoFullName, body);
   const linked_issues = [...new Set([...links.closes, ...links.refs])];
@@ -600,9 +621,7 @@ function defaultResolveOpenPullRequest(
       ? entry.head.repo.full_name
       : null;
     const baseRef = isRecord(entry.base) && typeof entry.base.ref === 'string' ? entry.base.ref : null;
-    const repoFullName = isRecord(entry.base) && isRecord(entry.base.repo) && typeof entry.base.repo.full_name === 'string'
-      ? entry.base.repo.full_name
-      : '';
+    const repoFullName = pullRequestRepositoryFullName(entry);
     const body = typeof entry.body === 'string' ? entry.body : '';
     const isSameRepoHead = headRepoFullName === null || repoFullName === '' || headRepoFullName.toLowerCase() === repoFullName.toLowerCase();
     const matchesBranch = branch !== null && isSameRepoHead && headRef === branch && headRef !== baseRef;
@@ -619,14 +638,17 @@ function defaultResolveOpenPullRequest(
   return pick(both) ?? pick(byBranch) ?? (branch !== null ? null : pick(byIssue));
 }
 
-function defaultReadIssueLabels(
+function defaultReadIssueMetadata(
   repoRoot: string,
   issueNumber: number,
   ports: BlockedTurnBoardClassifyPorts,
-): readonly string[] {
+): { readonly state: 'open' | 'closed' | null; readonly labels: readonly string[] } {
   const ghInput = { repo_root: repoRoot, gh_bin: ports.gh_bin, timeout_ms: ports.timeout_ms ?? BLOCKED_CLASSIFY_TIMEOUT_MS, gh_runner: ports.gh_runner };
   const issue = readGhJson(ghInput, ['api', '--hostname', 'github.com', `repos/{owner}/{repo}/issues/${issueNumber}`]);
-  return isRecord(issue) ? extractLabelNames(issue.labels) : [];
+  if (!isRecord(issue)) return { state: null, labels: [] };
+  const rawState = typeof issue.state === 'string' ? issue.state.trim().toLowerCase() : '';
+  const state = rawState === 'open' || rawState === 'closed' ? rawState : null;
+  return { state, labels: extractLabelNames(issue.labels) };
 }
 
 /**
@@ -716,20 +738,33 @@ export function classifyBlockedTurnFromBoard(
   const issueNumbers = [...new Set([
     ...(issueNumber === null ? [] : [issueNumber]),
     ...linkedIssues.filter(number => Number.isSafeInteger(number) && number > 0),
-  ])];
+  ])].slice(0, MAX_LINKED_ISSUES_FOR_BLOCKED_CLASSIFY);
+  const openIssueNumbers: number[] = [];
   const issueHolds: BoardMergeHoldV1[] = [];
   const issueLabels: string[] = [];
   for (const linkedIssueNumber of issueNumbers) {
+    let issueState: 'open' | 'closed' | null = null;
+    let labels: readonly string[] = [];
+    try {
+      if (ports.read_issue_metadata) {
+        const meta = ports.read_issue_metadata(repoRoot, linkedIssueNumber);
+        issueState = meta.state;
+        labels = meta.labels;
+      } else if (ports.read_issue_labels) {
+        labels = ports.read_issue_labels(repoRoot, linkedIssueNumber);
+      } else {
+        const meta = defaultReadIssueMetadata(repoRoot, linkedIssueNumber, ports);
+        issueState = meta.state;
+        labels = meta.labels;
+      }
+    } catch {
+      // Metadata read failure on one linked issue does not discard holds/labels from sibling issues.
+    }
+    if (issueState === 'closed') continue;
+    openIssueNumbers.push(linkedIssueNumber);
+    issueLabels.push(...labels);
     const issueComments = readComments(linkedIssueNumber);
     if (issueComments !== null) issueHolds.push(readMergeHold(issueComments, false));
-    try {
-      const labels = ports.read_issue_labels
-        ? ports.read_issue_labels(repoRoot, linkedIssueNumber)
-        : defaultReadIssueLabels(repoRoot, linkedIssueNumber, ports);
-      issueLabels.push(...labels);
-    } catch {
-      // Label read failure on one linked issue does not discard holds/labels from sibling issues.
-    }
   }
 
   let parentHold = null;
@@ -745,7 +780,7 @@ export function classifyBlockedTurnFromBoard(
     issue_holds: issueHolds,
     issue_labels: issueLabels.length > 0 ? issueLabels : undefined,
     parent_hold: parentHold,
-    issue_numbers: issueNumbers,
+    issue_numbers: openIssueNumbers.length > 0 ? openIssueNumbers : issueNumbers,
   });
 }
 
