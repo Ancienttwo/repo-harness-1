@@ -22,6 +22,7 @@ import {
   classifyBoardBlockedContext,
   dueDigestSlot,
   formatOwnerInboxDigest,
+  notifyContentSha256,
   parseDigestTimes,
   parseIsoDeadline,
   parseOwnerInboxCommentFields,
@@ -339,7 +340,7 @@ describe('owner inbox projection and CLI', () => {
         question: 'Hold batch #3810 until owner approves schema cutover.',
         recommendation: null,
         default_action: null,
-        deadline: '2026-12-05T12:00:00.000Z',
+        deadline: null,
         url: `https://github.com/${REPO}/issues/3810#issuecomment-3001`,
         created_at: '2026-12-02T12:00:00.000Z',
       },
@@ -641,11 +642,17 @@ describe('owner digest scheduling and empty suppression', () => {
     });
     expect(first.outcome).toBe('failed');
     expect(first.last_sent_slot).toBeNull();
+    const expectedSha = notifyContentSha256(formatOwnerInboxDigest(inbox)!);
     expect(readOwnerDigestState(repoRoot).state).toEqual({
       protocol: 1,
       last_sent_slot: null,
       last_sent_at: null,
-      pending_slot: { slot: '2026-12-03@09:00', sent_channels: ['webhook', 'slack'], sent_chunks: { discord: 1 } },
+      pending_slot: {
+        slot: '2026-12-03@09:00',
+        sent_channels: ['webhook', 'slack'],
+        sent_chunks: { discord: 1 },
+        content_sha256: expectedSha,
+      },
     });
 
     const retry = await runOwnerInboxDigest({
@@ -666,6 +673,60 @@ describe('owner digest scheduling and empty suppression', () => {
       protocol: 1,
       last_sent_slot: '2026-12-03@09:00',
       last_sent_at: retryAt.toISOString(),
+    });
+
+    // When the digest text shrinks or changes before retry, stale sent_chunks is discarded so failed channels restart at chunk 0.
+    const editedRepo = createTempGitRepo('rh-owner-digest-edited-');
+    const longInbox: OwnerInboxV1 = {
+      ...inbox,
+      items: [
+        ...inbox.items,
+        {
+          parent: 3800,
+          target_kind: 'issue',
+          target_number: 102,
+          category: 'owner_question',
+          question: 'Second item later cleared before retry?',
+          recommendation: 'Yes.',
+          default_action: null,
+          deadline: null,
+          url: `https://github.com/${REPO}/issues/102#issuecomment-1002`,
+          created_at: '2026-12-03T00:05:00.000Z',
+        },
+      ],
+    };
+    const editedSkips: Array<{ readonly skip_channels?: readonly string[]; readonly skip_chunks?: Readonly<Record<string, number>>; readonly text: string }> = [];
+    let editedAttempt = 0;
+    const editedNotify: OwnerDigestNotify = async (_env, event) => {
+      editedSkips.push({ skip_channels: event.skip_channels, skip_chunks: event.skip_chunks, text: event.text });
+      editedAttempt += 1;
+      if (editedAttempt === 1) {
+        return { status: 'failed', succeeded_channels: ['webhook', 'slack'], failed_channels: ['discord'], channel_chunks_sent: { discord: 1 } };
+      }
+      return { status: 'sent', succeeded_channels: ['discord'], failed_channels: [] };
+    };
+    const editedFirst = await runOwnerInboxDigest({
+      repo_root: editedRepo,
+      host: unusedHost,
+      at: morning,
+      real_now: () => morning,
+      notify: editedNotify,
+      collect_inbox: () => longInbox,
+    });
+    expect(editedFirst.outcome).toBe('failed');
+    const editedRetry = await runOwnerInboxDigest({
+      repo_root: editedRepo,
+      host: unusedHost,
+      at: retryAt,
+      real_now: () => retryAt,
+      notify: editedNotify,
+      collect_inbox: () => inbox,
+    });
+    expect(editedRetry.outcome).toBe('sent');
+    expect(editedSkips[1]).toEqual({
+      skip_channels: ['webhook', 'slack'],
+      skip_chunks: undefined,
+      text: formatOwnerInboxDigest(inbox)!,
     });
   });
 
@@ -1353,6 +1414,59 @@ describe('human-channel immediate push gating and urgent producers', () => {
       { html_url: `https://github.com/${REPO}/pull/611#issuecomment-8002`, created_at: '2026-12-03T02:00:00.000Z', author_association: 'OWNER', body: `repo-harness merge hold released\nCategory: deployment_request\nSubject: ${SHA}\nReason: Approved.` },
     ])).toBeNull();
     expect(classifyBoardBlockedContext({ pr_files: null })).toBeNull();
+
+    // Worker on a known non-default feature branch does NOT inherit an unrelated parked sibling PR closing the same issue.
+    const siblingBranchRepo = createTempGitRepo('rh-blocked-sibling-');
+    expect(gitSpawnSync(['checkout', '-b', 'feat/510-worker-own-branch'], { cwd: siblingBranchRepo, encoding: 'utf8' }).status).toBe(0);
+    const siblingPrNotInherited = classifyBlockedTurnFromBoard(
+      {
+        terminal: 't12',
+        cwd: siblingBranchRepo,
+        repository: 'repo-harness',
+        task: '510',
+        labels: { 'repo-harness.issue': '510' },
+        blocked_kind: 'permission',
+      },
+      {
+        resolve_repo_root: () => siblingBranchRepo,
+        gh_runner: (args) => {
+          const endpoint = args.at(-1) ?? '';
+          if (endpoint === 'repos/{owner}/{repo}/pulls?state=open&per_page=100') {
+            return {
+              status: 0,
+              stdout: JSON.stringify([[
+                { number: 612, head: { ref: 'feat/510-sibling-sql', repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } }, body: 'Closes #510' },
+              ]]),
+            };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/612') {
+            return { status: 0, stdout: JSON.stringify({ head: { sha: SHA }, changed_files: 1, labels: [] }) };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/pulls/612/files?per_page=100') {
+            return { status: 0, stdout: JSON.stringify([[{ filename: 'deploy/sql/schema.sql' }]]) };
+          }
+          if (endpoint.includes('/issues/612/comments')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{
+                html_url: `https://github.com/${REPO}/pull/612#issuecomment-8101`,
+                created_at: '2026-12-03T01:00:00.000Z',
+                author_association: 'OWNER',
+                body: 'repo-harness merge hold\nCategory: deployment_request\nNon-blocking: true\nReason: Approve sibling SQL.',
+              }]),
+            };
+          }
+          if (endpoint.includes('/issues/510/comments')) {
+            return { status: 0, stdout: '[]' };
+          }
+          if (endpoint === 'repos/{owner}/{repo}/issues/510') {
+            return { status: 0, stdout: JSON.stringify({ labels: [{ name: 'tier:medium' }] }) };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected endpoint: ${endpoint}` };
+        },
+      },
+    );
+    expect(siblingPrNotInherited).toBeNull();
   });
 
   test('splitHumanChannelText preserves every item URL, footer, and surrogate-pair unicode boundary inside channel limits', () => {

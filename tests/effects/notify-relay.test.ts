@@ -8,6 +8,7 @@ import { assertBotEvent } from '../../assets/herdr/github-events/bot-event.mjs';
 import { askMasked } from '../../src/cli/commands/herdr-actions';
 import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/terminal/herdr-core';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
+import { containsSecret, hasUnredactedSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
 import { tmpWorkspace } from '../helpers/repo-fixture';
@@ -283,6 +284,11 @@ describe('notify relay', () => {
     const anthropicKey = 'sk-ant-api03-SecretAnthropicValue9876543210';
     const rawCredUrl = 'https://alice:shortpass@github.com/aimpact-inc/repo-harness.git';
     const rawBearer = 'Authorization: Bearer short-bearer-secret';
+    const rawBasic = 'Authorization: Basic dXNlcjpzZWNyZXQ=';
+    const rawProseToken = 'Zx9Qm2Lp7Rt4Vb8Nc3Wd6Yh1Ks5Jf0Ag2Bd';
+    const proseWithRepoPath = `Rotate the deploy token ${rawProseToken} before merging src/core/board/owner-inbox.ts`;
+    const proseWithRunbook = `Rotate the deploy token ${rawProseToken} per ops/runbook.md before v0.39.0`;
+    const headSha = 'a'.repeat(40);
     const safeUrl = 'https://github.com/aimpact-inc/repo-harness/issues/3819#issuecomment-1234';
     const secretEnv: NodeJS.ProcessEnv = { ...f.env, GH_TOKEN: ghToken, ANTHROPIC_API_KEY: anthropicKey };
     const send = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -290,26 +296,44 @@ describe('notify relay', () => {
       return new Response('{"ok":true}', { status: 200 });
     }) as typeof fetch;
     try {
+      expect(containsSecret(rawBasic)).toBe(true);
+      expect(replaceSecrets(rawBasic)).toBe('Authorization: Basic [REDACTED]');
+      expect(hasUnredactedSecret(replaceSecrets(rawBasic))).toBe(false);
+
       const digestResult = await postNotifyEventDetailed(secretEnv, {
         repository: 'repo-harness',
         kind: 'owner.digest',
         data: {
           slot: '2026-12-03@09:00',
+          repository: 'aimpact-inc/repo-harness',
+          head_sha: headSha,
           item_count: 1,
-          text: `Digest error: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer}\nURL: ${safeUrl}`,
-          items: [{ target_number: 3819, question: `Token ${ghToken} and ${rawCredUrl}`, url: safeUrl }],
+          text: `Digest error: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer} ${rawBasic} ${proseWithRepoPath}\nURL: ${safeUrl}`,
+          items: [{
+            target_number: 3819,
+            question: `${rawBasic} ${proseWithRepoPath}`,
+            recommendation: proseWithRunbook,
+            url: safeUrl,
+          }],
         },
-        text: `Owner inbox: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer}\nURL: ${safeUrl}`,
+        text: `Owner inbox: ${ghToken} ${anthropicKey} ${KEY} ${rawCredUrl} ${rawBearer} ${rawBasic} ${proseWithRepoPath}\nURL: ${safeUrl}`,
       }, send);
       expect(digestResult.status).toBe('sent');
       expect(f.calls).toHaveLength(4);
       const digestWire = JSON.stringify(f.calls.map(call => call.body));
-      for (const leaked of [ghToken, anthropicKey, KEY, 'alice:shortpass', 'short-bearer-secret']) {
+      for (const leaked of [ghToken, anthropicKey, KEY, 'alice:shortpass', 'short-bearer-secret', 'dXNlcjpzZWNyZXQ=', rawProseToken]) {
         expect(digestWire).not.toContain(leaked);
       }
       expect(digestWire).toContain(safeUrl);
       expect(String(f.calls[1]!.body.text)).toContain(safeUrl);
-      expect(((f.calls[0]!.body.data as { items: Array<{ url: string }> }).items[0]!).url).toBe(safeUrl);
+      const botData = f.calls[0]!.body.data as { head_sha: string; repository: string; slot: string; items: Array<{ url: string; question: string; recommendation: string }> };
+      expect(botData.head_sha).toBe(headSha);
+      expect(botData.repository).toBe('aimpact-inc/repo-harness');
+      expect(botData.slot).toBe('2026-12-03@09:00');
+      expect(botData.items[0]!.url).toBe(safeUrl);
+      expect(botData.items[0]!.question).not.toContain('dXNlcjpzZWNyZXQ=');
+      expect(botData.items[0]!.question).not.toContain(rawProseToken);
+      expect(botData.items[0]!.recommendation).not.toContain(rawProseToken);
 
       // Unknown / unlisted event kinds fail closed on human channels (Bot webhook only).
       const beforeUnknown = f.calls.length;
@@ -396,6 +420,23 @@ describe('notify relay', () => {
       const retryChunks = retryCalls.map(call => String(call.body.content));
       expect(retryChunks[0]).not.toBe(firstDiscordChunk);
       expect([firstDiscordChunk, ...retryChunks].join('\n')).toBe(longDigest);
+
+      // Out-of-range skip_chunks (>= target.bodies.length) resets to chunk 0 rather than reporting sent with 0 POSTs.
+      const beforeShort = f.calls.length;
+      const shortDigest = 'Owner inbox (o/r) — 1 open item:\n1. [owner_question] issue #100 (parent #1)';
+      const overrun = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: { slot: '2026-12-03@09:00', item_count: 1, text: shortDigest, items: [{ target_number: 100 }] },
+        text: shortDigest,
+        skip_channels: ['webhook', 'slack', 'telegram'],
+        skip_chunks: { discord: 2 },
+      }, send);
+      expect(overrun).toEqual({ status: 'sent', succeeded_channels: ['discord'], failed_channels: [] });
+      const shortCalls = f.calls.slice(beforeShort);
+      expect(shortCalls).toHaveLength(1);
+      expect(shortCalls[0]!.url).toBe(DISCORD);
+      expect(shortCalls[0]!.body.content).toBe(shortDigest);
     } finally { f.cleanup(); }
   });
 

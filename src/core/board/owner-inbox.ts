@@ -1,5 +1,6 @@
 import { NOTIFY_CHANNELS, type NotifyChannel } from '../decision/notify-relay-record';
 import { isRecord } from '../evidence/is-record';
+import { sha256Hex } from '../evidence/sha256';
 import type { BoardFindingV1 } from './attention';
 import { isAutopilotParkCategory, type AutopilotParkCategory } from './autopilot';
 import type { BoardItemV1, BoardV1 } from './board';
@@ -109,6 +110,8 @@ export interface OwnerDigestPendingSlotV1 {
   readonly slot: string;
   readonly sent_channels: readonly NotifyChannel[];
   readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
+  /** SHA-256 hex digest of the exact outbound text for which `sent_chunks` cursors were recorded. */
+  readonly content_sha256?: string;
 }
 
 export interface OwnerDigestStateV1 {
@@ -339,9 +342,7 @@ function projectOneHoldRecord(
     : parseOwnerInboxCommentFields(comment.body, createdAt);
   const category: OwnerInboxCategory = record.park !== undefined ? record.park.category : 'blocking_hold';
   const defaultAction = category === 'owner_question' ? parsed.default_action : null;
-  const deadline = category === 'high_security_uncertain' || category === 'deployment_request'
-    ? null
-    : parsed.deadline;
+  const deadline = category === 'owner_question' ? parsed.deadline : null;
   const question = parsed.question
     ?? record.park?.reason
     ?? `Blocking merge hold on ${targetKind} #${targetNumber} requires owner decision.`;
@@ -618,16 +619,33 @@ export function defaultOwnerDigestState(): OwnerDigestStateV1 {
   });
 }
 
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+
+/** Deterministic SHA-256 hex fingerprint of exact outbound notification text, used to guard per-channel chunk cursors. */
+export function notifyContentSha256(text: string): string {
+  return sha256Hex(text);
+}
+
+/** Reuse stored per-channel chunk cursors only when `content_sha256` matches the current outbound text. */
+export function reusableSentChunks(
+  storedChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined,
+  storedContentSha256: string | undefined,
+  currentContentSha256: string,
+): Readonly<Partial<Record<NotifyChannel, number>>> | undefined {
+  if (storedChunks === undefined || storedContentSha256 !== currentContentSha256) return undefined;
+  return Object.keys(storedChunks).length > 0 ? storedChunks : undefined;
+}
+
 function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDigestPendingSlotV1 | null {
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest state pending_slot must be an object or null');
   }
   const actual = Object.keys(value).sort().join(',');
-  if (actual !== 'sent_channels,slot' && actual !== 'sent_channels,sent_chunks,slot') {
+  if (actual !== 'sent_channels,slot' && actual !== 'content_sha256,sent_channels,sent_chunks,slot') {
     throw new OwnerInboxError(
       'owner_inbox_invalid_state',
-      `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot] or [sent_channels,sent_chunks,slot]`,
+      `owner digest pending_slot fields are [${actual}], expected [sent_channels,slot] or [content_sha256,sent_channels,sent_chunks,slot]`,
     );
   }
   const slot = value.slot;
@@ -650,8 +668,18 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     seen.add(entry as NotifyChannel);
     channels.push(entry as NotifyChannel);
   }
+  let contentSha256: string | undefined;
+  if (value.content_sha256 !== undefined) {
+    if (typeof value.content_sha256 !== 'string' || !SHA256_HEX_PATTERN.test(value.content_sha256)) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.content_sha256 must be a 64-char lowercase hex SHA-256');
+    }
+    contentSha256 = value.content_sha256;
+  }
   let sentChunks: Readonly<Partial<Record<NotifyChannel, number>>> | undefined;
   if (value.sent_chunks !== undefined) {
+    if (contentSha256 === undefined) {
+      throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks requires content_sha256');
+    }
     if (!isRecord(value.sent_chunks)) {
       throw new OwnerInboxError('owner_inbox_invalid_state', 'owner digest pending_slot.sent_chunks must be an object');
     }
@@ -677,6 +705,7 @@ function decodePendingSlot(value: unknown, lastSentSlot: string | null): OwnerDi
     slot,
     sent_channels: Object.freeze(channels),
     ...(sentChunks === undefined ? {} : { sent_chunks: sentChunks }),
+    ...(contentSha256 === undefined ? {} : { content_sha256: contentSha256 }),
   });
 }
 
@@ -745,12 +774,13 @@ export function mergeNotifyChannelProgress(
   });
 }
 
-/** Record partially delivered channels and/or confirmed chunk cursors for `slot` without advancing `last_sent_slot`, so retries resume without replaying delivered content. */
+/** Record partially delivered channels and/or fingerprinted chunk cursors for `slot` without advancing `last_sent_slot`. */
 export function recordOwnerDigestPartialState(
   previous: OwnerDigestStateV1,
   slot: string,
   sentChannels: readonly NotifyChannel[],
   sentChunks?: Readonly<Partial<Record<NotifyChannel, number>>>,
+  contentSha256?: string,
 ): OwnerDigestStateV1 {
   if (!DIGEST_SLOT_PATTERN.test(slot)) {
     throw new OwnerInboxError('owner_inbox_invalid_state', `invalid digest slot: ${JSON.stringify(slot)}`);
@@ -762,6 +792,9 @@ export function recordOwnerDigestPartialState(
   if (merged.sent_channels.length === 0 && merged.sent_chunks === undefined) {
     throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest state requires at least one succeeded channel or confirmed chunk count');
   }
+  if (merged.sent_chunks !== undefined && (contentSha256 === undefined || !SHA256_HEX_PATTERN.test(contentSha256))) {
+    throw new OwnerInboxError('owner_inbox_invalid_state', 'partial digest sent_chunks requires a valid 64-char hex content_sha256');
+  }
   return Object.freeze({
     protocol: OWNER_DIGEST_STATE_PROTOCOL,
     last_sent_slot: previous.last_sent_slot,
@@ -769,7 +802,7 @@ export function recordOwnerDigestPartialState(
     pending_slot: Object.freeze({
       slot,
       sent_channels: merged.sent_channels,
-      ...(merged.sent_chunks === undefined ? {} : { sent_chunks: merged.sent_chunks }),
+      ...(merged.sent_chunks === undefined ? {} : { sent_chunks: merged.sent_chunks, content_sha256: contentSha256! }),
     }),
   });
 }

@@ -13,6 +13,8 @@ import {
   buildAttentionFindingNotifyEvent,
   findingTouchesI1OrI2,
   mergeNotifyChannelProgress,
+  notifyContentSha256,
+  reusableSentChunks,
   shouldNotifyHumanChannel,
 } from '../../core/board/owner-inbox';
 import { SEAT_IDS, isReviewSeat, type SeatId } from '../../core/board/seats-settings';
@@ -249,6 +251,7 @@ interface UrgentNotifyDeliveryState {
   readonly complete: boolean;
   readonly sent_channels: readonly NotifyChannel[];
   readonly sent_chunks?: Readonly<Partial<Record<NotifyChannel, number>>>;
+  readonly content_sha256?: string;
 }
 const notifiedUrgentFindings = new Map<string, Map<string, UrgentNotifyDeliveryState>>();
 
@@ -473,13 +476,15 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
         is_new: true,
         touches_i1_or_i2: touchesI1OrI2,
       })) continue;
+      const notifyEvent = buildAttentionFindingNotifyEvent(board, finding, touchesI1OrI2);
+      const contentSha256 = notifyContentSha256(notifyEvent.text);
       const alreadySent = existing?.sent_channels ?? [];
-      const alreadyChunks = existing?.sent_chunks;
+      const alreadyChunks = reusableSentChunks(existing?.sent_chunks, existing?.content_sha256, contentSha256);
       try {
         const delivery = await input.notify(input.env ?? process.env, {
-          ...buildAttentionFindingNotifyEvent(board, finding, touchesI1OrI2),
+          ...notifyEvent,
           ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
-          ...(alreadyChunks !== undefined && Object.keys(alreadyChunks).length > 0 ? { skip_chunks: alreadyChunks } : {}),
+          ...(alreadyChunks !== undefined ? { skip_chunks: alreadyChunks } : {}),
         });
         if (delivery.status === 'sent') {
           retainedNotified.set(key, {
@@ -497,8 +502,10 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
             retainedNotified.set(key, {
               complete: false,
               sent_channels: merged.sent_channels,
-              ...(merged.sent_chunks !== undefined ? { sent_chunks: merged.sent_chunks } : {}),
+              ...(merged.sent_chunks !== undefined ? { sent_chunks: merged.sent_chunks, content_sha256: contentSha256 } : {}),
             });
+          } else {
+            retainedNotified.delete(key);
           }
         }
       } catch {

@@ -15,7 +15,7 @@ import {
   type BlockedBoardContextV1,
 } from '../../core/board/owner-inbox';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
-import { isEntropyExemptLeaf, redactPayloadStrings, redactSecretValue } from '../../core/evidence/redaction';
+import { redactSecretValue } from '../../core/evidence/redaction';
 import type { JsonValue } from '../../core/evidence/types';
 import { replaceSecrets } from '../../core/security/secret-patterns';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
@@ -111,8 +111,33 @@ function targets(
 }
 
 const SAFE_GITHUB_PERMALINK_PATTERN = /(?<![A-Za-z0-9+.:/@-])https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?(?![A-Za-z0-9+/_?&=%@#-])/u;
+const SAFE_GITHUB_PERMALINK_WHOLE_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,29}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,31}\/(?:issues|pull)\/[1-9][0-9]{0,9}(?:#issuecomment-[1-9][0-9]{0,19})?$/u;
 const BARE_USERINFO_URL_PATTERN = /https?:\/\/[^\s/@]+@[^\s<>"']+/gi;
 const SECRET_ASSIGNMENT_PATTERN = /(^|[^\w])((?=[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL))[A-Z0-9_]*\s*[:=][ \t]*)(?!(?:null|none|""|''|\[REDACTED\]|sha256:[0-9a-f]{64})(?:[\s#]|$))([^\r\n\s#]+)/g;
+const SHA40_FIELDS: ReadonlySet<string> = new Set(['head_sha', 'subject_sha', 'commit', 'sha']);
+const SHA40_PATTERN = /^[0-9a-f]{40}$/iu;
+const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
+  'slot',
+  'kind',
+  'category',
+  'rule',
+  'priority',
+  'route',
+  'target_kind',
+  'blocked_kind',
+  'owner_park_category',
+  'status',
+]);
+const SAFE_REPOSITORY_PATTERN = /^[A-Za-z0-9._-]{1,31}(?:\/[A-Za-z0-9._-]{1,31})?$/u;
+
+function isTypedNotifyEntropyExemptLeaf(key: string | undefined, value: string): boolean {
+  if (key === undefined) return false;
+  if (SHA40_FIELDS.has(key) && SHA40_PATTERN.test(value)) return true;
+  if (key === 'repository' && SAFE_REPOSITORY_PATTERN.test(value)) return true;
+  if (STRUCTURED_ID_FIELDS.has(key) && value.length > 0 && value.length < 32 && !/\s/u.test(value)) return true;
+  if (key === 'url' && SAFE_GITHUB_PERMALINK_WHOLE_PATTERN.test(value)) return true;
+  return false;
+}
 
 function notifyKnownSecrets(env: NodeJS.ProcessEnv, config: NotifyConfig): readonly string[] {
   const values = new Set<string>(collectDenylistSecretValues(env));
@@ -166,18 +191,20 @@ function toJsonValue(value: unknown): JsonValue {
   return String(value);
 }
 
-/** Redact every string leaf in outbound notification `data` before constructing `botEvent` or channel payloads. */
+/**
+ * Redact every string leaf in outbound notification `data` before constructing `botEvent` or channel payloads.
+ * Entropy exemption applies strictly to typed non-prose structural fields (`sha`, `repository`, short enum IDs,
+ * exact GitHub permalinks on `url`); all free-text fields (`question`, `recommendation`, `default_action`, `text`,
+ * `message`, etc.) take full high-entropy + secret-pattern redaction.
+ */
 function redactNotifyData(data: Record<string, unknown>, knownSecrets: readonly string[]): Record<string, unknown> {
   const walk = (value: JsonValue, path: readonly string[]): JsonValue => {
     if (typeof value === 'string') {
       const key = path[path.length - 1];
-      if (isEntropyExemptLeaf(key, value, path)) {
+      if (isTypedNotifyEntropyExemptLeaf(key, value)) {
         return scrubResidualSecrets(redactSecretValue(value, knownSecrets, { entropyExempt: true }));
       }
-      if (SAFE_GITHUB_PERMALINK_PATTERN.test(value)) {
-        return redactNotifyText(value, knownSecrets);
-      }
-      return scrubResidualSecrets(redactPayloadStrings(value, knownSecrets) as string);
+      return redactNotifyText(value, knownSecrets);
     }
     if (Array.isArray(value)) return value.map((item, index) => walk(item, [...path, String(index)]));
     if (value !== null && typeof value === 'object') {
@@ -201,7 +228,9 @@ async function sendTargetBodies(
   readonly threw: boolean;
   readonly sentChunks: number;
 }> {
-  const begin = Number.isSafeInteger(startChunk) && startChunk > 0 ? Math.min(startChunk, target.bodies.length) : 0;
+  const begin = Number.isSafeInteger(startChunk) && startChunk > 0 && startChunk < target.bodies.length
+    ? startChunk
+    : 0;
   let status: number | null = null;
   let confirmed = begin;
   for (let index = begin; index < target.bodies.length; index += 1) {

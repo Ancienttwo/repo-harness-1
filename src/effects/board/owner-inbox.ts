@@ -7,6 +7,7 @@ import {
   DEFAULT_OWNER_DIGEST_TIMES,
   OWNER_DIGEST_EVENT_KIND,
   OWNER_DIGEST_LOCK_RELATIVE_PATH,
+  OWNER_DIGEST_STATE_PROTOCOL,
   OWNER_DIGEST_STATE_RELATIVE_PATH,
   OWNER_INBOX_PROTOCOL,
   OwnerInboxError,
@@ -18,11 +19,13 @@ import {
   dueDigestSlot,
   formatOwnerInboxDigest,
   mergeNotifyChannelProgress,
+  notifyContentSha256,
   notifyEventRepositoryName,
   parseDigestTimes,
   projectOwnerInbox,
   recordOwnerDigestPartialState,
   recordOwnerDigestSentState,
+  reusableSentChunks,
   type BlockedBoardContextV1,
   type OwnerDigestStateV1,
   type OwnerInboxBoardInputV1,
@@ -320,16 +323,17 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
     if (text === null) return makeResult('skipped_empty', slot, inbox, null, current.state.last_sent_slot);
     if (input.dry_run === true) return makeResult('dry_run', slot, inbox, text, current.state.last_sent_slot);
     if (input.notify === undefined) return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
+    const contentSha256 = notifyContentSha256(text);
     const pendingForSlot = current.state.pending_slot?.slot === slot ? current.state.pending_slot : null;
     const alreadySent = pendingForSlot?.sent_channels ?? [];
-    const alreadyChunks = pendingForSlot?.sent_chunks;
+    const alreadyChunks = reusableSentChunks(pendingForSlot?.sent_chunks, pendingForSlot?.content_sha256, contentSha256);
     const delivery = await input.notify(input.env ?? process.env, {
       repository: notifyEventRepositoryName(inbox.repository),
       kind: OWNER_DIGEST_EVENT_KIND,
       data: buildOwnerDigestWebhookData(slot, inbox, text),
       text,
       ...(alreadySent.length > 0 ? { skip_channels: [...alreadySent] } : {}),
-      ...(alreadyChunks !== undefined && Object.keys(alreadyChunks).length > 0 ? { skip_chunks: alreadyChunks } : {}),
+      ...(alreadyChunks !== undefined ? { skip_chunks: alreadyChunks } : {}),
     });
     if (delivery.status === 'not_configured') {
       return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
@@ -342,15 +346,24 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
         delivery.channel_chunks_sent,
       );
       const hasProgress = merged.sent_channels.length > 0 || merged.sent_chunks !== undefined;
+      const nextContentSha256 = merged.sent_chunks !== undefined ? contentSha256 : undefined;
       const changed = pendingForSlot === null
         || merged.sent_channels.length !== alreadySent.length
-        || JSON.stringify(merged.sent_chunks ?? null) !== JSON.stringify(alreadyChunks ?? null);
+        || JSON.stringify(merged.sent_chunks ?? null) !== JSON.stringify(pendingForSlot.sent_chunks ?? null)
+        || (nextContentSha256 ?? null) !== (pendingForSlot.content_sha256 ?? null);
       if (hasProgress && changed) {
         locked?.assertOwned();
         writeOwnerDigestStateAtomically(
           statePath,
-          recordOwnerDigestPartialState(current.state, slot, merged.sent_channels, merged.sent_chunks),
+          recordOwnerDigestPartialState(current.state, slot, merged.sent_channels, merged.sent_chunks, nextContentSha256),
         );
+      } else if (!hasProgress && pendingForSlot !== null) {
+        locked?.assertOwned();
+        writeOwnerDigestStateAtomically(statePath, Object.freeze({
+          protocol: OWNER_DIGEST_STATE_PROTOCOL,
+          last_sent_slot: current.state.last_sent_slot,
+          last_sent_at: current.state.last_sent_at,
+        }));
       }
       return makeResult('failed', slot, inbox, text, current.state.last_sent_slot);
     }
@@ -568,7 +581,7 @@ function defaultResolveOpenPullRequest(
     else if (linksIssue) byIssue.push(entry.number);
   }
   const pick = (numbers: number[]): number | null => (numbers.length === 0 ? null : Math.max(...numbers));
-  return pick(both) ?? pick(byBranch) ?? pick(byIssue);
+  return pick(both) ?? pick(byBranch) ?? (branch !== null ? null : pick(byIssue));
 }
 
 function defaultReadIssueLabels(
