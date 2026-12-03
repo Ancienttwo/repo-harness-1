@@ -30,7 +30,7 @@ import { AUTOPILOT_LOCAL_AUTHORITY, isAutopilotEnabled } from '../src/core/board
 import { readAutopilotState, startAutopilot, stopAutopilot } from '../src/effects/board/autopilot-store';
 import { runBoardCloseout, stopCodegraphServers } from '../src/effects/board/closeout';
 import type { RunArchctxProcess } from '../src/core/architecture/contracts';
-import { githubRemoteRepository, parseDecisionComment, parseRecordFindings, parseRefs } from '../src/core/board/source';
+import { githubRemoteRepository, parseDecisionComment, parseRecordFindingEntries, parseRecordFindings, parseRefs, recordBlockingFindingPaths } from '../src/core/board/source';
 import { renderDependencyMigrationPlan } from '../src/core/board/dependency-migration';
 import { applyDependencyMigration, planDependencyMigration, runDependencyMigration } from '../src/effects/board/dependency-migration';
 import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts, HerdrCoreError, type HcEventStream, type HcLabels, type HcStreamItem } from '../src/effects/terminal/herdr-core';
@@ -3043,6 +3043,43 @@ test('a rendered record with multiline finding values parses to its finding IDs'
   expect(parseRecordFindings({ url: 'u', created_at: '2026-11-02T22:00:00Z', author_association: 'OWNER', body })).toEqual(['R1-1', 'R1-0', 'R1-2']);
   // The GitHub review body is not the record: it keeps the line breaks of a finding outside the diff.
   expect(reviewPayloadFromReceipt(receipt, new Map()).body).toContain('first line\n  second line');
+
+  // PRRT_kwDORrcbFc6_bZtf (F4): finding IDs with spaces, colons, 'at', multiple spaces, or newlines round-trip cleanly while malformed bullets fail closed.
+  const complexIdReceipt: ReviewPublishReceipt = {
+    protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 2, subject_sha: 'b'.repeat(40), risk_tier: 'medium', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' }, verdict: 'FAIL', model_relation: 'different-family', summary: 'Reviewed.',
+    findings: [
+      { id: 'missing output', severity: 'P1', path: 'src/a.ts', line: 10, trigger: 'Run missing output.', evidence: 'Broken 1.', fix: 'Fix 1.' },
+      { id: 'authorization:missing', severity: 'P1', path: 'src/a.ts', line: 20, trigger: 'Run auth.', evidence: 'Broken 2.', fix: 'Fix 2.' },
+      { id: 'bug at foo', severity: 'P1', path: 'src/a.ts', line: 30, trigger: 'Run bug at foo.', evidence: 'Broken 3.', fix: 'Fix 3.' },
+      { id: 'foo at', severity: 'P1', path: 'src/a.ts', line: 40, trigger: 'Run foo at.', evidence: 'Broken 4.', fix: 'Fix 4.' },
+      { id: 'nit: bar', severity: 'P1', path: 'src/a.ts', line: 50, trigger: 'Run nit: bar.', evidence: 'Broken 5.', fix: 'Fix 5.' },
+      { id: 'a  b', severity: 'P1', path: 'src/a.ts', line: 60, trigger: 'Run two spaces.', evidence: 'Broken 6.', fix: 'Fix 6.' },
+      { id: 'multi\nline', severity: 'P1', path: 'src/a.ts', line: 70, trigger: 'Run newline.', evidence: 'Broken 7.', fix: 'Fix 7.' },
+      { id: 'nit: bar', severity: 'P3', message: 'Check nit formatting.' },
+    ],
+  };
+  const complexComment = { url: 'u2', created_at: '2026-11-02T22:00:00Z', author_association: 'OWNER', body: renderAcceptanceRecord(complexIdReceipt, 'x2') };
+  expect(parseRecordFindings(complexComment)).toEqual([
+    'missing output',
+    'authorization:missing',
+    'bug at foo',
+    'foo at',
+    'nit: bar',
+    'a  b',
+    'multi\nline',
+    'nit: bar',
+  ]);
+  expect(recordBlockingFindingPaths(complexComment)).toEqual(['src/a.ts']);
+  expect(parseRecordFindingEntries(complexComment)?.at(-1)).toEqual({ severity: 'P3', id: 'nit: bar', path: null });
+  for (const malformedBody of [
+    'repo-harness acceptance record\n\nFindings:\n\n- P1 broken bullet',
+    'repo-harness acceptance record\n\nFindings:\n\n- P3 "unclosed',
+    'repo-harness acceptance record\n\nFindings:\n\n- P1 "   " at src/a.ts:10: ev -> fx',
+  ]) {
+    const malformed = { url: 'u3', created_at: '2026-11-02T22:00:00Z', author_association: 'OWNER', body: malformedBody };
+    expect(parseRecordFindings(malformed)).toBeNull();
+    expect(recordBlockingFindingPaths(malformed)).toBeNull();
+  }
 });
 
 test('a plan hold removes a PR from A1 and R4', () => {

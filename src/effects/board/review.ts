@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { architecturePort, isArchitectureUnavailable, type CodegraphPort } from '../../core/architecture/contracts';
 import type { BoardPullRequestV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
@@ -412,12 +412,21 @@ export function ensureReviewInputExclude(
     throw new BoardCollectError(`refusing non-regular git exclude file at ${excludePath}`);
   }
   mkdirSync(dirname(excludePath), { recursive: true });
-  const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
-  const alreadyListed = existing.split(/\r?\n/u).some(line => line.trim() === REVIEW_INPUT_IGNORE_ENTRY || line.trim() === '.repo-harness/review-input');
+  const existingBuf = existsSync(excludePath) ? readFileSync(excludePath) : Buffer.alloc(0);
+  const alreadyListed = existingBuf.toString('latin1').split(/\r?\n/u).some(line => line.trim() === REVIEW_INPUT_IGNORE_ENTRY || line.trim() === '.repo-harness/review-input');
   let excludeModified = false;
   if (!alreadyListed) {
-    const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
-    writeFileSync(excludePath, `${existing}${prefix}${REVIEW_INPUT_IGNORE_ENTRY}\n`, 'utf8');
+    const prefix = existingBuf.length === 0 || existingBuf[existingBuf.length - 1] === 0x0a ? '' : '\n';
+    const nofollow = constants.O_NOFOLLOW ?? 0;
+    const appendFd = openSync(excludePath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | nofollow, 0o666);
+    try {
+      if (!fstatSync(appendFd).isFile()) {
+        throw new BoardCollectError(`refusing non-regular git exclude file at ${excludePath}`);
+      }
+      writeAllSync(appendFd, Buffer.from(`${prefix}${REVIEW_INPUT_IGNORE_ENTRY}\n`, 'utf8'));
+    } finally {
+      closeSync(appendFd);
+    }
     excludeModified = true;
   }
   if (!isGitPathIgnored(worktreePath, env, relativeTargetPath)) {
@@ -484,14 +493,28 @@ export function ensureWorktreeReviewInputFile(worktreePath: string, pr: number, 
   if (!isHarnessOwnedReviewInput(existing, pr, round)) {
     throw new BoardCollectError(`refusing to overwrite non-harness or locally modified review-input file: ${relativePath}`);
   }
-  const writeFd = openSync(filePath, constants.O_WRONLY | constants.O_TRUNC | nofollow, 0o600);
+  const tmpPath = join(realInputDir, `.${pr}-${round}.${process.pid}.${randomUUID()}.tmp`);
+  let renamed = false;
+  const tmpFd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | nofollow, 0o600);
   try {
-    if (!fstatSync(writeFd).isFile()) {
-      throw new BoardCollectError(`unsafe review-input file: ${filePath} must be a regular file`);
+    try {
+      if (!fstatSync(tmpFd).isFile()) {
+        throw new BoardCollectError(`unsafe review-input file: ${tmpPath} must be a regular file`);
+      }
+      writeAllSync(tmpFd, Buffer.from(content, 'utf8'));
+    } finally {
+      closeSync(tmpFd);
     }
-    writeAllSync(writeFd, Buffer.from(content, 'utf8'));
+    renameSync(tmpPath, filePath);
+    renamed = true;
   } finally {
-    closeSync(writeFd);
+    if (!renamed) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
   }
   return filePath;
 }

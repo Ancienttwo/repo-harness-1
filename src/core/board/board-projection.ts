@@ -135,7 +135,7 @@ function projectBoardPullRequest(
   const cleared = [...clearedHazardPaths(read, input.review_evidence)];
   const fixDelta: FixDeltaInputV1 = prEvidence?.fix_delta_hops ?? prEvidence?.fix_delta_files;
   const touchesCredentials = linksTouchCredentials(links, input.parent.sub_issues);
-  const carryOptions = { i3_paths: input.review_evidence.i3_paths, cleared_paths: cleared, touches_credentials: touchesCredentials };
+  const carryOptions = { touches_credentials: touchesCredentials };
   const carryCtx = carriedPassContext(read);
   const carried = resolveCarriedPassesForRule(read, rule, fixDelta, carryOptions);
   const second = secondReview(read, tier, autopilot, fixDelta, carryOptions);

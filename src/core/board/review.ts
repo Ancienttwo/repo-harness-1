@@ -378,6 +378,76 @@ const ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS = [
 const CANDIDATE_INLINE_HEADING_MARKERS = /[*_\[\]]/u;
 const MAX_CANDIDATE_HEADING_CHARS = 160;
 const MAX_CANDIDATE_HEADING_BYTES = 256;
+const MAX_ISSUE_SECTION_CONTAINER_DEPTH = 16;
+const MAX_ISSUE_SECTION_INDENT_COLS = 32;
+
+function boundIssueSectionBlockNesting(normalized: string): string {
+  const out: string[] = [];
+  let changed = false;
+  let lineStart = 0;
+  while (lineStart <= normalized.length) {
+    const nl = normalized.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? normalized.length : nl;
+    let contentStart = lineStart;
+    let indentCols = 0;
+    while (contentStart < lineEnd && (normalized[contentStart] === ' ' || normalized[contentStart] === '\t')) {
+      indentCols += normalized[contentStart] === '\t' ? 4 : 1;
+      contentStart++;
+    }
+    let cut = -1;
+    if (indentCols >= MAX_ISSUE_SECTION_INDENT_COLS && contentStart < lineEnd) {
+      cut = contentStart;
+    } else {
+      let markers = 0;
+      let pos = lineStart;
+      while (pos < lineEnd && markers < MAX_ISSUE_SECTION_CONTAINER_DEPTH) {
+        let spaces = 0;
+        while (spaces < 3 && pos + spaces < lineEnd && normalized[pos + spaces] === ' ') spaces++;
+        const cur = pos + spaces;
+        if (cur >= lineEnd) break;
+        const ch = normalized[cur]!;
+        let afterMarker = -1;
+        if (ch === '>') {
+          const after = cur + 1;
+          afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
+        } else if (ch === '-' || ch === '+' || ch === '*') {
+          const after = cur + 1;
+          if (after >= lineEnd || normalized[after] === ' ' || normalized[after] === '\t') {
+            afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
+          }
+        } else if (ch >= '0' && ch <= '9') {
+          let dEnd = cur;
+          while (dEnd < lineEnd && dEnd - cur < 9 && normalized[dEnd]! >= '0' && normalized[dEnd]! <= '9') dEnd++;
+          if (dEnd < lineEnd && (normalized[dEnd] === '.' || normalized[dEnd] === ')')) {
+            const after = dEnd + 1;
+            if (after >= lineEnd || normalized[after] === ' ' || normalized[after] === '\t') {
+              afterMarker = after < lineEnd && (normalized[after] === ' ' || normalized[after] === '\t') ? after + 1 : after;
+            }
+          }
+        }
+        if (afterMarker === -1) break;
+        markers++;
+        pos = afterMarker;
+      }
+      if (markers >= MAX_ISSUE_SECTION_CONTAINER_DEPTH && pos < lineEnd) {
+        cut = pos;
+      }
+    }
+    if (cut !== -1) {
+      if (!changed) {
+        if (lineStart > 0) out.push(normalized.slice(0, lineStart));
+        changed = true;
+      }
+      out.push(normalized.slice(lineStart, cut), 'x'.repeat(lineEnd - cut));
+    } else if (changed) {
+      out.push(normalized.slice(lineStart, lineEnd));
+    }
+    if (nl === -1) break;
+    if (changed) out.push('\n');
+    lineStart = nl + 1;
+  }
+  return changed ? out.join('') : normalized;
+}
 
 function resolveCandidateHeadingTitle(normalized: string, node: Nodes, start: number, end: number): (typeof ISSUE_REVIEW_SECTIONS)[number] | null {
   const rawTitle = headingPlainText(node);
@@ -393,8 +463,9 @@ function resolveCandidateHeadingTitle(normalized: string, node: Nodes, start: nu
 /** Extract only Goal, Do, Acceptance, and Out of scope markdown sections from top-level AST headings (ATX, closing-hash, Setext). */
 export function extractIssueReviewSections(body: string): Readonly<Record<(typeof ISSUE_REVIEW_SECTIONS)[number], string | null>> {
   const normalized = body.replace(/\r\n/gu, '\n');
-  // Disable document-wide inline emphasis/link matching so adversarial repeated markers stay linear, then re-parse only short candidate headings.
-  const tree = fromMarkdown(normalized, { extensions: ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS });
+  const parseInput = boundIssueSectionBlockNesting(normalized);
+  // Disable document-wide inline emphasis/link matching and deep block container nesting so adversarial inputs stay linear, then re-parse only short candidate headings.
+  const tree = fromMarkdown(parseInput, { extensions: ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS });
   const headings = new Map<string, string>();
   let active: (typeof ISSUE_REVIEW_SECTIONS)[number] | null = null;
   let contentStart = 0;
@@ -441,6 +512,11 @@ const NETRC_FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/u;
 const NETRC_FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/u;
 const NETRC_LIST_MARKER_RE = /^[ ]{0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+/u;
 const NETRC_SINGLE_QUOTE_MARKER_RE = /^[ ]{0,3}>[ \t]?/u;
+const NETRC_ATX_HEADING_RE = /^#{1,6}[ \t]/u;
+const NETRC_THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/u;
+const NETRC_SETEXT_UNDERLINE_RE = /^[ ]{0,3}(?:=+|-+)[ \t]*$/u;
+const NETRC_MARKDOWN_FENCE_LANGS = new Set(['', 'md', 'markdown', 'gfm', 'mdx', 'commonmark', 'mkd', 'mdown', 'mkdn', 'text', 'txt']);
+const MAX_NETRC_MARKDOWN_FENCE_DEPTH = 8;
 
 interface NetrcLineMeta {
   readonly start: number;
@@ -1006,11 +1082,37 @@ function scanNetrcCodeBlock(
     } else if (tok.token === 'password' && wasLineStart) {
       const valueStart = skipHorizWhitespace(seg, i);
       if ((tok.quoted || valueStart > i) && valueStart < seg.length && !isLineBreak(seg[valueStart]!)) {
-        const val = scanNetrcValueToken(seg, valueStart);
+        const val = scanNetrcValueToken(seg, valueStart, findMultilineDoubleQuoteEnd);
         if (isStandalonePasswordSuffixValid(seg, val.end, false, val.quoted)) {
           recordSegRedaction(redactions, offsets, valueStart, val.end);
           i = val.end;
+          state.lineHasContent = true;
+          state.atLineStart = false;
           state.afterDelimiter = val.quoted;
+        }
+      } else if (valueStart >= seg.length || isLineBreak(seg[valueStart]!)) {
+        let p = valueStart;
+        while (p < seg.length) {
+          while (p < seg.length && (isHorizWs(seg[p]!) || isLineBreak(seg[p]!))) p++;
+          if (p < seg.length && seg[p] === '#') {
+            const afterHashWs = skipHorizWhitespace(seg, p + 1);
+            if (afterHashWs > p + 1 && afterHashWs < seg.length && !isLineBreak(seg[afterHashWs]!)) {
+              while (p < seg.length && !isLineBreak(seg[p]!)) p++;
+              continue;
+            }
+          }
+          break;
+        }
+        if (p < seg.length) {
+          const val = scanNetrcValueToken(seg, p, findMultilineDoubleQuoteEnd);
+          if (isStandalonePasswordSuffixValid(seg, val.end, false, val.quoted)) {
+            recordSegRedaction(redactions, offsets, p, val.end);
+            i = val.end;
+            state.lineHasContent = true;
+            state.atLineStart = false;
+            state.afterColon = false;
+            state.afterDelimiter = val.quoted;
+          }
         }
       }
     }
@@ -1086,41 +1188,64 @@ function extractInlineSpanWithDepth(
   startLine: number,
   startCol: number,
   closeLine: number,
-  closeCol: number,
+  closeAbs: number,
   startDepth: number,
   contDepth = startDepth,
-): { readonly seg: string; readonly offsets: readonly number[] } {
+): { readonly seg: string; readonly offsets: readonly number[]; readonly closeDepth: number; readonly closeCol: number } {
   const startAbs = absLineStart(lines, startLine, startDepth) + startCol;
   if (startLine === closeLine) {
-    const endAbs = absLineStart(lines, closeLine, startDepth) + closeCol;
     const offsets: number[] = [];
-    for (let p = startAbs; p < endAbs; p++) offsets.push(p);
-    return { seg: text.slice(startAbs, endAbs), offsets };
+    for (let p = startAbs; p < closeAbs; p++) offsets.push(p);
+    return {
+      seg: text.slice(startAbs, closeAbs),
+      offsets,
+      closeDepth: startDepth,
+      closeCol: closeAbs - absLineStart(lines, closeLine, startDepth),
+    };
   }
   const chunks: string[] = [text.slice(startAbs, lines[startLine]!.eolEnd)];
   const offsets: number[] = [];
   for (let p = startAbs; p < lines[startLine]!.eolEnd; p++) offsets.push(p);
+  let curDepth = contDepth;
   for (let lineIdx = startLine + 1; lineIdx < closeLine; lineIdx++) {
-    const abs = absLineStart(lines, lineIdx, contDepth);
+    curDepth = Math.min(curDepth, lines[lineIdx]!.maxQuoteDepth);
+    const abs = absLineStart(lines, lineIdx, curDepth);
     chunks.push(text.slice(abs, lines[lineIdx]!.eolEnd));
     for (let p = abs; p < lines[lineIdx]!.eolEnd; p++) offsets.push(p);
   }
-  const finalAbsStart = absLineStart(lines, closeLine, contDepth);
-  const finalEndAbs = finalAbsStart + closeCol;
-  chunks.push(text.slice(finalAbsStart, finalEndAbs));
-  for (let p = finalAbsStart; p < finalEndAbs; p++) offsets.push(p);
-  return { seg: chunks.join(''), offsets };
+  curDepth = Math.min(curDepth, lines[closeLine]!.maxQuoteDepth);
+  const finalAbsStart = absLineStart(lines, closeLine, curDepth);
+  chunks.push(text.slice(finalAbsStart, closeAbs));
+  for (let p = finalAbsStart; p < closeAbs; p++) offsets.push(p);
+  return {
+    seg: chunks.join(''),
+    offsets,
+    closeDepth: curDepth,
+    closeCol: closeAbs - finalAbsStart,
+  };
 }
 
 /** Unified single-pass line-aware `.netrc` scanner coordinating blockquote depth, continuation lines, paired fences, and inline code spans in sub-quadratic time. */
-function scanNetrcOuter(text: string, redactions: Array<readonly [number, number]>): void {
+function scanNetrcOuter(
+  text: string,
+  redactions: Array<readonly [number, number]>,
+  options: { readonly fenceDepth?: number; readonly allowBlankWrappedStandalone?: boolean } = {},
+): void {
+  const fenceDepth = options.fenceDepth ?? 0;
+  const allowBlankWrappedStandalone = options.allowBlankWrappedStandalone ?? false;
   const lines = splitNetrcLines(text);
   if (lines.length === 0) return;
   const lineCount = lines.length;
   const depthWeights = lines.map(line => line.maxQuoteDepth * 2);
-  const paraWeights = lines.map(line => line.maxQuoteDepth * 2 - (line.isBlankAtMaxDepth ? 1 : 0));
   const minDepthTree = buildSegTree(depthWeights, (a, b) => Math.min(a, b));
-  const minParaTree = buildSegTree(paraWeights, (a, b) => Math.min(a, b));
+  const nextBlankOrRise = new Int32Array(lineCount);
+  nextBlankOrRise[lineCount - 1] = lineCount;
+  for (let idx = lineCount - 2; idx >= 0; idx--) {
+    const next = lines[idx + 1]!;
+    nextBlankOrRise[idx] = (next.isBlankAtMaxDepth || next.maxQuoteDepth > lines[idx]!.maxQuoteDepth)
+      ? idx + 1
+      : nextBlankOrRise[idx + 1]!;
+  }
   const fenceCacheByDepth = new Map<number, FenceDepthRunCache>();
 
   const findMatchingClosingFenceLine = (k: number, depth: number, open: NetrcFenceMarker): number => {
@@ -1155,15 +1280,11 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
     return relHit === -1 ? -1 : cache.runStart + relHit;
   };
 
-  let cachedParaLimit: { readonly depth: number; readonly fromLine: number; readonly limitLine: number } | null = null;
   const paragraphLimitLine = (lineIdx: number, depth: number): number => {
-    if (cachedParaLimit !== null && cachedParaLimit.depth === depth && lineIdx >= cachedParaLimit.fromLine && lineIdx < cachedParaLimit.limitLine) {
-      return cachedParaLimit.limitLine;
-    }
-    const hit = findFirstInSegTree(minParaTree, lineCount, lineIdx + 1, lineCount, minWeight => minWeight < depth * 2);
-    const limitLine = hit === -1 ? lineCount : hit;
-    cachedParaLimit = { depth, fromLine: lineIdx, limitLine };
-    return limitLine;
+    if (lineIdx + 1 >= lineCount) return lineCount;
+    const next = lines[lineIdx + 1]!;
+    if (next.isBlankAtMaxDepth || next.maxQuoteDepth > depth) return lineIdx + 1;
+    return nextBlankOrRise[lineIdx + 1]!;
   };
 
   const backtickRuns = buildOuterBacktickRuns(text, lines);
@@ -1353,7 +1474,19 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
     resetAll();
     const { seg, offsets } = extractLinesRangeWithDepth(text, lines, lineIdx + 1, closeLine, depth);
     if (seg.length > 0) {
-      scanNetrcCodeBlock(seg, offsets, redactions);
+      const lang = open.info.trim().split(/\s+/u)[0]?.toLowerCase() ?? '';
+      if (NETRC_MARKDOWN_FENCE_LANGS.has(lang) && fenceDepth < MAX_NETRC_MARKDOWN_FENCE_DEPTH) {
+        const innerRedactions: Array<readonly [number, number]> = [];
+        scanNetrcOuter(seg, innerRedactions, {
+          fenceDepth: fenceDepth + 1,
+          allowBlankWrappedStandalone: lang === '' || lang === 'text' || lang === 'txt',
+        });
+        for (const [innerStart, innerEnd] of innerRedactions) {
+          recordSegRedaction(redactions, offsets, innerStart, innerEnd);
+        }
+      } else {
+        scanNetrcCodeBlock(seg, offsets, redactions);
+      }
     }
     state.atLineStart = true;
     state.afterColon = false;
@@ -1482,28 +1615,21 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         state.afterDelimiter = true;
         continue;
       }
-      if (
-        ch === '`'
-        && !state.inStanza
-        && !state.pendingDefault
-        && !state.pendingEntryKeyword
-        && state.expectValue === 'none'
-      ) {
+      if (ch === '`' && !state.pendingEntryKeyword && state.expectValue === 'none') {
+        resetAll();
         const openCol = col;
         const openAbs = baseAbs + openCol;
         while (col < lineStr.length && lineStr[col] === '`') col++;
         const runLen = col - openCol;
         const closeRun = findClosingBacktickRun(k, openAbs, runLen, activeQuoteDepth);
         if (closeRun !== null) {
-          const closeDepth = closeRun.line === k ? lineQuoteDepth : activeQuoteDepth;
-          const closeCol = closeRun.absStart - absLineStart(lines, closeRun.line, closeDepth);
-          const { seg, offsets } = extractInlineSpanWithDepth(
+          const { seg, offsets, closeDepth, closeCol } = extractInlineSpanWithDepth(
             text,
             lines,
             k,
             openCol + runLen,
             closeRun.line,
-            closeCol,
+            closeRun.absStart,
             lineQuoteDepth,
             activeQuoteDepth,
           );
@@ -1511,7 +1637,8 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
             scanNetrcCodeBlock(seg, offsets, redactions);
           }
           if (closeRun.line > k) {
-            lineQuoteDepth = activeQuoteDepth;
+            activeQuoteDepth = closeDepth;
+            lineQuoteDepth = closeDepth;
           }
           k = closeRun.line;
           col = closeCol + runLen;
@@ -1552,7 +1679,7 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         }
         continue;
       }
-      if (ch === '#' && state.afterDelimiter) {
+      if (ch === '#' && state.afterDelimiter && (state.inStanza || state.pendingDefault)) {
         col = lineStr.length;
         state.lineHasContent = true;
         break;
@@ -1657,11 +1784,59 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
       } else if (tok.token === 'password' && wasLineStart) {
         const valueStartCol = skipHorizWhitespace(lineStr, col);
         if ((tok.quoted || valueStartCol > col) && valueStartCol < lineStr.length) {
-          const val = scanNetrcValueToken(lineStr, valueStartCol);
-          if (isStandalonePasswordSuffixValid(lineStr, val.end, false, val.quoted)) {
-            redactions.push([baseAbs + valueStartCol, baseAbs + val.end]);
-            col = val.end;
-            state.afterDelimiter = val.quoted;
+          const span = scanOuterValueToken(k, valueStartCol, lineQuoteDepth, activeQuoteDepth, true);
+          const endLineStr = span.endLine === k ? lineStr : strippedLineText(text, lines, span.endLine, span.endDepth);
+          if (isStandalonePasswordSuffixValid(endLineStr, span.endCol, false, span.quoted)) {
+            recordOuterSpan(span);
+            advanceToOuterSpanEnd(span, k);
+          }
+        } else if (valueStartCol >= lineStr.length) {
+          let m = k + 1;
+          let curDepth = activeQuoteDepth;
+          let prevBlank = false;
+          while (m < lineCount) {
+            const lineMeta = lines[m]!;
+            if (lineMeta.maxQuoteDepth < curDepth) {
+              if (prevBlank || lineMeta.isBlankAtMaxDepth) break;
+              curDepth = lineMeta.maxQuoteDepth;
+            }
+            const candLine = strippedLineText(text, lines, m, curDepth);
+            const candCol = skipHorizWhitespace(candLine, 0);
+            if (candCol >= candLine.length) {
+              if (!allowBlankWrappedStandalone) break;
+              prevBlank = true;
+              m++;
+              continue;
+            }
+            if (candLine[candCol] === '#') {
+              const afterHashWs = skipHorizWhitespace(candLine, candCol + 1);
+              if (afterHashWs > candCol + 1 && afterHashWs < candLine.length) {
+                prevBlank = false;
+                m++;
+                continue;
+              }
+            }
+            const openFence = parseNetrcFenceOpen(candLine);
+            if (openFence !== null && findMatchingClosingFenceLine(m, curDepth, openFence) !== -1) break;
+            if (
+              NETRC_LIST_MARKER_RE.test(candLine)
+              || NETRC_ATX_HEADING_RE.test(candLine.slice(candCol))
+              || NETRC_THEMATIC_BREAK_RE.test(candLine)
+              || NETRC_SETEXT_UNDERLINE_RE.test(candLine)
+            ) {
+              break;
+            }
+            if (m + 1 < lineCount && lines[m + 1]!.maxQuoteDepth >= curDepth) {
+              const nextLine = strippedLineText(text, lines, m + 1, curDepth);
+              if (NETRC_SETEXT_UNDERLINE_RE.test(nextLine)) break;
+            }
+            const span = scanOuterValueToken(m, candCol, curDepth, curDepth, true);
+            const endLineStr = span.endLine === m ? candLine : strippedLineText(text, lines, span.endLine, span.endDepth);
+            if (isStandalonePasswordSuffixValid(endLineStr, span.endCol, false, span.quoted)) {
+              recordOuterSpan(span);
+              advanceToOuterSpanEnd(span, k);
+            }
+            break;
           }
         }
       }

@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
+import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, renderReviewInputDocument, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
 import { ensureReviewInputExclude, ensureWorktreeReviewInputFile, executeReview, matchingWorkerTerminals, OPEN_REVIEW_THREADS_PAGE_CAP, readOpenReviewThreads, syncWorktreeCodeGraph, withReviewLock, type ReviewPorts } from '../src/effects/board/review';
 import { withoutRepositorySelectingGitEnv } from '../src/effects/git/runner';
 import { AGY_REVIEW_LAUNCH_ENV, AGY_REVIEW_LAUNCH_LINE, AGY_REVIEW_PROMPT_OPTION } from '../src/effects/board/agy-review-session';
@@ -15,7 +15,7 @@ import { parseAcceptanceRecord, renderAcceptanceDispositionComment } from '../sr
 import { labeledSeatArgv, SeatProviderUnavailableError } from '../src/cli/commands/seats';
 import type { SeatRouteV1 } from '../src/core/board/seat-routing';
 import { DEFAULT_SEATS_CONFIG, type SeatConfigV1, type SeatId } from '../src/core/board/seats-settings';
-import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, gatekeeperReview, isRound3FixCheckConfined, mediumCarriedPasses, resolveCarriedPassesForRule, reviewRule, round3FixCheckContext, secondReview, type FixDeltaInputV1 } from '../src/core/board/review-rules';
+import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, effectiveTier, gatekeeperReview, isRound3FixCheckConfined, mediumCarriedPasses, resolveCarriedPassesForRule, reviewRule, round3FixCheckContext, secondReview, type FixDeltaInputV1 } from '../src/core/board/review-rules';
 import { renderAcceptanceClaim, renderAcceptanceRecord, type ReviewPublishReceipt } from '../src/core/review/review-publish';
 
 const SHA = 'a'.repeat(40);
@@ -1500,6 +1500,49 @@ test('executeReview writes offline review-input packet into real linked worktree
   } finally {
     rmSync(negBeforeExcludeCase.base, { recursive: true, force: true });
   }
+
+  // Case D (PRRT_kwDORrcbFc6_bZtS / F2): preserve raw non-UTF-8 bytes in `.git/info/exclude` and preserve hard-linked backups on refresh.
+  const f2Case = makePrimaryAndLinked(false);
+  try {
+    const excludeFile = gitIn(f2Case.primary, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').trim();
+    const initialRaw = Buffer.concat([Buffer.from('# r\xe9sum\xe9\n', 'latin1')]);
+    writeFileSync(excludeFile, initialRaw);
+    const excludeRes = ensureReviewInputExclude(f2Case.worktree, reviewInputRelativePath(83, 1));
+    expect(excludeRes.excludeModified).toBe(true);
+    const afterBuf = readFileSync(excludeFile);
+    expect(afterBuf.subarray(0, initialRaw.length).equals(initialRaw)).toBe(true);
+    expect(afterBuf.subarray(initialRaw.length).toString('utf8')).toBe('.repo-harness/review-input/\n');
+
+    const packet1 = renderReviewInputDocument({
+      pr: 83,
+      round: 1,
+      head_sha: SHA,
+      closed_issues: [],
+      issue_reads: [],
+      pr_body: { status: 'observed', text: 'first packet body' },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    const packetPath = ensureWorktreeReviewInputFile(f2Case.worktree, 83, 1, packet1);
+    const hardLinkBackup = join(f2Case.base, 'backup-83-1.md');
+    linkSync(packetPath, hardLinkBackup);
+    const backupInoBefore = lstatSync(hardLinkBackup).ino;
+    const packet2 = renderReviewInputDocument({
+      pr: 83,
+      round: 1,
+      head_sha: SHA,
+      closed_issues: [],
+      issue_reads: [],
+      pr_body: { status: 'observed', text: 'refreshed packet body' },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    ensureWorktreeReviewInputFile(f2Case.worktree, 83, 1, packet2);
+    expect(readFileSync(hardLinkBackup, 'utf8')).toBe(packet1);
+    expect(readFileSync(packetPath, 'utf8')).toBe(packet2);
+    expect(lstatSync(hardLinkBackup).ino).toBe(backupInoBefore);
+    expect(lstatSync(packetPath).ino).not.toBe(backupInoBefore);
+  } finally {
+    rmSync(f2Case.base, { recursive: true, force: true });
+  }
 });
 
 test('review-input writer and guarded CodeGraph sync refuse symlinks escaping worktree and degrade gracefully on sync failure (#3861)', () => {
@@ -1873,4 +1916,74 @@ test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confi
       reviewer: claudeReviewer,
     })[0]).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
   }
+
+  // 11) PRRT_kwDORrcbFc6_bZtW (F3): rule === 'dual' blocks only I1/I2 + autopilot-restricted paths during carry while effectiveTier keeps .github/** and i3_paths as 'high'.
+  const parentRef = { parent: { number: 99 } } as never;
+  const mediumTiers = new Map([[10, 'medium' as const]]);
+  expect(effectiveTier(
+    { state: 'open', number: 1, files: ['.github/workflows/check.yml'], changed_lines: 10 } as unknown as BoardPullRequestReadV1,
+    [10], [], parentRef, mediumTiers,
+    { i3_paths: [], pull_requests: new Map([[1, { rename_sources: [], cleared_paths: [] }]]) },
+  )).toBe('high');
+  expect(effectiveTier(
+    { state: 'open', number: 1, files: ['src/core/other/rule.ts'], changed_lines: 10 } as unknown as BoardPullRequestReadV1,
+    [10], [], parentRef, mediumTiers,
+    { i3_paths: ['src/core/other/**'], pull_requests: new Map([[1, { rename_sources: [], cleared_paths: [] }]]) },
+  )).toBe('high');
+
+  for (const allowedPath of ['.github/workflows/check.yml', 'src/core/other/rule.ts']) {
+    const fAllowed: ReviewPublishReceipt['findings'] = [
+      { id: 'FW', severity: 'P1', path: allowedPath, line: 5, trigger: 'Run check.', evidence: 'Bug.', fix: 'Fix.' },
+    ];
+    const r2AllowedComments = page(
+      marker(SHA2, 'https://example.test/f3-2-gk', 'gatekeeper'),
+      marker(SHA2, 'https://example.test/f3-2-rv', 'reviewer'),
+      ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'PASS', 'different-family', [], 80),
+      ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fAllowed, 81),
+    );
+    const r3AllowedPending = { state: 'open', head_sha: SHA3, comments: r2AllowedComments } as unknown as BoardPullRequestReadV1;
+    expect(confinedCarriedPasses(r3AllowedPending, [allowedPath], { forbidI1I2: true })).toHaveLength(1);
+    expect(isRound3FixCheckConfined(r3AllowedPending, [allowedPath], { forbidI1I2: true })).toBe(true);
+    const r3AllowedPass = {
+      state: 'open',
+      head_sha: SHA3,
+      comments: page(...r2AllowedComments.comments, ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'PASS', 'same-family', [], 82)),
+    } as unknown as BoardPullRequestReadV1;
+    expect(acceptance(r3AllowedPass, check, ['high'], 'dual', false, [allowedPath]).status).toBe('accepted');
+  }
+  const fI2: ReviewPublishReceipt['findings'] = [
+    { id: 'FI2', severity: 'P1', path: 'src/effects/board/closeout.ts', line: 5, trigger: 'Run delete.', evidence: 'Bug.', fix: 'Fix.' },
+  ];
+  const r2I2Comments = page(
+    marker(SHA2, 'https://example.test/f3-i2-gk', 'gatekeeper'),
+    marker(SHA2, 'https://example.test/f3-i2-rv', 'reviewer'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'PASS', 'different-family', [], 83),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fI2, 84),
+  );
+  const r3I2Read = { state: 'open', head_sha: SHA3, comments: r2I2Comments } as unknown as BoardPullRequestReadV1;
+  expect(confinedCarriedPasses(r3I2Read, ['src/effects/board/closeout.ts'], { forbidI1I2: true })).toEqual([]);
+  expect(isRound3FixCheckConfined(r3I2Read, ['src/effects/board/closeout.ts'], { forbidI1I2: true })).toBe(false);
+
+  // 12) PRRT_kwDORrcbFc6_bZtf (F4): Round-2 FAIL finding IDs with spaces/colons still extract blocking paths and start Round-3 fix checks.
+  const fComplexIds: ReviewPublishReceipt['findings'] = [
+    { id: 'missing output', severity: 'P1', path: 'src/b.ts', line: 10, trigger: 'Run 1.', evidence: 'Bug 1.', fix: 'Fix 1.' },
+    { id: 'authorization:missing', severity: 'P1', path: 'src/b.ts', line: 11, trigger: 'Run 2.', evidence: 'Bug 2.', fix: 'Fix 2.' },
+    { id: 'bug at foo', severity: 'P1', path: 'src/b.ts', line: 12, trigger: 'Run 3.', evidence: 'Bug 3.', fix: 'Fix 3.' },
+    { id: 'nit: bar', severity: 'P1', path: 'src/b.ts', line: 13, trigger: 'Run 4.', evidence: 'Bug 4.', fix: 'Fix 4.' },
+  ];
+  const r2ComplexFailComments = page(
+    marker(SHA2, 'https://example.test/f4-2-gk', 'gatekeeper'),
+    marker(SHA2, 'https://example.test/f4-2-rv', 'reviewer'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'PASS', 'different-family', [], 90),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'same-family', fComplexIds, 91),
+  );
+  const r3ComplexRead = { state: 'open', head_sha: SHA3, comments: r2ComplexFailComments } as unknown as BoardPullRequestReadV1;
+  expect(round3FixCheckContext(r3ComplexRead)).toMatchObject({ source_sha: SHA2, target_sha: SHA3, blocking_paths: ['src/b.ts'] });
+  expect(isRound3FixCheckConfined(r3ComplexRead, ['src/b.ts'])).toBe(true);
+  expect(planReview({
+    board: { ...board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true, round3_fix_confined: true })]), autopilot: { low_tier_skip: true } },
+    comments: new Map([[1, r2ComplexFailComments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  })[0]).toMatchObject({ action: 'start', round: 3, seats: [{ seat: 'reviewer', delta_from: SHA2 }] });
 });

@@ -2,7 +2,7 @@ import { PROJECTION_WRITER_DEFAULT_BRANCH } from 'archctx-contracts';
 import { documentationOnly } from '../ci/documentation-path';
 import { modelFamily } from '../review/model-family';
 import { AUTOPILOT_OWNER_PARK_PATHS, matchedOwnerParkPaths, type AutopilotMergeGateV1 } from './autopilot';
-import { pathHighHits, pathSecondReviewHits } from './hazards';
+import { pathHighHits, pathInvariantHits, pathSecondReviewHits } from './hazards';
 import { ACCEPTANCE_CLAIM_HEADER, claimedRows, highRuleMet, mediumRuleMet, resolvedFail } from './review-acceptance-predicates';
 import { contextReports, joinStatuses, reportStatus } from './review-required-checks';
 import {
@@ -273,8 +273,6 @@ export type FixDeltaInputV1 =
 export interface CarryConfinementOptionsV1 {
   readonly forbidI1I2?: boolean;
   readonly touches_credentials?: boolean;
-  readonly i3_paths?: readonly string[] | null;
-  readonly cleared_paths?: readonly string[];
   readonly differentFamilyOnly?: boolean;
 }
 
@@ -521,13 +519,8 @@ export function carriedPasses(read: Pick<BoardPullRequestReadV1, 'head_sha' | 'c
 
 const isCarryTestPath = (path: string): boolean => path.startsWith('tests/');
 
-function touchesDualRestrictedPath(
-  paths: readonly string[],
-  i3Paths: readonly string[] | null | undefined,
-  clearedPaths: readonly string[] | undefined,
-): boolean {
-  if (i3Paths === null) return true;
-  if (pathSecondReviewHits(paths, i3Paths ?? [], clearedPaths ?? []).length > 0) return true;
+function touchesDualRestrictedPath(paths: readonly string[]): boolean {
+  if (pathInvariantHits(paths).length > 0) return true;
   return matchedOwnerParkPaths(paths, AUTOPILOT_OWNER_PARK_PATHS.high_security_uncertain).length > 0
     || matchedOwnerParkPaths(paths, AUTOPILOT_OWNER_PARK_PATHS.deployment_request).length > 0;
 }
@@ -556,7 +549,7 @@ function isHopConfined(
   if (deltaFiles === null) return false;
   const allowed = new Set(hop.blocking_paths);
   if (!deltaFiles.every(path => allowed.has(path) || isCarryTestPath(path))) return false;
-  if (options.forbidI1I2 === true && touchesDualRestrictedPath(deltaFiles, options.i3_paths, options.cleared_paths)) {
+  if (options.forbidI1I2 === true && touchesDualRestrictedPath(deltaFiles)) {
     return false;
   }
   return true;

@@ -1553,6 +1553,203 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(r3SameDepthBlankPacketDoc).toContain('later "issue-prose" stays intact');
     expect(r3SameDepthBlankPacketDoc).toContain('later "pr-prose" stays intact');
 
+    // PRRT_kwDORrcbFc6_bZtM (F1): standalone multiline/wrapped, lazy inline spans, headings, post-stanza inline spans, and nested md fences.
+    for (const [label, raw, expected, secrets] of [
+      [
+        'standalone multiline double-quoted password (unfenced)',
+        'password "sample-first\n\nsample-tail"',
+        'password [REDACTED]',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone multiline double-quoted password (netrc fence)',
+        '```netrc\npassword "sample-first\n\nsample-tail"\n```',
+        '```netrc\npassword [REDACTED]\n```',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone multiline double-quoted password (blockquote)',
+        '> password "sample-first\n> \n> sample-tail"',
+        '> password [REDACTED]',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone wrapped password with comment (netrc fence)',
+        '```netrc\npassword\n# comment\n  "wrapped-head\n  wrapped-tail"\n```',
+        '```netrc\npassword\n# comment\n  [REDACTED]\n```',
+        ['wrapped-head', 'wrapped-tail'],
+      ],
+      [
+        'standalone wrapped password across blank line (bare fence)',
+        '```\npassword\n\n  wrapped-bare-secret\n```',
+        '```\npassword\n\n  [REDACTED]\n```',
+        ['wrapped-bare-secret'],
+      ],
+      [
+        'standalone wrapped password across blank line (txt fence)',
+        '```txt\npassword\n\n  wrapped-txt-secret\n```',
+        '```txt\npassword\n\n  [REDACTED]\n```',
+        ['wrapped-txt-secret'],
+      ],
+      [
+        'standalone wrapped password (markdown, no blank line)',
+        'password\n  wrapped-solo-secret',
+        'password\n  [REDACTED]',
+        ['wrapped-solo-secret'],
+      ],
+      [
+        'standalone wrapped password across blockquote lazy continuation',
+        '> password\nlazy-wrapped-secret',
+        '> password\n[REDACTED]',
+        ['lazy-wrapped-secret'],
+      ],
+      [
+        'standalone bare fence >SAMPLE preserved',
+        '```\npassword\n>SAMPLE\n```',
+        '```\npassword\n[REDACTED]\n```',
+        ['SAMPLE'],
+      ],
+      [
+        'standalone markdown blank line stops lookahead negative',
+        'password\n\nprose-word',
+        'password\n\nprose-word',
+        [],
+      ],
+      [
+        'standalone structural negatives stay intact',
+        'password\n## Heading\nstays-1\n\npassword\n- bullet\nstays-2\n\npassword\n---\n\npassword\nTitle\n===\n\npassword\nThis is a sentence.',
+        'password\n## Heading\nstays-1\n\npassword\n- bullet\nstays-2\n\npassword\n---\n\npassword\nTitle\n===\n\npassword\nThis is a sentence.',
+        [],
+      ],
+      [
+        'standalone followed by keyword login resumes lexing',
+        'password\nlogin alice\npassword real-after-login',
+        'password\nlogin alice\npassword [REDACTED]',
+        ['real-after-login'],
+      ],
+      [
+        'lazy blockquoted inline code span',
+        '> `machine example.invalid login demo\npassword "sample-tail"`',
+        '> `machine example.invalid login demo\npassword [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'list-blockquoted lazy inline code span',
+        '- > `machine example.invalid login demo\n  > password "sample-tail"`',
+        '- > `machine example.invalid login demo\n  > password [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'unclosed lazy inline code span stops at blank line',
+        '> `machine ex login demo\n\nplain password "keep-literal" is prose',
+        '> `machine ex login demo\n\nplain password "keep-literal" is prose',
+        [],
+      ],
+      [
+        'inline code span inside ATX heading',
+        '## Config `machine example.invalid login alice password heading-sec` note',
+        '## Config `machine example.invalid login alice password [REDACTED]` note',
+        ['heading-sec'],
+      ],
+      [
+        'inline code span after hash issue token in prose',
+        'See #123 `machine example.invalid login alice password prose-hash-sec` end',
+        'See #123 `machine example.invalid login alice password [REDACTED]` end',
+        ['prose-hash-sec'],
+      ],
+      [
+        'inline password code span immediately after active stanza',
+        'machine example.invalid\nlogin demo\n`password "sample-tail"`',
+        'machine example.invalid\nlogin demo\n`password [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'inline password code span after blank line in active stanza',
+        'machine example.invalid\nlogin demo\n\nCheck `password "sample-tail"` now.',
+        'machine example.invalid\nlogin demo\n\nCheck `password [REDACTED]` now.',
+        ['sample-tail'],
+      ],
+      [
+        'quoted stanza inside bare fence',
+        '```\n> machine example.invalid\n> login demo\n> password\n>   "sample-tail"\n```',
+        '```\n> machine example.invalid\n> login demo\n> password\n>   [REDACTED]\n```',
+        ['sample-tail'],
+      ],
+      [
+        'nested blockquote inside markdown fence',
+        '> ```markdown\n> > machine example.invalid\n> > login demo\n> > password md-bq-sec\n> ```',
+        '> ```markdown\n> > machine example.invalid\n> > login demo\n> > password [REDACTED]\n> ```',
+        ['md-bq-sec'],
+      ],
+      [
+        'nested netrc fence inside markdown fence with >SAMPLE',
+        '````markdown\n```netrc\npassword\n>SAMPLE\n```\n````',
+        '````markdown\n```netrc\npassword\n[REDACTED]\n```\n````',
+        ['SAMPLE'],
+      ],
+    ] as const) {
+      const actual = redactReviewInputText(raw);
+      for (const secret of secrets) expect(actual, label).not.toContain(secret);
+      expect(actual, label).toBe(expected);
+    }
+
+    // 10-deep nested markdown fences hit MAX_NETRC_MARKDOWN_FENCE_DEPTH safely without runaway recursion.
+    const deepFenceOpen = Array.from({ length: 10 }, (_, idx) => `${'`'.repeat(14 - idx)}md`).join('\n');
+    const deepFenceClose = Array.from({ length: 10 }, (_, idx) => `${'`'.repeat(5 + idx)}`).join('\n');
+    const deepFenceDoc = `${deepFenceOpen}\nmachine deep.invalid\nlogin alice\npassword deep-sec\n${deepFenceClose}`;
+    const tDeepFence0 = performance.now();
+    const deepFenceOut = redactReviewInputText(deepFenceDoc);
+    expect(performance.now() - tDeepFence0).toBeLessThan(100);
+    expect(deepFenceOut).not.toContain('deep-sec');
+    expect(deepFenceOut).toContain('password [REDACTED]');
+
+    const f1PacketDoc = renderReviewInputDocument({
+      pr: 3871,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'F1 boundary packet render',
+          body: [
+            '## Goal',
+            '### Auth `machine issue.invalid login alice password ISSUE_HEADING_SEC`',
+            '> `machine issue2.invalid login bob',
+            'password "ISSUE_LAZY_INLINE_SEC"`',
+            '```',
+            '> default',
+            '> password',
+            '>   ISSUE_BARE_FENCE_SEC',
+            '```',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          'machine pr.invalid',
+          'login demo',
+          '`password "PR_AFTER_STANZA_SEC"`',
+          '',
+          'password "PR_SOLO_FIRST',
+          '',
+          'PR_SOLO_TAIL"',
+          '',
+          'password',
+          '',
+          'prose-word',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['ISSUE_HEADING_SEC', 'ISSUE_LAZY_INLINE_SEC', 'ISSUE_BARE_FENCE_SEC', 'PR_AFTER_STANZA_SEC', 'PR_SOLO_FIRST', 'PR_SOLO_TAIL']) {
+      expect(f1PacketDoc).not.toContain(s);
+    }
+    expect(f1PacketDoc).toContain('prose-word');
+
     // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
     const tTilde0 = performance.now();
     expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));
@@ -1659,5 +1856,36 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(sections.Goal).toBe('Formatted goal body.');
     expect(sections.Do).toBe('- Do item.');
     expect(sections.Acceptance).toBe('- Fast extraction item.');
+
+    // PRRT_kwDORrcbFc6_bZtg (F5): deeply nested block containers and 2000-line staircases stay bounded and keep sections verbatim.
+    for (const [label, prefix, budgetMs] of [
+      ['nested list markers (- )', '- '.repeat(8000), 100],
+      ['nested blockquotes (> )', '> '.repeat(8000), 100],
+      ['200-level indented staircase', Array.from({ length: 200 }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n'), 200],
+      ['2000-line staircase (- a\\n  - b)', '- a\n  - b\n'.repeat(1000), 500],
+    ] as const) {
+      const heavyBody = [
+        prefix,
+        '',
+        '## Goal',
+        'Exact goal text.',
+        '',
+        '## Do',
+        '- Exact do text.',
+        '',
+        '## Acceptance',
+        '- Exact acceptance text.',
+        '',
+        '## Out of scope',
+        '- Exact out of scope text.',
+      ].join('\n');
+      const tStart = performance.now();
+      const heavySections = extractIssueReviewSections(heavyBody);
+      expect(performance.now() - tStart, label).toBeLessThan(budgetMs);
+      expect(heavySections.Goal, label).toBe('Exact goal text.');
+      expect(heavySections.Do, label).toBe('- Exact do text.');
+      expect(heavySections.Acceptance, label).toBe('- Exact acceptance text.');
+      expect(heavySections['Out of scope'], label).toBe('- Exact out of scope text.');
+    }
   });
 });

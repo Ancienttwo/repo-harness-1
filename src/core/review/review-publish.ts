@@ -254,10 +254,100 @@ function severityCounts(receipt: ReviewPublishReceipt): string {
   return counts.length ? counts.map(([severity, count]) => count + ' ' + severity).join(', ') : 'none';
 }
 
-function findingSummary(finding: ReviewPublishFinding): string {
-  if (finding.severity === 'P3') return 'P3 ' + finding.id + ': ' + finding.message;
-  const trigger = finding.severity === 'P2' ? '' : `trigger: ${finding.trigger}; `;
-  return `${finding.severity} ${finding.id} at ${finding.path}:${finding.line}: ${trigger}${finding.evidence} -> ${finding.fix}`;
+function collapseSingleLine(value: string): string {
+  return value.replace(/\s+/gu, ' ');
+}
+
+function isPlainRecordFindingId(id: string): boolean {
+  return id.length > 0
+    && id === id.trim()
+    && !id.startsWith('"')
+    && !/[^\S ]| {2}/u.test(id)
+    && !id.includes(' at ')
+    && !id.endsWith(' at')
+    && !id.includes(': ')
+    && !id.endsWith(':');
+}
+
+export function encodeAcceptanceRecordFindingId(id: string): string {
+  return isPlainRecordFindingId(id) ? id : JSON.stringify(id);
+}
+
+function findingSummary(finding: ReviewPublishFinding, singleLine = false): string {
+  const id = singleLine ? encodeAcceptanceRecordFindingId(finding.id) : finding.id;
+  const format = singleLine ? collapseSingleLine : (value: string) => value;
+  if (finding.severity === 'P3') return `P3 ${id}: ${format(finding.message)}`;
+  const trigger = finding.severity === 'P2' ? '' : `trigger: ${format(finding.trigger)}; `;
+  return `${finding.severity} ${id} at ${format(finding.path)}:${finding.line}: ${trigger}${format(finding.evidence)} -> ${format(finding.fix)}`;
+}
+
+export interface ParsedAcceptanceRecordFindingV1 {
+  readonly severity: ReviewPublishSeverity;
+  readonly id: string;
+  readonly path: string | null;
+}
+
+function decodeJsonStringPrefix(rest: string): { readonly value: string; readonly after: string } | null {
+  if (!rest.startsWith('"')) return null;
+  let j = 1;
+  while (j < rest.length) {
+    const ch = rest[j]!;
+    if (ch === '\\') {
+      if (j + 1 >= rest.length) return null;
+      j += 2;
+      continue;
+    }
+    if (ch === '"') {
+      try {
+        const decoded: unknown = JSON.parse(rest.slice(0, j + 1));
+        if (typeof decoded !== 'string') return null;
+        return { value: decoded, after: rest.slice(j + 1) };
+      } catch {
+        return null;
+      }
+    }
+    j++;
+  }
+  return null;
+}
+
+/** Parse one rendered `Findings:` bullet line from `renderAcceptanceRecord`, supporting plain and JSON-quoted finding IDs. */
+export function parseAcceptanceRecordFindingLine(line: string): ParsedAcceptanceRecordFindingV1 | null {
+  const head = /^- (P[0-3]) (.+)$/u.exec(line);
+  if (head === null) return null;
+  const severity = head[1] as ReviewPublishSeverity;
+  const rest = head[2]!;
+  if (rest.startsWith('"')) {
+    const parsed = decodeJsonStringPrefix(rest);
+    if (parsed === null || parsed.value.trim() === '') return null;
+    if (severity === 'P3') {
+      return parsed.after.startsWith(': ')
+        ? Object.freeze({ severity, id: parsed.value, path: null })
+        : null;
+    }
+    const loc = /^ at (.+?):([1-9][0-9]*): /u.exec(parsed.after);
+    if (loc === null) return null;
+    const rawPath = loc[1]!;
+    if (rawPath.trim() === '' || rawPath !== rawPath.trim()) return null;
+    return Object.freeze({ severity, id: parsed.value, path: rawPath });
+  }
+  if (severity === 'P3') {
+    const nit = /^(.+?): /u.exec(rest);
+    if (nit === null || nit[1]!.trim() === '') return null;
+    return Object.freeze({ severity, id: nit[1]!, path: null });
+  }
+  const loc = /^(.+?) at (.+?):([1-9][0-9]*): /u.exec(rest);
+  if (loc !== null) {
+    const id = loc[1]!;
+    const rawPath = loc[2]!;
+    if (id.trim() === '' || rawPath.trim() === '' || rawPath !== rawPath.trim()) return null;
+    return Object.freeze({ severity, id, path: rawPath });
+  }
+  const legacy = /^([^\s:]+)(?: at |: )/u.exec(rest);
+  if (legacy !== null) {
+    return Object.freeze({ severity, id: legacy[1]!, path: null });
+  }
+  return null;
 }
 
 export function renderAcceptanceClaim(receipt: ReviewPublishReceipt, ownerRecord?: string, seat: ReviewRecordSeat = 'gatekeeper'): string {
@@ -328,7 +418,7 @@ export function renderAcceptanceRecord(receipt: ReviewPublishReceipt, claimUrl: 
     'Findings:',
     '',
     // One finding is one bullet line: `parseRecordFindings` (board) reads exactly this shape.
-    ...(receipt.findings.length ? receipt.findings.map((entry) => '- ' + findingSummary(entry).replace(/\s+/gu, ' ')) : ['- none']),
+    ...(receipt.findings.length ? receipt.findings.map((entry) => '- ' + findingSummary(entry, true)) : ['- none']),
     '',
   ].join('\n');
 }
