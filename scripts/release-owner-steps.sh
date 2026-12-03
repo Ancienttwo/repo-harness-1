@@ -24,7 +24,7 @@ export npm_config_userconfig="$NPM_SCRATCH/user-npmrc" npm_config_globalconfig="
 export npm_config_cache="$NPM_SCRATCH/cache" npm_config_logs_dir="$NPM_SCRATCH/logs"
 
 usage() {
-  echo "usage: $0 plan <version> | notes <version> [<sha>] | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version> [<sha>]" >&2
+  echo "usage: $0 plan <version> | notes <version> [<sha>] | guard <version> <sha> | wait <package> <version> | check published <version> | check tagged <version> <sha>" >&2
   exit 2
 }
 
@@ -170,13 +170,25 @@ release_worktree() {
   echo "/tmp/repo-harness-wt-release-$1"
 }
 
+is_published_on_npm() {
+  local spec="$1" version="$2"
+  [[ "$(npm view "$spec" version --registry "$NPM_RELEASE_REGISTRY" 2>/dev/null || true)" == "$version" ]]
+}
+
 # Run right before each npm publish: the checkout must be the approved release commit, unchanged.
+# Before either package is on npm, refuse a saved <sha> that was superseded by a newer same-version amendment.
 guard() {
-  local version="$1" sha="$2" expected
+  local version="$1" sha="$2" expected console_name core_name latest_sha
   expected="$(cd "$(release_worktree "$version")" 2>/dev/null && pwd -P)" || fail "$(release_worktree "$version") does not exist."
   # The publish that follows runs in the caller's directory, so the guard checks that directory and this script's checkout.
   [[ "$CALLER_DIR" == "$expected" && "$(pwd -P)" == "$expected" ]] || fail "the checkout is $CALLER_DIR, not $expected."
   checkout_is_release "$version" "$sha"
+  { read -r console_name; read -r core_name; } < <(package_names "$sha")
+  if ! is_published_on_npm "${console_name}@${version}" "$version" && ! is_published_on_npm "${core_name}@${version}" "$version"; then
+    verify_remote_main_fresh
+    latest_sha="$(release_commit "$version")"
+    [[ "$latest_sha" == "$sha" ]] || fail "saved release commit $sha is superseded by $latest_sha on $REMOTE/main; regenerate the plan with: bash scripts/release-owner-steps.sh plan ${version}"
+  fi
   echo "[release-owner] OK: guard. $expected is the release commit $sha at ${version}."
 }
 
@@ -301,21 +313,12 @@ resolve_expected_release_commit() {
 }
 
 check_tagged() {
-  local version="$1" expected_sha="${2:-}" sha refs tag_commit slug release
-  if [[ -n "$expected_sha" ]]; then
-    sha="$(resolve_expected_release_commit "$version" "$expected_sha")"
-  else
-    sha="$(release_commit "$version")"
-  fi
+  local version="$1" expected_sha="$2" sha refs tag_commit slug release
+  sha="$(resolve_expected_release_commit "$version" "$expected_sha")"
   refs="$(remote_tag_refs "$version")"
   [[ -n "$refs" ]] || fail "tag v${version} is not on $REMOTE."
   tag_commit="$(peeled_tag_commit "$refs")"
-  if [[ "$tag_commit" != "$sha" ]]; then
-    if [[ -n "$expected_sha" ]]; then
-      fail "tag v${version} is at $tag_commit, not at the release commit $sha."
-    fi
-    fail "tag v${version} is at $tag_commit, not at the release commit $sha; pass the saved plan SHA: bash scripts/release-owner-steps.sh check tagged ${version} <sha>."
-  fi
+  [[ "$tag_commit" == "$sha" ]] || fail "tag v${version} is at $tag_commit, not at the release commit $sha."
   slug="$(repository_slug)"
   release="$(gh release view "v${version}" --repo "$slug" --json tagName,isDraft,isPrerelease)" || fail "GitHub Release v${version} is missing."
   [[ "$(json_field tagName <<<"$release")" == "v${version}" ]] || fail "GitHub Release v${version} names another tag."
@@ -341,8 +344,8 @@ case "${1:-}" in
     case "${2:-}" in
       published) [[ $# -eq 3 ]] || usage; check_published "$3" ;;
       tagged)
-        [[ $# -eq 3 || ( $# -eq 4 && -n "$4" ) ]] || usage
-        check_tagged "$3" "${4:-}"
+        [[ $# -eq 4 && -n "$4" ]] || usage
+        check_tagged "$3" "$4"
         ;;
       *) usage ;;
     esac

@@ -195,10 +195,22 @@ function commitChangesVersionChecklist(repoRoot: string, sha: string, parent: st
   return paths.some((path) => path.startsWith('deploy/release-checklists/') && path.endsWith(suffix));
 }
 
+function sideAmendedPendingRelease(repoRoot: string, tip: string, base: string, version: string): boolean {
+  const tipSection = changelogSection(repoRoot, tip, version);
+  const baseSection = changelogSection(repoRoot, base, version);
+  return (tipSection !== null && tipSection !== baseSection) || commitChangesVersionChecklist(repoRoot, tip, base, version);
+}
+
+function mergeBaseSha(repoRoot: string, a: string, b: string): string | null {
+  const res = spawnSync('git', ['merge-base', a, b], { cwd: repoRoot, maxBuffer: MAX_BUFFER });
+  if (res.error) throw new Error(`git merge-base failed: ${res.error.message}`);
+  return res.status === 0 ? res.stdout.toString('utf8').trim() || null : null;
+}
+
 /**
- * Walks `--first-parent` from `HEAD` to resolve the release prep/merge commit (including PR merge trees
- * whose first parent lacks `<version>` and prep-branch merges of `main`) or same-version notes/checklist
- * amendment, while keeping feature branches (rebased, merged, or CI-prospective merges off main) pinned to `main`'s prep commit.
+ * Walks `--first-parent` from `HEAD` to resolve the release prep/merge commit (including PR merge trees,
+ * prep/amendment branch merges of `main`, and same-version notes/checklist amendments), while keeping
+ * feature branches (rebased, merged, or CI-prospective merges off `main`) pinned to `main`'s prep/amendment commit.
  */
 function findPreparedReleaseCommit(repoRoot: string, version: string): string {
   const hasConsoleManifest = gitFileExists(repoRoot, 'HEAD', 'packages/operator-web/package.json');
@@ -209,31 +221,52 @@ function findPreparedReleaseCommit(repoRoot: string, version: string): string {
     const parents = commitParents(repoRoot, cur);
     const firstParent: string | null = parents[0] ?? null;
     const section = changelogSection(repoRoot, cur, version);
+    let integrateMerge = false;
     if (parents.length >= 2 && firstParent !== null) {
       const p1Has = manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
       const otherWithVersion = parents.slice(1).find((parent) => manifestsAtVersion(repoRoot, parent, version, hasConsoleManifest)) ?? null;
       const mainRefs = resolveMainRefsOutsideHead(repoRoot, headSha, cur);
       if (p1Has && otherWithVersion === null) {
         const olderParents = parents.slice(1);
-        if (mainRefs.some((mainRef) => olderParents.every((parent) => isAncestor(repoRoot, parent, mainRef)) && !isAncestor(repoRoot, firstParent, mainRef))) {
-          if (section !== null) return cur;
-          if (fallback === null) fallback = cur;
-          cur = firstParent;
-          continue;
-        }
+        integrateMerge = mainRefs.some((mainRef) => olderParents.every((parent) => isAncestor(repoRoot, parent, mainRef)) && !isAncestor(repoRoot, firstParent, mainRef));
       } else if (!p1Has && otherWithVersion !== null) {
         if (mainRefs.some((mainRef) => isAncestor(repoRoot, otherWithVersion, mainRef))) {
           cur = otherWithVersion;
           continue;
+        }
+      } else if (p1Has && otherWithVersion !== null) {
+        const mergeBase = mergeBaseSha(repoRoot, firstParent, otherWithVersion);
+        if (mergeBase !== null) {
+          const branchSideMergingMain = mainRefs.some((mainRef) => isAncestor(repoRoot, otherWithVersion, mainRef) && !isAncestor(repoRoot, firstParent, mainRef));
+          const ciMergingPrIntoMain = mainRefs.some((mainRef) => isAncestor(repoRoot, firstParent, mainRef) && !isAncestor(repoRoot, otherWithVersion, mainRef));
+          if (branchSideMergingMain) {
+            if (sideAmendedPendingRelease(repoRoot, firstParent, mergeBase, version)) {
+              integrateMerge = true;
+            } else if (sideAmendedPendingRelease(repoRoot, otherWithVersion, mergeBase, version)) {
+              cur = otherWithVersion;
+              continue;
+            }
+          } else if (ciMergingPrIntoMain) {
+            if (sideAmendedPendingRelease(repoRoot, otherWithVersion, mergeBase, version)) {
+              integrateMerge = true;
+            } else {
+              cur = firstParent;
+              continue;
+            }
+          }
         }
       }
     }
     const introducedHere = firstParent === null || !manifestsAtVersion(repoRoot, firstParent, version, hasConsoleManifest);
     const amendedNotesHere = section !== null && (firstParent === null || changelogSection(repoRoot, firstParent, version) !== section);
     const amendedChecklistHere = commitChangesVersionChecklist(repoRoot, cur, firstParent, version);
-    if (introducedHere || amendedNotesHere || amendedChecklistHere) {
+    if (integrateMerge || introducedHere || amendedNotesHere || amendedChecklistHere) {
       if (section !== null) return cur;
       if (fallback === null) fallback = cur;
+    }
+    if (integrateMerge) {
+      cur = firstParent;
+      continue;
     }
     if (introducedHere) break;
     cur = firstParent;

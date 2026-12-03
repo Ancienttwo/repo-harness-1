@@ -395,4 +395,186 @@ describe("released managed values", () => {
       rmSync(outer, { recursive: true, force: true });
     }
   });
+
+  test("handles same-version merge directions for notes and checklist amendments (#3830)", async () => {
+    const repoRoot = tmpWorkspace("released-managed-values-same-ver-merge");
+    const writeFile = (path: string, text: string) => {
+      mkdirSync(join(repoRoot, path, ".."), { recursive: true });
+      writeFileSync(join(repoRoot, path), text);
+    };
+    const baseBashLib = [
+      "pi_factor_factory_gitignore_entries() { printf '%s\\n' .claude/.factor-cache/; }",
+      "pi_default_runtime_block() { printf '%s\\n%s\\n%s\\n' '# BEGIN: x' \"$1\" '# END: x'; }",
+      "pi_ensure_task_sync() {",
+      '  pkg.scripts["check:brain"] = "repo-harness brain check";',
+      "}",
+      "",
+    ].join("\n");
+    const freeBashLib = "pi_install_factor_factory() {\n  return 0\n}\n";
+    const stopHook = { hooks: { Stop: [{ hooks: [{ type: "command", command: "repo-harness-hook Stop --route default" }] }] } };
+    const withEvent = (event: string, route: string, matcher?: string) => ({
+      hooks: {
+        ...stopHook.hooks,
+        [event]: [{ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command: `repo-harness-hook ${event} --route ${route}` }] }],
+      },
+    });
+    const standardPlanSource = readFileSync(join(REPO_ROOT, "src/effects/adoption/standard-plan.ts"), "utf8");
+    const packageScriptsText = (extra?: Record<string, string>) => {
+      const entries = Object.entries({ "check:brain": "repo-harness brain check", ...extra })
+        .map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)},`)
+        .join("\n");
+      return `export const MANAGED_PACKAGE_SCRIPTS: Readonly<Record<string, string>> = {\n${entries}\n};\n`;
+    };
+    try {
+      initGitRepo(repoRoot);
+      writeFile("scripts/lib/project-init-lib.sh", baseBashLib);
+      commitAll(repoRoot, "v0.1.2");
+      expect(run("git", ["tag", "v0.1.2"], repoRoot).status).toBe(0);
+
+      writeFile("scripts/lib/project-init-lib.sh", freeBashLib);
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.4" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.4" }));
+      writeFile("src/effects/adoption/standard-plan.ts", standardPlanSource);
+      writeFile("src/core/adoption/package-scripts.ts", packageScriptsText());
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(stopHook));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.4]\n\n- Base.\n");
+      commitAll(repoRoot, "v0.38.4");
+      expect(run("git", ["tag", "v0.38.4"], repoRoot).status).toBe(0);
+
+      // Untagged 0.38.5 prep lands on main.
+      writeFile("package.json", JSON.stringify({ name: "repo-harness", version: "0.38.5" }));
+      writeFile("packages/operator-web/package.json", JSON.stringify({ name: "repo-harness-operator-web", version: "0.38.5" }));
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5]\n\n- Base prep.\n\n## [0.38.4]\n\n- Base.\n");
+      writeFile("deploy/release-checklists/261203-repo-harness-0.38.5.md", "# 0.38.5\n\n- Base checklist.\n");
+      commitAll(repoRoot, "prep 0.38.5 on main");
+      const prepMain0385 = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
+
+      // (A1) Notes-amendment branch merges main (which added a same-version MANAGED_PACKAGE_SCRIPTS entry): integrated tree wins.
+      expect(run("git", ["checkout", "-b", "amend-notes-merge", prepMain0385], repoRoot).status).toBe(0);
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5]\n\n- Base prep.\n- Amended notes.\n\n## [0.38.4]\n\n- Base.\n");
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(withEvent("SessionStart", "session")));
+      commitAll(repoRoot, "amend 0.38.5 notes on branch");
+
+      expect(run("git", ["checkout", "-b", "amend-checklist-merge", prepMain0385], repoRoot).status).toBe(0);
+      writeFile("deploy/release-checklists/261203-repo-harness-0.38.5.md", "# 0.38.5\n\n- Amended checklist.\n");
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(withEvent("SubagentStop", "subagent")));
+      commitAll(repoRoot, "amend 0.38.5 checklist on branch");
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      writeFile("src/core/adoption/package-scripts.ts", packageScriptsText({ "check:main-same-ver": "rh run main-same-ver" }));
+      commitAll(repoRoot, "main adds same-version managed script");
+      const mainScriptSha = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
+
+      expect(run("git", ["checkout", "amend-notes-merge"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "merge main into notes amendment", "main"], repoRoot).status).toBe(0);
+      const notesMergeValues = await buildReleasedManagedValues(repoRoot);
+      expect(notesMergeValues.packageScripts["check:main-same-ver"]).toContain("rh run main-same-ver");
+      expect(notesMergeValues.hookRenderings.entries).toContainEqual({
+        event: "SessionStart",
+        block: {},
+        hook: { command: "repo-harness-hook SessionStart --route session", type: "command" },
+      });
+
+      // (A2) Checklist-amendment branch merges main: integrated tree wins.
+      expect(run("git", ["checkout", "amend-checklist-merge"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "merge main into checklist amendment", "main"], repoRoot).status).toBe(0);
+      const checklistMergeValues = await buildReleasedManagedValues(repoRoot);
+      expect(checklistMergeValues.packageScripts["check:main-same-ver"]).toContain("rh run main-same-ver");
+      expect(checklistMergeValues.hookRenderings.entries).toContainEqual({
+        event: "SubagentStop",
+        block: {},
+        hook: { command: "repo-harness-hook SubagentStop --route subagent", type: "command" },
+      });
+
+      // (B1) Feature branch off prepMain0385 (adds feature-only codex hook, no notes/checklist amend) merges main after main amended notes: follows main.
+      expect(run("git", ["checkout", "-b", "feat-merges-main-notes", prepMain0385], repoRoot).status).toBe(0);
+      writeFile("assets/hooks/codex.hooks.template.json", JSON.stringify(withEvent("PermissionRequest", "feat-notes", "Bash")));
+      commitAll(repoRoot, "feature branch adds PermissionRequest hook");
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      expect(mainScriptSha.length).toBeGreaterThan(0);
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5]\n\n- Base prep.\n- Main amended notes.\n\n## [0.38.4]\n\n- Base.\n");
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(withEvent("UserPromptSubmit", "main-notes")));
+      commitAll(repoRoot, "main amends 0.38.5 notes");
+      const mainNotesSha = run("git", ["rev-parse", "HEAD"], repoRoot).stdout.trim();
+      const mainNotesRendered = renderReleasedManagedValues(await buildReleasedManagedValues(repoRoot));
+
+      expect(run("git", ["checkout", "feat-merges-main-notes"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "feature merges main notes amendment", "main"], repoRoot).status).toBe(0);
+      const featNotesValues = await buildReleasedManagedValues(repoRoot);
+      expect(featNotesValues.hookRenderings.entries).not.toContainEqual({
+        event: "PermissionRequest",
+        block: { matcher: "Bash" },
+        hook: { command: "repo-harness-hook PermissionRequest --route feat-notes", type: "command" },
+      });
+      expect(featNotesValues.hookRenderings.entries).toContainEqual({
+        event: "UserPromptSubmit",
+        block: {},
+        hook: { command: "repo-harness-hook UserPromptSubmit --route main-notes", type: "command" },
+      });
+      expect(renderReleasedManagedValues(featNotesValues)).toBe(mainNotesRendered);
+
+      // (B2) Feature branch off mainNotesSha adding a non-conflicting feature hook in codex.hooks.template.json merges main after main amended checklist: follows main.
+      expect(run("git", ["checkout", "-b", "feat-merges-main-checklist", mainNotesSha], repoRoot).status).toBe(0);
+      writeFile("assets/hooks/codex.hooks.template.json", JSON.stringify(withEvent("PreCompact", "feat-checklist")));
+      commitAll(repoRoot, "feature branch adds codex PreCompact hook");
+
+      expect(run("git", ["checkout", "main"], repoRoot).status).toBe(0);
+      writeFile("deploy/release-checklists/261203-repo-harness-0.38.5.md", "# 0.38.5\n\n- Main amended checklist.\n");
+      writeFile("assets/hooks/settings.template.json", JSON.stringify(withEvent("Notification", "main-checklist")));
+      commitAll(repoRoot, "main amends 0.38.5 checklist");
+      const mainChecklistRendered = renderReleasedManagedValues(await buildReleasedManagedValues(repoRoot));
+
+      expect(run("git", ["checkout", "feat-merges-main-checklist"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "feature merges main checklist amendment", "main"], repoRoot).status).toBe(0);
+      const featChecklistValues = await buildReleasedManagedValues(repoRoot);
+      expect(featChecklistValues.hookRenderings.entries).not.toContainEqual({
+        event: "PreCompact",
+        block: {},
+        hook: { command: "repo-harness-hook PreCompact --route feat-checklist", type: "command" },
+      });
+      expect(featChecklistValues.hookRenderings.entries).toContainEqual({
+        event: "Notification",
+        block: {},
+        hook: { command: "repo-harness-hook Notification --route main-checklist", type: "command" },
+      });
+      expect(renderReleasedManagedValues(featChecklistValues)).toBe(mainChecklistRendered);
+
+      // Symmetric CI prospective merges (p1 = main, p2 = pr_amendment vs p2 = pr_feature_without_amend).
+      expect(run("git", ["checkout", "-b", "ci-notes-amend-pr", mainNotesSha], repoRoot).status).toBe(0);
+      writeFile("docs/CHANGELOG.md", "# Changelog\n\n## [0.38.5]\n\n- Base prep.\n- Main amended notes.\n- PR amended notes.\n\n## [0.38.4]\n\n- Base.\n");
+      writeFile("assets/hooks/codex.hooks.template.json", JSON.stringify(withEvent("Stop", "pr-amend")));
+      commitAll(repoRoot, "PR amends 0.38.5 notes and codex hook");
+
+      expect(run("git", ["checkout", "--detach", "main"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "ci prospective merge main + notes amend PR", "ci-notes-amend-pr"], repoRoot).status).toBe(0);
+      const ciAmendPrValues = await buildReleasedManagedValues(repoRoot);
+      expect(ciAmendPrValues.hookRenderings.entries).toContainEqual({
+        event: "Stop",
+        block: {},
+        hook: { command: "repo-harness-hook Stop --route pr-amend", type: "command" },
+      });
+      expect(ciAmendPrValues.hookRenderings.entries).toContainEqual({
+        event: "Notification",
+        block: {},
+        hook: { command: "repo-harness-hook Notification --route main-checklist", type: "command" },
+      });
+
+      expect(run("git", ["checkout", "-b", "ci-feature-no-amend", mainNotesSha], repoRoot).status).toBe(0);
+      writeFile("assets/hooks/codex.hooks.template.json", JSON.stringify(withEvent("PreToolUse", "ci-feat", "Bash")));
+      commitAll(repoRoot, "feature PR adds codex hook without notes/checklist amendment");
+
+      expect(run("git", ["checkout", "--detach", "main"], repoRoot).status).toBe(0);
+      expect(run("git", ["merge", "--no-ff", "-m", "ci prospective merge main + unamended feature PR", "ci-feature-no-amend"], repoRoot).status).toBe(0);
+      const ciFeaturePrValues = await buildReleasedManagedValues(repoRoot);
+      expect(ciFeaturePrValues.hookRenderings.entries).not.toContainEqual({
+        event: "PreToolUse",
+        block: { matcher: "Bash" },
+        hook: { command: "repo-harness-hook PreToolUse --route ci-feat", type: "command" },
+      });
+      expect(renderReleasedManagedValues(ciFeaturePrValues)).toBe(mainChecklistRendered);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });

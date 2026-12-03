@@ -282,6 +282,8 @@ describe("Bootstrap Script Contracts", () => {
     const worktree = `/tmp/repo-harness-wt-release-${planVersion}`;
     const otherVersion = `1.4.${process.pid}`;
     const otherWorktree = `/tmp/repo-harness-wt-release-${otherVersion}`;
+    const guardVersion = `1.9.${process.pid}`;
+    const guardWorktree = `/tmp/repo-harness-wt-release-${guardVersion}`;
     try {
       const repo = join(dir, "repo");
       const git = (...args: string[]) => {
@@ -317,7 +319,7 @@ describe("Bootstrap Script Contracts", () => {
       mkdirSync(join(dir, "bin"));
       // The real npm config loader runs with the script's env; it needs no network.
       const realNpm = Bun.which("npm")!;
-      writeFileSync(join(dir, "bin/npm"), `#!/bin/bash\n[[ -f \"$npm_config_userconfig\" && ! -s \"$npm_config_userconfig\" && -f \"$npm_config_globalconfig\" && ! -s \"$npm_config_globalconfig\" && \"$npm_config_globalconfig\" != \"$npm_config_userconfig\" ]] && echo \"$npm_config_userconfig\" >> \"$HOME/npm-config\"\n${realNpm} config get registry >/dev/null && echo loaded >> \"$HOME/npm-loader\"\n[[ \"$NPM_VIEW\" == published ]] && exit 0\n[[ \"$NPM_VIEW\" == third ]] && { n=$(( $(cat \"$HOME/npm-polls\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$HOME/npm-polls\"; (( n >= 3 )) && { echo \"$2\" | sed 's/.*@//'; exit 0; }; }\n[[ \"$NPM_VIEW\" == error ]] && { echo 'npm error code ETIMEDOUT' >&2; exit 1; }\necho 'npm error code E404 not in this registry' >&2\nexit 1\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "bin/npm"), `#!/bin/bash\n[[ -f \"$npm_config_userconfig\" && ! -s \"$npm_config_userconfig\" && -f \"$npm_config_globalconfig\" && ! -s \"$npm_config_globalconfig\" && \"$npm_config_globalconfig\" != \"$npm_config_userconfig\" ]] && echo \"$npm_config_userconfig\" >> \"$HOME/npm-config\"\n${realNpm} config get registry >/dev/null && echo loaded >> \"$HOME/npm-loader\"\n[[ \"$NPM_VIEW\" == published ]] && exit 0\n[[ \"$NPM_VIEW\" == console && \"$2\" == repo-harness-operator-web@* ]] && { echo \"\${2#*@}\"; exit 0; }\n[[ \"$NPM_VIEW\" == third ]] && { n=$(( $(cat \"$HOME/npm-polls\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$HOME/npm-polls\"; (( n >= 3 )) && { echo \"$2\" | sed 's/.*@//'; exit 0; }; }\n[[ \"$NPM_VIEW\" == error ]] && { echo 'npm error code ETIMEDOUT' >&2; exit 1; }\necho 'npm error code E404 not in this registry' >&2\nexit 1\n`, { mode: 0o755 });
       const realGit = Bun.which("git")!;
       writeFileSync(join(dir, "bin/git"), `#!/bin/bash\n[[ -n "$FAIL_TAGS" && "$1 $2" == "ls-remote --tags" ]] && exit 128\n[[ -n "$FAIL_TAG_PARSE" && "$1 $4" == "rev-parse refs/tags/"* ]] && exit 128\nexec ${realGit} "$@"\n`, { mode: 0o755 });
       writeFileSync(join(dir, "bin/gh"), `#!/bin/bash\ncase "$1 $2" in\n  "repo view") echo owner/repo ;;\n  "api repos/owner/repo") echo 42 ;;\n  "release view") case "$RELEASE_STATE" in missing) exit 1 ;; draft) d=true p=false ;; prerelease) d=false p=true ;; *) d=false p=false ;; esac; echo "{\\"tagName\\":\\"$3\\",\\"isDraft\\":$d,\\"isPrerelease\\":$p}" ;;\n  *) exit 1 ;;\nesac\n`, { mode: 0o755 });
@@ -383,13 +385,16 @@ describe("Bootstrap Script Contracts", () => {
       expect(run("notes", "1.0.0").stdout).toBe("\nRelease 1.0.0.\n\n### Upgrade\n\nRun step 1.0.0.\n\n### Changed\n\n- Change.\n");
       expect(run("plan", "1.0.0").stderr).toContain("tag v1.0.0 already exists on origin");
 
-      expect(run("check", "tagged", "1.0.0").stdout).toContain(`[release-owner] OK: step 6. Tag v1.0.0 and its GitHub Release are at ${first}`);
-      const wrongTag = run("check", "tagged", "1.1.0");
+      expect(run("check", "tagged", "1.0.0", first).stdout).toContain(`[release-owner] OK: step 6. Tag v1.0.0 and its GitHub Release are at ${first}`);
+      const missingShaTag = run("check", "tagged", "1.0.0");
+      expect(missingShaTag.status).toBe(2);
+      expect(missingShaTag.stderr).toContain("check tagged <version> <sha>");
+      const wrongTag = run("check", "tagged", "1.1.0", second);
       expect(wrongTag.status).toBe(1);
       expect(wrongTag.stderr).toContain(`tag v1.1.0 is at ${first}, not at the release commit ${second}`);
-      expect(run("check", "tagged", planVersion).stderr).toContain(`tag v${planVersion} is not on origin`);
+      expect(run("check", "tagged", planVersion, third).stderr).toContain(`tag v${planVersion} is not on origin`);
       for (const [state, message] of [["missing", "is missing"], ["draft", "is a draft"], ["prerelease", "is a prerelease"]]) {
-        expect(runIn(repo, ["check", "tagged", "1.0.0"], { RELEASE_STATE: state }).stderr).toContain(`GitHub Release v1.0.0 ${message}`);
+        expect(runIn(repo, ["check", "tagged", "1.0.0", first], { RELEASE_STATE: state }).stderr).toContain(`GitHub Release v1.0.0 ${message}`);
       }
 
       release("1.3.0", false);
@@ -472,9 +477,6 @@ describe("Bootstrap Script Contracts", () => {
       const wrongExplicitTag = run("check", "tagged", "1.8.0", amendedSha);
       expect(wrongExplicitTag.status).toBe(1);
       expect(wrongExplicitTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}`);
-      const wrongDefaultTag = run("check", "tagged", "1.8.0");
-      expect(wrongDefaultTag.status).toBe(1);
-      expect(wrongDefaultTag.stderr).toContain(`tag v1.8.0 is at ${prep180}, not at the release commit ${amendedSha}; pass the saved plan SHA: bash scripts/release-owner-steps.sh check tagged 1.8.0 <sha>.`);
       git("tag", "-fa", "v1.8.0", amendedSha, "-m", "v1.8.0");
       git("push", "-qf", "origin", "v1.8.0");
       writeFileSync(join(repo, "src/after.ts"), "export const after = 1;\n");
@@ -485,7 +487,6 @@ describe("Bootstrap Script Contracts", () => {
       git("push", "-q", "origin", "main");
       git("fetch", "-q", "origin");
       expect(run("check", "tagged", "1.8.0", amendedSha).stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
-      expect(run("check", "tagged", "1.8.0").stdout).toContain(`Tag v1.8.0 and its GitHub Release are at ${amendedSha}`);
       writeFileSync(join(repo, "deploy/release-checklists/261113-repo-harness-1.8.0.md"), "# 1.8.0\n\nPost-tag checklist update.\n");
       git("add", "deploy/release-checklists/261113-repo-harness-1.8.0.md");
       git("commit", "-qm", "post-tag checklist update");
@@ -497,6 +498,23 @@ describe("Bootstrap Script Contracts", () => {
       git("update-ref", "refs/remotes/origin/main", amendedSha);
       expect(run("check", "tagged", "1.8.0", amendedSha).stderr).toContain("Run git fetch origin first");
       git("fetch", "-q", "origin");
+
+      // #3830 P1 superseded-release-plan: guard refuses a superseded saved SHA before either package is on npm,
+      // while allowing resume when the operator web package is already on npm.
+      const prepGuard = release(guardVersion);
+      git("worktree", "add", "-q", "--detach", guardWorktree, prepGuard);
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      expect(runIn(guardWorktree, ["guard", guardVersion, prepGuard]).status).toBe(0);
+      writeFileSync(join(repo, "docs/CHANGELOG.md"), `# Changelog\n\n## [${guardVersion}] - 2026-11-14\n\nAmended guard.\n\n### Upgrade\n\nRun step ${guardVersion}.\n\n### Changed\n\n- Amended.\n`);
+      git("commit", "-qam", "amend guard release notes");
+      const amendedGuard = git("rev-parse", "HEAD");
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      const supersededGuard = runIn(guardWorktree, ["guard", guardVersion, prepGuard]);
+      expect(supersededGuard.status).toBe(1);
+      expect(supersededGuard.stderr).toContain(`saved release commit ${prepGuard} is superseded by ${amendedGuard} on origin/main`);
+      expect(runIn(guardWorktree, ["guard", guardVersion, prepGuard], { NPM_VIEW: "console" }).status).toBe(0);
       // The wait polls npm until it shows the version; one that never shows fails with the package name.
       const waitEnv = { RELEASE_WAIT_INTERVAL: "0", RELEASE_WAIT_POLLS: "5" };
       const shown = runIn(repo, ["wait", "repo-harness-operator-web", "9.9.9"], { ...waitEnv, NPM_VIEW: "third" });
@@ -506,6 +524,7 @@ describe("Bootstrap Script Contracts", () => {
       expect(never.status).toBe(1);
       expect(never.stderr).toContain("npm does not show repo-harness@9.9.9 after 0 s. Run this step again later; do not publish again.");
     } finally {
+      rmSync(guardWorktree, { recursive: true, force: true });
       rmSync(worktree, { recursive: true, force: true });
       rmSync(otherWorktree, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
