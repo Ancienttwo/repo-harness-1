@@ -401,6 +401,14 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD = "" or "correct horse battery staple"')).toBe('PASSWORD = [REDACTED]');
       expect(redactSecretAssignments('PASSWORD = "{}".format("correct horse battery staple")')).toBe('PASSWORD = [REDACTED]');
       expect(redactSecretAssignments('PASSWORD=""#secret')).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='correct horse',battery-staple")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='correct horse',battery-staple # note")).toBe('PASSWORD=[REDACTED] # note');
+      expect(containsSecret("PASSWORD='',battery-staple")).toBe(true);
+      expect(redactSecretAssignments("PASSWORD='',battery-staple")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='correct horse')suffix")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='correct horse']suffix")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='correct horse'}suffix")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='a'),b")).toBe('PASSWORD=[REDACTED]');
       expect(redactSecretAssignments('const PASSWORD\n  = "correct horse battery staple";')).toBe('const PASSWORD\n  = [REDACTED];');
       expect(redactSecretAssignments('const password\n  = "moss!river7";', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('const password\n  = [REDACTED];');
@@ -480,6 +488,7 @@ describe('notify relay', () => {
         'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
         'Use PASSWORD="my secret pass"; TOKEN=\'my #secret pass\'',
         "Escaped PASSWORD='parents\\' house password'",
+        "Suffix PASSWORD='correct horse',shell-suffix-9",
         'Exprs PASSWORD = "%s" % "correct horse battery staple"',
         'Ps PASSWORD = "{0}" -f "ps secret pass"',
         'Py PASSWORD = "" or "py or secret"',
@@ -532,7 +541,7 @@ describe('notify relay', () => {
         longPgUser, 'shortDbPass', 'db.internal.example', 'shortTok9', 'json secret', 'dXNlcjpzZWNyZXQ=', 'yaml secret pass', 'short-bearer',
         'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
         'wrapStar1', 'wrapTriple2', 'wrapStrike3', 'wrapMix4', 'wrapMix5', 'wrapQuote6', 'wrapColon7', 'wrapColon8',
-        "parents\\'", 'house password', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
+        "parents\\'", 'house password', 'shell-suffix-9', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }

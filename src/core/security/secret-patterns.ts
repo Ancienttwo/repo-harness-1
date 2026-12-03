@@ -129,17 +129,22 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number)
 
 /**
  * True only when a closed quoted assignment value terminates at a structural boundary
- * (end of line, structural delimiter `, ; ) ] }`, or whitespace-preceded `#` comment).
- * Any other trailing token or expression on the same line (such as `"" + "secret"`,
- * `"%s" % "secret"`, `"{0}" -f "secret"`, `"" or "secret"`, or `"{}".format("secret")`)
- * fails closed and extends through `scanUnquotedAssignmentEnd`.
+ * (end of line, `;`, a contiguous run of `, ) ] }` followed by end of line / horizontal whitespace / `;`,
+ * or a whitespace-preceded `#` comment). Any other trailing token, shell suffix, or expression on the
+ * same line (such as `'' ,battery-staple`, `'a']b`, `"" + "secret"`, `"%s" % "secret"`, `"{0}" -f "secret"`,
+ * `"" or "secret"`, or `"{}".format("secret")`) fails closed and extends through `scanUnquotedAssignmentEnd`.
  */
 function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number): boolean {
   let next = afterQuote;
   while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
   if (next >= lineEnd) return true;
   const ch = text[next]!;
-  if (ch === ',' || ch === ';' || ch === ')' || ch === ']' || ch === '}') return true;
+  if (ch === ';') return true;
+  if (ch === ',' || ch === ')' || ch === ']' || ch === '}') {
+    let k = next + 1;
+    while (k < lineEnd && (text[k] === ',' || text[k] === ')' || text[k] === ']' || text[k] === '}')) k += 1;
+    return k >= lineEnd || text[k] === ' ' || text[k] === '\t' || text[k] === ';';
+  }
   return ch === '#' && next > afterQuote;
 }
 
