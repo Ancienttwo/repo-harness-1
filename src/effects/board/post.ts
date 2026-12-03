@@ -11,6 +11,7 @@ import { BoardCollectError, readGhJson, readIssueComments, runGhText, type GhInp
 
 export interface AdvisorPlanPostContextV1 {
   readonly open_issues: readonly number[];
+  readonly open_issue_numbers?: readonly number[];
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
   readonly unavailable_scopes?: readonly string[];
@@ -114,8 +115,10 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
         ? { busy: 0, target: 0 }
         : {
           open_issues: context.open_issues,
+          ...(context.open_issue_numbers === undefined ? {} : { open_issue_numbers: context.open_issue_numbers }),
           ...(context.dispatchable_issues === undefined ? {} : { dispatchable_issues: context.dispatchable_issues }),
           ...(context.dispatchable_count === undefined ? {} : { dispatchable_count: context.dispatchable_count }),
+          ...(context.unavailable_scopes === undefined ? {} : { unavailable_scopes: context.unavailable_scopes }),
           busy: context.busy,
           target: context.target,
         }),

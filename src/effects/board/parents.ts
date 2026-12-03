@@ -1,7 +1,11 @@
-import { spawnSync } from 'child_process';
+import { spawnSync } from 'node:child_process';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { BoardHostPortsV1 } from '../../core/board/board';
 import { projectBoardParents, type BoardParentsV1 } from '../../core/board/parents';
 import { decodeOpenIssuesRead, type BoardOpenIssuesReadV1, type BoardOpenIssueSummaryV1 } from '../../core/board/source';
+import { GH_MAX_BUFFER_BYTES } from './collect';
 
 const GH_TIMEOUT_MS = 60_000;
 
@@ -11,7 +15,7 @@ export const OPEN_ISSUES_QUERY = `query($owner: String!, $name: String!, $endCur
     databaseId nameWithOwner
     issues(states: OPEN, first: 100, after: $endCursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
-      nodes { number title body url createdAt updatedAt labels(first: 100) { nodes { name } } subIssuesSummary { total completed } }
+      nodes { number title body url createdAt updatedAt labels(first: 100) { pageInfo { hasNextPage } nodes { name } } subIssuesSummary { total completed } }
     }
   }
 }`;
@@ -46,13 +50,51 @@ function readBoardOpenIssues(input: BoardParentsCollectInput): {
 } {
   const observedAt = (input.now?.() ?? new Date()).toISOString();
   const args = ['api', 'graphql', '--hostname', 'github.com', '--paginate', '--slurp', '-f', `query=${OPEN_ISSUES_QUERY}`, '-F', 'owner={owner}', '-F', 'name={repo}'];
-  const result = input.gh_runner?.(args) ?? spawnSync(process.env.REPO_HARNESS_GH_BIN ?? 'gh', args, {
-    cwd: input.repo_root, env: { ...process.env, GH_HOST: 'github.com' }, encoding: 'utf-8', timeout: GH_TIMEOUT_MS, killSignal: 'SIGKILL',
-  });
-  if (result.status !== 0) throw new BoardParentsError('parents_github_failed', `gh api graphql failed: ${(result.stderr ?? '').trim() || `exit ${result.status}`}`);
+  let status: number | null;
+  let stdoutText: string;
+  let stderrText: string;
+  let errorMessage: string | undefined;
+  if (input.gh_runner !== undefined) {
+    const result = input.gh_runner(args);
+    status = result.status;
+    stdoutText = result.stdout;
+    stderrText = result.stderr ?? '';
+  } else {
+    // Open-issue GraphQL `--slurp` pages include full issue bodies and can exceed Node's 1 MiB default maxBuffer.
+    const tempDir = mkdtempSync(join(tmpdir(), 'rh-parents-'));
+    const outPath = join(tempDir, 'stdout.json');
+    let stdoutFd: number | null = null;
+    try {
+      stdoutFd = openSync(outPath, 'wx', 0o600);
+      const result = spawnSync(process.env.REPO_HARNESS_GH_BIN ?? 'gh', args, {
+        cwd: input.repo_root,
+        env: { ...process.env, GH_HOST: 'github.com' },
+        encoding: 'utf-8',
+        stdio: ['ignore', stdoutFd, 'pipe'],
+        maxBuffer: GH_MAX_BUFFER_BYTES,
+        timeout: GH_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+      });
+      closeSync(stdoutFd);
+      stdoutFd = null;
+      status = result.status;
+      stderrText = typeof result.stderr === 'string' ? result.stderr : '';
+      errorMessage = result.error?.message;
+      stdoutText = status === 0 ? readFileSync(outPath, 'utf-8') : '';
+    } finally {
+      if (stdoutFd !== null) {
+        try { closeSync(stdoutFd); } catch {}
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+  if (status !== 0) {
+    const details = [stderrText.trim(), errorMessage?.trim()].filter((part): part is string => Boolean(part));
+    throw new BoardParentsError('parents_github_failed', `gh api graphql failed: ${details.join('; ') || `exit ${status}`}`);
+  }
   let pages: unknown;
   try {
-    pages = JSON.parse(result.stdout);
+    pages = JSON.parse(stdoutText);
   } catch {
     throw new BoardParentsError('parents_github_failed', 'gh api graphql returned invalid JSON');
   }

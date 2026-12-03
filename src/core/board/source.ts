@@ -303,7 +303,7 @@ export interface BoardOpenIssuesReadV1 {
 
 function normalizeOpenIssueLabels(rawLabels: unknown, label: string): readonly string[] | undefined {
   if (rawLabels === undefined) return undefined;
-  const names = nodes(rawLabels, `${label}.labels`, null).map((entry, index) =>
+  const names = nodes(rawLabels, `${label}.labels`, 'hasNextPage').map((entry, index) =>
     str(obj(entry, `${label}.labels[${index}]`).name, `${label}.labels[${index}].name`));
   return Object.freeze([...new Set(names)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
 }

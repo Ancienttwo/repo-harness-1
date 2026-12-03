@@ -660,6 +660,7 @@ describe('rh board post', () => {
       ...contextFake.ports,
       advisor_plan_context: () => ({
         open_issues: [100, 101],
+        open_issue_numbers: [100, 101, 102],
         dispatchable_issues: [100],
         busy: 1,
         target: 5,
@@ -691,7 +692,16 @@ describe('rh board post', () => {
     const mixedProseCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(mixedProseSubject), '--json'], contextFake.ports);
     expect(mixedProseCli.exitCode).toBe(2);
 
-    // Valid #N dispatch order not yet in projected dispatchable_issues (e.g., seat_limits capped projection) is allowed.
+    // Closed/non-open #110 referenced in Ready to dispatch is rejected even when non-empty #N syntax is used.
+    const nonOpenReady = {
+      ...ADVISOR_PLAN_FIELDS,
+      block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#110 — closed stale issue'] },
+    };
+    const nonOpenCli = await run(['board', 'post', 'advisor-plan', '--target', '3799', '--fields-file', fieldsFile(nonOpenReady), '--json'], contextFake.ports);
+    expect(nonOpenCli.exitCode).toBe(2);
+    expect(JSON.parse(nonOpenCli.stderr).message).toContain('#110');
+
+    // Valid #N dispatch order not yet in projected dispatchable_issues (e.g., seat_limits capped projection) is allowed when open.
     const cappedDispatchOrder = {
       ...ADVISOR_PLAN_FIELDS,
       block: { ...ADVISOR_PLAN_BLOCK, ready_to_dispatch: ['#102 — route:codex'], blocked: ['#100 — file overlap'] },
@@ -862,6 +872,7 @@ describe('rh board post', () => {
     });
     expect(context).toEqual({
       open_issues: [3801, 3850],
+      open_issue_numbers: [3798, 3799, 3801, 3850],
       dispatchable_issues: [3801, 3850],
       busy: 1,
       target: 5,
@@ -900,6 +911,7 @@ describe('rh board post', () => {
     });
     expect(partialContext).toEqual({
       open_issues: [3801],
+      open_issue_numbers: [3801],
       dispatchable_issues: [3801],
       unavailable_scopes: ['parent #3798'],
       busy: 0,
@@ -933,6 +945,7 @@ describe('rh board post', () => {
     });
     expect(targetFailedContext).toEqual({
       open_issues: [3850],
+      open_issue_numbers: [3850],
       dispatchable_issues: [3850],
       unavailable_scopes: ['parent #3799'],
       busy: 0,
@@ -967,6 +980,7 @@ describe('rh board post', () => {
     });
     expect(standaloneFailedContext).toEqual({
       open_issues: [3801, 3850],
+      open_issue_numbers: [3801, 3850],
       dispatchable_issues: [3801],
       unavailable_scopes: ['standalone'],
       busy: 0,

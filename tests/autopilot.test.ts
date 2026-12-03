@@ -2490,9 +2490,43 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     ready_to_dispatch: ['#102 — queued after intake'],
     blocked: ['#101 — file conflict'],
     dispatchable_issues: [101],
+    open_issue_numbers: [101, 102],
     busy: 2,
     target: 5,
   })).toEqual({ ok: true, priority: 'P1' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#110 — closed stale issue'],
+    blocked: [],
+    dispatchable_issues: [101],
+    open_issue_numbers: [101, 102],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'non_open_ready_issue', non_open_issues: [110] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#102, #110]] — bundled unit'],
+    blocked: [],
+    dispatchable_issues: [101],
+    open_issue_numbers: [101, 102],
+    unavailable_scopes: ['parent #3799'],
+    busy: 2,
+    target: 5,
+  })).toMatchObject({
+    ok: false,
+    reason: 'non_open_ready_issue',
+    non_open_issues: [110],
+    unavailable_scopes: ['parent #3799'],
+  });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['none'],
+    blocked: ['#101 — cross-parent file conflict'],
+    open_issues: [101],
+    unavailable_scopes: ['parent #3799'],
+    busy: 2,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P3', unavailable_scopes: ['parent #3799'] });
 
   expect(validateAdvisorPlan({
     ready_to_dispatch: ['#101 — dispatchable', 'wait on review'],

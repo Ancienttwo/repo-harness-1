@@ -322,29 +322,65 @@ export interface AdvisorPlanValidationInput {
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
   readonly open_issues?: readonly number[];
+  readonly open_issue_numbers?: readonly number[];
+  readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
   readonly target: number;
 }
 
 export type AdvisorPlanValidationResult =
-  | { readonly ok: true; readonly priority: 'P1' | 'P3' }
+  | {
+    readonly ok: true;
+    readonly priority: 'P1' | 'P3';
+    readonly unavailable_scopes?: readonly string[];
+  }
   | {
     readonly ok: false;
-    readonly reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons';
+    readonly reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons' | 'non_open_ready_issue';
     readonly detail: string;
     readonly missing_issues?: readonly number[];
+    readonly non_open_issues?: readonly number[];
+    readonly unavailable_scopes?: readonly string[];
   };
 
-/** Reject status-only advisor plans when dispatchable work exists and require a reason for every open issue when free slots stay unused. */
+/** Reject status-only or closed-issue Ready entries in advisor plans and require reasons for unused free capacity. */
 export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorPlanValidationResult {
   const clean = (entries: readonly string[]) => entries.map(entry => entry.trim()).filter(entry => entry !== '' && !EMPTY_ENTRY_PATTERN.test(entry));
+  const unavailableScopes = input.unavailable_scopes === undefined
+    ? []
+    : [...new Set(input.unavailable_scopes.map(scope => scope.trim()).filter(Boolean))];
+  const scopesExtra = unavailableScopes.length > 0 ? { unavailable_scopes: Object.freeze(unavailableScopes) } : {};
+  const scopeNote = unavailableScopes.length > 0
+    ? ` (degraded context; unavailable scopes: ${unavailableScopes.join(', ')})`
+    : '';
+  const fail = (
+    reason: 'status_only_plan_forbidden' | 'missing_open_issue_reasons' | 'non_open_ready_issue',
+    detail: string,
+    extra: { readonly missing_issues?: readonly number[]; readonly non_open_issues?: readonly number[] } = {},
+  ): AdvisorPlanValidationResult => ({
+    ok: false,
+    reason,
+    detail: `${detail}${scopeNote}`,
+    ...extra,
+    ...scopesExtra,
+  });
+
   const ready = clean(input.ready_to_dispatch);
-  if (ready.some(entry => parsePlanEntrySubject(entry).subjects.length === 0)) {
-    return {
-      ok: false,
-      reason: 'status_only_plan_forbidden',
-      detail: 'status-only plan is forbidden; every Ready to dispatch entry must name an explicit #N dispatch unit',
-    };
+  const readyEntries = ready.map(parsePlanEntrySubject);
+  if (readyEntries.some(entry => entry.subjects.length === 0)) {
+    return fail('status_only_plan_forbidden', 'status-only plan is forbidden; every Ready to dispatch entry must name an explicit #N dispatch unit');
+  }
+  if (input.open_issue_numbers !== undefined) {
+    const openSet = new Set(input.open_issue_numbers);
+    const nonOpen = [...new Set(readyEntries.flatMap(entry => entry.subjects).filter(num => !openSet.has(num)))]
+      .sort((left, right) => left - right);
+    if (nonOpen.length > 0) {
+      return fail(
+        'non_open_ready_issue',
+        `Ready to dispatch references non-open or unknown issue(s): ${nonOpen.map(num => `#${num}`).join(', ')}`,
+        { non_open_issues: Object.freeze(nonOpen) },
+      );
+    }
   }
   const explanations = [...clean(input.blocked), ...clean(input.needs_owner ?? [])].map(parsePlanEntrySubject);
   const dispatchableCount = input.dispatchable_count ?? input.dispatchable_issues?.length ?? 0;
@@ -353,11 +389,10 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       && input.dispatchable_issues.length > 0
       && input.dispatchable_issues.every(num => explanations.some(entry => entry.has_reason && entry.subjects.includes(num)));
     if (!allDispatchableExplained) {
-      return {
-        ok: false,
-        reason: 'status_only_plan_forbidden',
-        detail: 'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order or explain every blocked/held unit',
-      };
+      return fail(
+        'status_only_plan_forbidden',
+        'status-only plan is forbidden when dispatchable work exists; Ready to dispatch must carry an explicit dispatch order or explain every blocked/held unit',
+      );
     }
   }
   const free = Math.max(0, input.target - input.busy);
@@ -366,17 +401,17 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
     const missing = open.filter(issueNum =>
       !explanations.some(entry => entry.has_reason && entry.subjects.includes(issueNum)));
     if (missing.length > 0) {
-      return {
-        ok: false,
-        reason: 'missing_open_issue_reasons',
-        detail: `free worker slots (${free}) exist with empty Ready to dispatch; missing why-blocked reason for open issue(s): ${missing.map(num => `#${num}`).join(', ')}`,
-        missing_issues: Object.freeze(missing),
-      };
+      return fail(
+        'missing_open_issue_reasons',
+        `free worker slots (${free}) exist with empty Ready to dispatch; missing why-blocked reason for open issue(s): ${missing.map(num => `#${num}`).join(', ')}`,
+        { missing_issues: Object.freeze(missing) },
+      );
     }
   }
   return {
     ok: true,
     priority: classifyAdvisorPlanPriority({ ready_to_dispatch: ready, busy: input.busy, target: input.target }),
+    ...scopesExtra,
   };
 }
 

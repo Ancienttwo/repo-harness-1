@@ -924,14 +924,21 @@ export async function buildAdvisorPlanPostContext(input: {
   const terminals = terminalsRead.status === 'observed' ? terminalsRead.terminals : [];
   const busy = terminalsRead.status === 'observed' ? busyRepositoryWorkerCount(terminals) : 0;
   const target = state?.target_parallel_workers ?? DEFAULT_AUTOPILOT_TARGET_PARALLEL_WORKERS;
-  const openIssuesRaw = parentsWithRepo.open_issues ?? [];
+  const openIssuesRaw = parentsWithRepo.open_issues;
+  const openIssueNumbers = openIssuesRaw?.map(issue => issue.number);
+  const openIssueList = openIssuesRaw ?? [];
   const parentNumbers = new Set(parentsWithRepo.parents.parents.map(parent => parent.number));
-  const openIssues = openIssuesRaw
+  const openIssues = openIssueList
     .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
     .map(issue => issue.number);
 
   if (quotaAuthority.status !== 'observed') {
-    return { open_issues: openIssues, busy, target };
+    return {
+      open_issues: openIssues,
+      ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
+      busy,
+      target,
+    };
   }
 
   const accountQuotas = seatAccountQuotas(quotaAuthority.report.accounts, seats.routing);
@@ -971,7 +978,7 @@ export async function buildAdvisorPlanPostContext(input: {
     for (const issueNumber of scanStandalone({
       repo_root: input.repo_root,
       repository: parentsWithRepo.parents.repository,
-      open_issues: openIssuesRaw,
+      open_issues: openIssueList,
       terminals,
       seats,
       quota: accountQuotas,
@@ -985,6 +992,7 @@ export async function buildAdvisorPlanPostContext(input: {
   }
   return {
     open_issues: openIssues,
+    ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
     dispatchable_issues: [...dispatchable].sort((left, right) => left - right),
     ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: unavailableScopes }),
     busy,
