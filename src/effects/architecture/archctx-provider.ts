@@ -1712,6 +1712,9 @@ export function indexPackageLocalCodeGraph(checkoutRoot: string, options: Archct
  * the package-local archctx declares.
  */
 export function syncPackageLocalCodeGraph(checkoutRoot: string, options: ArchctxProviderOptions = {}): void {
+  const env = options.env ?? process.env;
+  assertSafeArchctxRepoRoot(checkoutRoot, env, 'CodeGraph sync');
+  assertSafeCodeGraphDestination(checkoutRoot, { env });
   runPackageLocalCodeGraph(checkoutRoot, ['sync', '-q', '.'], options);
 }
 

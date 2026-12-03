@@ -12,6 +12,7 @@ import {
   decodeProjectionPublishWindowState,
   defaultProjectionPublishWindowState,
   evaluateProjectionPublishWindow,
+  parseProjectionPublishRunCompletion,
   recordProjectionPublishWindowSuccess,
   resolveProjectionPublishWindowConfig,
   shouldBypassPublishWindowForFreshness,
@@ -27,11 +28,11 @@ import { isRepoHarnessSourceCheckout } from '../source-checkout';
 import {
   ArchctxClient,
   architectureProjectionRequest,
+  assertSafeCodeGraphDestination,
   bootstrapWorktreeCodeGraph,
   resolveCompatibleNodeRuntime,
   resolvePackageLocalArchctx,
   runArchitectureProjection,
-  syncPackageLocalCodeGraph,
 } from './archctx-provider';
 import { readRenderClockStart } from './architecture-read';
 
@@ -113,9 +114,11 @@ export interface FreshnessGateEvaluation {
   readonly baseSha?: string;
 }
 
+export type WriterPublishOutcome = number | { readonly exitCode: number; readonly stdout: string };
+
 export interface FollowWriterPorts {
-  /** Runs one publication and returns its exit code. */
-  readonly publishOnce: () => Promise<number>;
+  /** Runs one publication and returns its exit code (or exit code + stdout JSON envelope). */
+  readonly publishOnce: () => Promise<WriterPublishOutcome>;
   /** Waits one interval; returns true when the process must stop. */
   readonly wait: () => Promise<boolean>;
   readonly stdout: (line: string) => void;
@@ -181,9 +184,26 @@ function writerProjectionPolicy(): ArchitectureProjectionPolicy {
   };
 }
 
+function isSafeCodeGraphSource(root: string, env: NodeJS.ProcessEnv): boolean {
+  const indexDirectory = join(root, '.codegraph');
+  if (
+    lstatSync(indexDirectory, { throwIfNoEntry: false })?.isDirectory() !== true
+    || lstatSync(join(indexDirectory, 'codegraph.db'), { throwIfNoEntry: false })?.isFile() !== true
+  ) {
+    return false;
+  }
+  try {
+    assertSafeCodeGraphDestination(root, { env });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Evaluate the architecture freshness gate on `origin/main` using the same render-check,
- * clock-start, and `classifyArchitectureFreshness` rules as the daily CI lane.
+ * Evaluate the architecture freshness gate on `origin/main` inside an isolated detached worktree
+ * using the same render-check, clock-start, and `classifyArchitectureFreshness` rules as daily CI,
+ * keeping `repoRoot` and its `.codegraph/.gitignore` read-only.
  */
 export function evaluateRepositoryFreshnessGate(
   repoRoot: string,
@@ -201,37 +221,32 @@ export function evaluateRepositoryFreshnessGate(
       git(repoRoot, ['fetch', '--quiet', WRITER_DEFAULT_REMOTE, WRITER_DEFAULT_BASE]);
     }
     originMainSha = git(repoRoot, ['rev-parse', '--verify', `refs/remotes/${WRITER_DEFAULT_REMOTE}/${WRITER_DEFAULT_BASE}^{commit}`]);
-    const status = new ArchctxClient(repoRoot, ARCHCTX_REQUIRED_VERSION, { env, policy }).data(
-      ['projection', 'publish-status', '--remote', WRITER_DEFAULT_REMOTE, '--base', WRITER_DEFAULT_BASE, '--json'],
-      policy.timeoutMs,
-    ) as ProjectionPublishStatusV1;
-    if (
-      status.lastSuccessfulSha === originMainSha
-      || (status.lastRun?.baseSha === originMainSha && status.lastRun?.result === 'human-action-required')
-    ) {
-      return { wouldFail: false, freshness: 'fresh', reason: 'already_evaluated', baseSha: originMainSha };
+    let status: ProjectionPublishStatusV1 | null = null;
+    try {
+      status = new ArchctxClient(repoRoot, ARCHCTX_REQUIRED_VERSION, { env, policy }).data(
+        ['projection', 'publish-status', '--remote', WRITER_DEFAULT_REMOTE, '--base', WRITER_DEFAULT_BASE, '--json'],
+        policy.timeoutMs,
+      ) as ProjectionPublishStatusV1;
+    } catch {
+      status = null;
     }
 
-    const headSha = git(repoRoot, ['rev-parse', 'HEAD']);
-    const clean = git(repoRoot, ['status', '--porcelain']) === '';
-    const hasRepoCodegraph = existsSync(join(repoRoot, '.codegraph', 'codegraph.db'));
-    const writerHasCodegraph = typeof status.worktreePath === 'string' && existsSync(join(status.worktreePath, '.codegraph', 'codegraph.db'));
-    let checkRoot = repoRoot;
-    if (headSha !== originMainSha || !clean || (!hasRepoCodegraph && writerHasCodegraph)) {
-      tempParent = mkdtempSync(join(tmpdir(), 'rh-writer-freshness-'));
-      tempWorktree = join(tempParent, 'wt');
-      git(repoRoot, ['worktree', 'add', '--detach', '--quiet', tempWorktree, originMainSha]);
-      checkRoot = tempWorktree;
-    }
+    tempParent = mkdtempSync(join(tmpdir(), 'rh-writer-freshness-'));
+    tempWorktree = join(tempParent, 'wt');
+    git(repoRoot, ['worktree', 'add', '--detach', '--quiet', tempWorktree, originMainSha]);
+    const checkRoot = tempWorktree;
 
     if (!existsSync(join(checkRoot, PROJECTION_MANIFEST_PATH)) || !existsSync(join(checkRoot, ARCHCONTEXT_MANIFEST_PATH))) {
       return { wouldFail: true, freshness: 'incomplete', reason: 'manifest_missing', baseSha: originMainSha };
     }
 
-    if (checkRoot === repoRoot) {
-      if (hasRepoCodegraph) syncPackageLocalCodeGraph(checkRoot, { env, policy });
-    } else if (hasRepoCodegraph || writerHasCodegraph) {
-      bootstrapWorktreeCodeGraph(hasRepoCodegraph ? repoRoot : status.worktreePath, checkRoot, { env, policy });
+    const sourceRoot = isSafeCodeGraphSource(repoRoot, env)
+      ? repoRoot
+      : typeof status?.worktreePath === 'string' && isSafeCodeGraphSource(status.worktreePath, env)
+        ? status.worktreePath
+        : null;
+    if (sourceRoot !== null) {
+      bootstrapWorktreeCodeGraph(sourceRoot, checkRoot, { env, policy });
     }
 
     const summary = summarizeArchitectureRender(
@@ -256,7 +271,7 @@ export function evaluateRepositoryFreshnessGate(
     }
     const afterRaw = git(checkRoot, ['rev-list', '--first-parent', '--reverse', `${manifestCommit}..HEAD`]);
     const after = afterRaw === '' ? [] : afterRaw.split('\n').filter(Boolean);
-    const startSha = readRenderClockStart(checkRoot, summary.differingTargets, manifestCommit, after);
+    const startSha = readRenderClockStart(checkRoot, summary.differingTargets, manifestCommit, after, { env, policy });
     const sinceIso = git(checkRoot, ['show', '-s', '--format=%cI', startSha]);
     const since = new Date(sinceIso);
     if (Number.isNaN(since.getTime())) throw new Error(`invalid commit time ${sinceIso}`);
@@ -328,7 +343,7 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
           ports.stdout(JSON.stringify({
             schemaVersion: UPDATE_SCHEMA_VERSION,
             result: 'skipped',
-            reason: freshnessEval.reason === 'already_evaluated' ? 'already_evaluated' : decision.reason,
+            reason: decision.reason,
             freshness: freshnessEval.freshness,
             nextAt: decision.next_at,
             ...(freshnessEval.baseSha !== undefined ? { baseSha: freshnessEval.baseSha } : {}),
@@ -337,9 +352,18 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
         }
       }
       if (shouldPublish) {
-        const exitCode = await ports.publishOnce();
-        if (exitCode === 0) {
-          const nextState = recordProjectionPublishWindowSuccess(windowConfig, windowState, now, publishedSha);
+        const outcome = await ports.publishOnce();
+        const exitCode = typeof outcome === 'number' ? outcome : outcome.exitCode;
+        const completion = typeof outcome === 'number'
+          ? ({ complete: false } as const)
+          : parseProjectionPublishRunCompletion(outcome.stdout);
+        if (exitCode === 0 && completion.complete) {
+          const nextState = recordProjectionPublishWindowSuccess(
+            windowConfig,
+            windowState,
+            now,
+            completion.baseSha ?? publishedSha,
+          );
           if (ports.windowStatePath) {
             writeProjectionPublishWindowState(ports.windowStatePath, nextState);
           } else {
@@ -373,7 +397,7 @@ export async function runArchitectureWriter(repoRoot: string, mode: string, env:
   process.on('SIGTERM', stop);
   try {
     return await followArchitectureWriter(checkoutRoot, git(['rev-parse', 'HEAD']), process.execPath, {
-      publishOnce: () => runArchctx(repoRoot, args, env),
+      publishOnce: () => runArchctxWithStdout(repoRoot, args, env),
       wait: () => (stopped ? Promise.resolve(true) : waitOrStop()),
       stdout: (line) => process.stdout.write(`${line}\n`),
       stderr: (line) => process.stderr.write(`${line}\n`),
@@ -388,17 +412,42 @@ export async function runArchitectureWriter(repoRoot: string, mode: string, env:
 }
 
 async function runArchctx(repoRoot: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  return (await runArchctxProcess(repoRoot, args, env, false)).exitCode;
+}
+
+async function runArchctxWithStdout(repoRoot: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ readonly exitCode: number; readonly stdout: string }> {
+  return runArchctxProcess(repoRoot, args, env, true);
+}
+
+async function runArchctxProcess(
+  repoRoot: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  captureStdout: boolean,
+): Promise<{ readonly exitCode: number; readonly stdout: string }> {
   const provider = resolvePackageLocalArchctx();
   const node = resolveCompatibleNodeRuntime(env);
-  const child = spawn(node, [provider.binaryPath, ...args], { cwd: repoRoot, env, stdio: 'inherit' });
+  const child = spawn(node, [provider.binaryPath, ...args], {
+    cwd: repoRoot,
+    env,
+    stdio: captureStdout ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+  });
+  const chunks: Buffer[] = [];
+  if (captureStdout && child.stdout) {
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      chunks.push(buf);
+      process.stdout.write(buf);
+    });
+  }
   const interrupt = () => child.kill('SIGINT');
   const terminate = () => child.kill('SIGTERM');
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
   try {
-    return await new Promise<number>((resolveExit, reject) => {
+    return await new Promise<{ readonly exitCode: number; readonly stdout: string }>((resolveExit, reject) => {
       child.once('error', reject);
-      child.once('exit', (code) => resolveExit(code ?? 1));
+      child.once('close', (code) => resolveExit({ exitCode: code ?? 1, stdout: Buffer.concat(chunks).toString('utf8') }));
     });
   } finally {
     process.off('SIGINT', interrupt);

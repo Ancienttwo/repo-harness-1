@@ -138,6 +138,8 @@ export const DEFAULT_PROJECTION_PUBLISH_TIME = '02:00' as const;
 export const PROJECTION_PUBLISH_TIME_ENV_KEY = 'REPO_HARNESS_PROJECTION_PUBLISH_TIME' as const;
 export const PROJECTION_PUBLISH_INTERVAL_ENV_KEY = 'REPO_HARNESS_PROJECTION_PUBLISH_INTERVAL' as const;
 export const PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL = 1 as const;
+export const MAX_PROJECTION_PUBLISH_INTERVAL_MS = 365 * 24 * 60 * 60 * 1000;
+const MAX_JS_DATE_MS = 8_640_000_000_000_000;
 
 export type ProjectionPublishWindowConfig =
   | { readonly kind: 'daily_time'; readonly times: readonly string[] }
@@ -212,7 +214,12 @@ export function parseProjectionPublishIntervalMs(raw: string): { readonly interv
   const unit = match[2]!.toLowerCase();
   const unitMs = PUBLISH_INTERVAL_UNIT_MS[unit];
   const intervalMs = unitMs === undefined ? Number.NaN : amount * unitMs;
-  if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(intervalMs) || intervalMs < 1_000) {
+  if (
+    !Number.isSafeInteger(amount)
+    || !Number.isSafeInteger(intervalMs)
+    || intervalMs < 1_000
+    || intervalMs > MAX_PROJECTION_PUBLISH_INTERVAL_MS
+  ) {
     throw new Error(`${PROJECTION_PUBLISH_INTERVAL_ENV_KEY} is out of range: ${JSON.stringify(raw)}`);
   }
   return { intervalMs, spec: `${amount}${unit}` };
@@ -297,6 +304,9 @@ export function evaluateProjectionPublishWindow(
     const lastMs = Date.parse(state.last_published_at);
     if (!Number.isFinite(lastMs)) throw new Error(`invalid last_published_at: ${JSON.stringify(state.last_published_at)}`);
     const nextMs = lastMs + config.intervalMs;
+    if (!Number.isFinite(nextMs) || Math.abs(nextMs) > MAX_JS_DATE_MS) {
+      throw new Error(`projection publish next timestamp is out of Date range: ${String(nextMs)}`);
+    }
     if (now.getTime() >= nextMs) {
       return { due: true, slot: now.toISOString() };
     }
@@ -358,6 +368,48 @@ export function recordProjectionPublishWindowSuccess(
 /** Bypass the publish window whenever the architecture freshness gate would fail (`stale`, `human-action`, or `incomplete`). */
 export function shouldBypassPublishWindowForFreshness(freshness: ArchitectureFreshness): boolean {
   return freshness !== 'fresh' && freshness !== 'lag';
+}
+
+export type ProjectionPublishRunCompletion =
+  | {
+      readonly complete: true;
+      readonly result: 'up-to-date' | 'already-processed' | 'published';
+      readonly baseSha: string | null;
+    }
+  | { readonly complete: false };
+
+/**
+ * Validate `archctx projection publish --json` stdout (`archcontext.envelope/v1` wrapping `ProjectionPublishRunV1`).
+ * Only complete runs (`ok === true`, `data.error === null`, and `up-to-date`, `already-processed`, or `published`
+ * with `projectionStatus === 'applied'`) advance the publish window slot.
+ */
+export function parseProjectionPublishRunCompletion(stdout: string): ProjectionPublishRunCompletion {
+  const trimmed = typeof stdout === 'string' ? stdout.trim() : '';
+  if (!trimmed) return { complete: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { complete: false };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { complete: false };
+  const envelope = parsed as Record<string, unknown>;
+  if (envelope.schemaVersion !== undefined && envelope.schemaVersion !== 'archcontext.envelope/v1') {
+    return { complete: false };
+  }
+  if (envelope.ok !== true || typeof envelope.data !== 'object' || envelope.data === null || Array.isArray(envelope.data)) {
+    return { complete: false };
+  }
+  const data = envelope.data as Record<string, unknown>;
+  if (data.error !== null) return { complete: false };
+  const result = data.result;
+  const isComplete = result === 'up-to-date'
+    || result === 'already-processed'
+    || (result === 'published' && data.projectionStatus === 'applied');
+  if (!isComplete) return { complete: false };
+  const rawBaseSha = data.baseSha;
+  const baseSha = typeof rawBaseSha === 'string' && PUBLISH_SHA_PATTERN.test(rawBaseSha) ? rawBaseSha : null;
+  return { complete: true, result, baseSha };
 }
 
 /** docs drift has no published JSON schema. Validate the fields this reader consumes. */

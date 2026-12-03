@@ -98,9 +98,13 @@ the wait follows publishes that exited 0: run the same step again later; do not
 publish again. The settle above is the other case.
 
 `bash scripts/release-owner-steps.sh plan <version>` runs preflight and guard
-checks for `<version>`, invokes `rh arch projection publish once` when the
-release commit carries `.archcontext/manifest.yaml`, and prints the release
-commit, this command list and the host post-release steps. Release prep already records the
+checks for `<version>`, prints the release commit, this command list and the host
+post-release steps, and then invokes `rh arch projection publish once` when the
+release commit carries `.archcontext/manifest.yaml` (using `ARCHCONTEXT_STATE_DIR`,
+defaulting to `${XDG_STATE_HOME:-$HOME/.local/state}/repo-harness/archcontext-writer`).
+In `bash scripts/release-owner-steps.sh run <version>`, owner confirmation runs
+before the release worktree setup and projection flush so declining performs no
+Git or GitHub writes. Release prep already records the
 new version's values from the prepared release commit into
 `assets/released-managed-values.v1.json` (and `scripts/check-released-managed-values.ts`
 checks only `git tag --merged HEAD` plus the prepared release commit reachable

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The release steps (#2006, #2641, #3821, #3826). The life cycle stops at the merged release PR. `plan` runs preflight,
-# triggers `arch projection publish once` when the release commit carries an ArchContext model, and prints the command list;
-# `notes`, `guard`, `wait` and `check` only read git, npm and GitHub; `run` prints the bound plan, asks for one owner
-# confirmation, and executes steps 1-6 in order from the release worktree.
+# The release steps (#2006, #2641, #3821, #3826). The life cycle stops at the merged release PR. `plan` runs read-only
+# preflight, prints the command list, and then triggers `arch projection publish once` when the release commit carries
+# an ArchContext model; `notes`, `guard`, `wait` and `check` only read git, npm and GitHub; `run` prints the bound plan,
+# asks for one owner confirmation first, and then executes steps 1-6 (including the projection flush) from the release worktree.
 
 CALLER_DIR="$(pwd -P)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -270,37 +270,160 @@ preflight() {
   echo "$sha"
 }
 
-publish_release_projection() {
-  local sha="$1" out status=0 result
-  git cat-file -e "$sha:.archcontext/manifest.yaml" 2>/dev/null || return 0
-  if [[ -f "$ROOT/src/cli/index.ts" ]]; then
-    out="$(bun "$ROOT/src/cli/index.ts" arch projection publish once)" || status=$?
-  elif command -v rh >/dev/null 2>&1; then
-    out="$(rh arch projection publish once)" || status=$?
-  else
-    fail "neither $ROOT/src/cli/index.ts nor rh on PATH is available to run arch projection publish once."
+resolve_release_writer_state_dir() {
+  if [[ -n "${ARCHCONTEXT_STATE_DIR:-}" ]]; then
+    [[ "${ARCHCONTEXT_STATE_DIR}" == /* ]] || fail "ARCHCONTEXT_STATE_DIR must be an explicit absolute path: ${ARCHCONTEXT_STATE_DIR}"
+    printf '%s' "${ARCHCONTEXT_STATE_DIR}"
+    return 0
   fi
-  if [[ "$status" -ne 0 ]]; then
-    fail "arch projection publish once failed for release commit $sha (exit $status)."
+  local base="${XDG_STATE_HOME:-}"
+  if [[ -z "$base" ]]; then
+    [[ -n "${HOME:-}" ]] || fail "HOME or ARCHCONTEXT_STATE_DIR must be set to locate the projection writer state directory."
+    base="${HOME}/.local/state"
   fi
-  result="$(json_field data.result <<<"$out" 2>/dev/null || true)"
-  case "$result" in
-    published|up-to-date|already-processed)
-      echo "[release-owner] OK: projection publish once ($result) for $sha." >&2
-      ;;
-    *)
-      fail "arch projection publish once returned unexpected result ${result:-unknown} for release commit $sha."
-      ;;
-  esac
+  [[ "$base" == /* ]] || fail "XDG_STATE_HOME must be an absolute path: ${base}"
+  printf '%s/repo-harness/archcontext-writer' "$base"
 }
 
-plan() {
+find_release_codegraph_bin() {
+  local cli_root="$1"
+  if [[ -x "$cli_root/node_modules/.bin/codegraph" ]]; then
+    printf '%s' "$cli_root/node_modules/.bin/codegraph"
+    return 0
+  fi
+  command -v codegraph 2>/dev/null || return 1
+}
+
+inspect_publish_once_result() {
+  local exit_status="$1" stdout_file="$2" stderr_file="$3"
+  bun -e '
+    const fs = require("fs");
+    const status = Number(process.argv[1]);
+    const stdout = fs.readFileSync(process.argv[2], "utf8").trim();
+    const stderr = fs.readFileSync(process.argv[3], "utf8");
+    const combined = `${stdout}\n${stderr}`;
+    let envObj = null;
+    if (stdout) {
+      try { envObj = JSON.parse(stdout); } catch {}
+    }
+    const ok = envObj?.ok === true;
+    const data = envObj && typeof envObj.data === "object" && envObj.data !== null && !Array.isArray(envObj.data) ? envObj.data : null;
+    const result = typeof data?.result === "string" ? data.result : "";
+    const projStatus = typeof data?.projectionStatus === "string" ? data.projectionStatus : "";
+    const baseSha = typeof data?.baseSha === "string" ? data.baseSha : "";
+    const errCode = typeof data?.error?.code === "string" ? data.error.code : "";
+    const hasNoError = data !== null && data.error === null;
+    const complete = status === 0 && ok && hasNoError && (
+      result === "up-to-date"
+      || result === "already-processed"
+      || (result === "published" && projStatus === "applied")
+    );
+    const needsCodegraph = (
+      (status === 0 && ok && result === "published" && projStatus === "applied-partial")
+      || (status !== 0 && /AC_CODE_FACTS_UNAVAILABLE|AC_CODE_FACTS_NOT_READY|codegraph init/i.test(combined))
+    );
+    const summary = complete
+      ? "ok"
+      : status !== 0
+        ? `exit ${status}${errCode ? ` (${errCode})` : ""}`
+        : !ok || data === null
+          ? "invalid or failed JSON envelope"
+          : data.error !== null
+            ? `error=${errCode || "non-null"}`
+            : result === "published"
+              ? `published with projectionStatus=${projStatus || "null"}`
+              : `result=${result || "unknown"}`;
+    console.log(JSON.stringify({ complete, needsCodegraph, result, baseSha, summary }));
+  ' "$exit_status" "$stdout_file" "$stderr_file"
+}
+
+resolve_writer_worktree_needing_codegraph() {
+  local state_dir="$1" status_file="$2"
+  bun -e '
+    const fs = require("fs");
+    const path = require("path");
+    const stateDir = process.argv[1];
+    const raw = fs.readFileSync(process.argv[2], "utf8").trim();
+    if (!raw) process.exit(1);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { process.exit(1); }
+    const wt = parsed?.data?.worktreePath;
+    if (typeof wt !== "string" || !wt) process.exit(1);
+    let stateReal, wtReal;
+    try {
+      stateReal = fs.realpathSync(stateDir);
+      wtReal = fs.realpathSync(wt);
+    } catch {
+      process.exit(1);
+    }
+    const rel = path.relative(stateReal, wtReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) process.exit(1);
+    if (!fs.statSync(wtReal).isDirectory()) process.exit(1);
+    if (fs.existsSync(path.join(wtReal, ".codegraph", "codegraph.db"))) process.exit(1);
+    console.log(wtReal);
+  ' "$state_dir" "$status_file"
+}
+
+publish_release_projection() {
+  local sha="$1" cli_root="${2:-$ROOT}" state_dir out_file err_file status_file inspection codegraph_bin wt_real
+  local status=0 complete needs_cg result base_sha summary
+  local -a cli_cmd
+
+  git cat-file -e "$sha:.archcontext/manifest.yaml" 2>/dev/null || return 0
+
+  state_dir="$(resolve_release_writer_state_dir)"
+  mkdir -p "$state_dir"
+
+  if [[ -f "$cli_root/src/cli/index.ts" && -e "$cli_root/node_modules/archctx" ]]; then
+    cli_cmd=(bun "$cli_root/src/cli/index.ts")
+  elif command -v rh >/dev/null 2>&1; then
+    cli_cmd=(rh)
+  else
+    fail "neither pinned dependencies under $cli_root/node_modules/archctx nor rh on PATH is available to run arch projection publish once; run bun install --frozen-lockfile or install repo-harness globally."
+  fi
+
+  out_file="$NPM_SCRATCH/publish-once.out"
+  err_file="$NPM_SCRATCH/publish-once.err"
+  status_file="$NPM_SCRATCH/publish-status.out"
+
+  status=0
+  ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once >"$out_file" 2>"$err_file" || status=$?
+  cat "$err_file" >&2
+  inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file")"
+  needs_cg="$(json_field needsCodegraph <<<"$inspection")"
+
+  if [[ "$needs_cg" == "true" ]]; then
+    if codegraph_bin="$(find_release_codegraph_bin "$cli_root")"; then
+      ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish status >"$status_file" 2>/dev/null || : >"$status_file"
+      if wt_real="$(resolve_writer_worktree_needing_codegraph "$state_dir" "$status_file" 2>/dev/null)"; then
+        echo "[release-owner] step: initialize CodeGraph in writer worktree $wt_real" >&2
+        if "$codegraph_bin" init -y "$wt_real" >&2; then
+          status=0
+          ARCHCONTEXT_STATE_DIR="$state_dir" "${cli_cmd[@]}" arch projection publish once >"$out_file" 2>"$err_file" || status=$?
+          cat "$err_file" >&2
+          inspection="$(inspect_publish_once_result "$status" "$out_file" "$err_file")"
+        fi
+      fi
+    fi
+  fi
+
+  complete="$(json_field complete <<<"$inspection")"
+  result="$(json_field result <<<"$inspection")"
+  base_sha="$(json_field baseSha <<<"$inspection")"
+  summary="$(json_field summary <<<"$inspection")"
+
+  if [[ "$complete" != "true" ]]; then
+    fail "arch projection publish once did not complete cleanly for release commit $sha: ${summary:-unknown}."
+  fi
+  echo "[release-owner] OK: projection publish once ($result) for base ${base_sha:-$sha} (release $sha)." >&2
+}
+
+plan_render() {
   local version="$1" sha slug repository_id console_name core_name upgrade worktree
   sha="$(preflight "$version")"
   { read -r console_name; read -r core_name; } < <(package_names "$sha")
   slug="$(repository_slug)"
   repository_id="$(gh api "repos/$slug" --jq .id)" || fail "gh api repos/$slug failed."
-  publish_release_projection "$sha"
   upgrade="$(release_notes "$version" "$sha" | awk '/^### Upgrade/ { found = 1; next } /^### / { found = 0 } found { print }')"
   worktree="$(release_worktree "$version")"
   PLAN_SHA="$sha"
@@ -440,7 +563,7 @@ run_release() {
   PLAN_SLUG=""
   PLAN_WORKTREE=""
 
-  plan "$version"
+  plan_render "$version"
   sha="$PLAN_SHA"
   console_name="$PLAN_CONSOLE_NAME"
   core_name="$PLAN_CORE_NAME"
@@ -455,6 +578,7 @@ run_release() {
   cd "$worktree"
 
   run_step "bun install --frozen-lockfile" bun install --frozen-lockfile
+  run_step "flush architecture projection" publish_release_projection "$sha" "$worktree"
   run_step "bun run check:release" bun run check:release
 
   run_step "guard before ${console_name} publish" bash scripts/release-owner-steps.sh guard "$version" "$sha"
@@ -479,7 +603,11 @@ run_release() {
 }
 
 case "${1:-}" in
-  plan) [[ $# -eq 2 ]] || usage; plan "$2" ;;
+  plan)
+    [[ $# -eq 2 ]] || usage
+    plan_render "$2"
+    publish_release_projection "$PLAN_SHA" "$ROOT"
+    ;;
   run) [[ $# -eq 2 ]] || usage; run_release "$2" ;;
   notes)
     [[ $# -eq 2 || ( $# -eq 3 && -n "$3" ) ]] || usage

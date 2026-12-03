@@ -27,6 +27,7 @@ import {
   ARCHCTX_REQUIRED_VERSION,
   ArchctxClientError,
   DEFAULT_PROJECTION_PUBLISH_TIME,
+  MAX_PROJECTION_PUBLISH_INTERVAL_MS,
   PROJECTION_PUBLISH_INTERVAL_ENV_KEY,
   PROJECTION_PUBLISH_TIME_ENV_KEY,
   classifyArchitectureFreshness,
@@ -36,6 +37,7 @@ import {
   evaluateProjectionPublishWindow,
   firstRenderChangeCommit,
   parseProjectionPublishIntervalMs,
+  parseProjectionPublishRunCompletion,
   parseProjectionPublishTimes,
   recordProjectionPublishWindowSuccess,
   resolveProjectionPublishWindowConfig,
@@ -60,6 +62,7 @@ import {
   readArchitectureDocsAnchors,
   runArchitectureProjection,
   sanitizeGitDiscoveryEnv,
+  syncPackageLocalCodeGraph,
   usesArchctxLocalStore,
 } from '../src/effects/architecture/archctx-provider';
 import { architectureModelReady, readArchitectureNativeContext, readArchitectureHandEdits } from '../src/effects/architecture/architecture-read';
@@ -74,6 +77,7 @@ import { applyArchitectureProjection } from '../src/effects/architecture/project
 import {
   WRITER_RESTART_EXIT_CODE,
   architectureWriterArgs,
+  evaluateRepositoryFreshnessGate,
   followArchitectureWriter,
   projectionPublishWindowStatePath,
   readProjectionPublishWindowState,
@@ -2077,6 +2081,15 @@ describe('rolling projection publish window', () => {
     expect(() => parseProjectionPublishTimes('24:00')).toThrow('HH:MM');
     expect(() => parseProjectionPublishTimes('02:00,02:00')).toThrow('distinct');
     expect(() => parseProjectionPublishIntervalMs('0h')).toThrow('positive duration');
+    expect(MAX_PROJECTION_PUBLISH_INTERVAL_MS).toBe(365 * 24 * 60 * 60 * 1000);
+    expect(parseProjectionPublishIntervalMs('365d')).toEqual({ intervalMs: MAX_PROJECTION_PUBLISH_INTERVAL_MS, spec: '365d' });
+    expect(() => parseProjectionPublishIntervalMs('100000000d')).toThrow('out of range');
+    expect(() => parseProjectionPublishIntervalMs('366d')).toThrow('out of range');
+    expect(() => evaluateProjectionPublishWindow(
+      { kind: 'interval', intervalMs: 8_640_000_000_000_000, spec: 'huge' },
+      { protocol: 1, last_published_slot: null, last_published_at: '2026-12-03T02:00:00.000Z', last_published_sha: null },
+      new Date('2026-12-04T02:00:00.000Z'),
+    )).toThrow('out of Date range');
     expect(() => resolveProjectionPublishWindowConfig({
       [PROJECTION_PUBLISH_TIME_ENV_KEY]: '02:00',
       [PROJECTION_PUBLISH_INTERVAL_ENV_KEY]: '24h',
@@ -2155,14 +2168,27 @@ describe('rolling projection publish window', () => {
     const outputs: Array<Record<string, unknown>> = [];
     let publishCount = 0;
 
-    // Commit 1 at 02:05 local time: due -> publishes once and records slot.
+    const publishEnvelope = (data: Record<string, unknown>, ok = true) => JSON.stringify({
+      schemaVersion: 'archcontext.envelope/v1',
+      ok,
+      requestId: 'projection.publish',
+      data,
+    });
+
+    // Commit 1 at 02:05 local time: due -> publishes once and records slot only after validated completion.
     let now = new Date(2026, 11, 3, 2, 5, 0);
     const firstExit = await followArchitectureWriter(checkout, head, process.execPath, {
       windowConfig,
       windowStatePath,
       now: () => now,
       checkFreshness: () => ({ wouldFail: false, freshness: 'fresh', baseSha: head }),
-      publishOnce: async () => { publishCount += 1; return 0; },
+      publishOnce: async () => {
+        publishCount += 1;
+        return {
+          exitCode: 0,
+          stdout: publishEnvelope({ result: 'published', projectionStatus: 'applied', error: null, baseSha: head }),
+        };
+      },
       wait: async () => true,
       stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
       stderr: () => {},
@@ -2188,7 +2214,7 @@ describe('rolling projection publish window', () => {
         windowStatePath,
         now: () => now,
         checkFreshness: () => ({ wouldFail: false, freshness, baseSha: head }),
-        publishOnce: async () => { publishCount += 1; return 0; },
+        publishOnce: async () => { publishCount += 1; return { exitCode: 0, stdout: publishEnvelope({ result: 'up-to-date', projectionStatus: null, error: null, baseSha: head }) }; },
         wait: async () => true,
         stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
         stderr: () => {},
@@ -2218,7 +2244,10 @@ describe('rolling projection publish window', () => {
       windowStatePath,
       now: () => now,
       checkFreshness: () => ({ wouldFail: true, freshness: 'stale', baseSha: head }),
-      publishOnce: async () => { publishCount += 1; return 0; },
+      publishOnce: async () => {
+        publishCount += 1;
+        return { exitCode: 0, stdout: publishEnvelope({ result: 'published', projectionStatus: 'applied', error: null, baseSha: head }) };
+      },
       wait: async () => true,
       stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
       stderr: () => {},
@@ -2226,6 +2255,263 @@ describe('rolling projection publish window', () => {
     expect(bypassExit).toBe(0);
     expect(publishCount).toBe(2);
     expect(readProjectionPublishWindowState(windowStatePath).last_published_sha).toBe(head);
+  });
+
+  test('followArchitectureWriter does not consume window slot on busy, human-action-required, applied-partial, or invalid outputs', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'rh-follow-incomplete-'));
+    roots.push(root);
+    const origin = join(root, 'origin.git');
+    const upstream = join(root, 'upstream');
+    const checkout = join(root, 'checkout');
+    const stateDir = join(root, 'state');
+    const git = (cwd: string | undefined, args: string[]) => execFileSync(
+      'git',
+      cwd ? ['-C', cwd, ...args] : args,
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+
+    git(undefined, ['init', '--bare', origin]);
+    git(undefined, ['clone', '--quiet', origin, upstream]);
+    git(upstream, ['checkout', '-b', 'main']);
+    git(upstream, ['config', 'user.email', 'test@example.com']);
+    git(upstream, ['config', 'user.name', 'Test']);
+    writeFileSync(join(upstream, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(upstream, 'src.ts'), 'export const v = 1;\n');
+    git(upstream, ['add', '.gitignore', 'src.ts']);
+    git(upstream, ['commit', '-m', 'init']);
+    git(upstream, ['push', '-u', 'origin', 'main']);
+    git(origin, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+
+    git(undefined, ['clone', '--quiet', '--branch', 'main', origin, checkout]);
+    const head = git(checkout, ['rev-parse', 'HEAD']);
+    mkdirSync(join(checkout, 'node_modules'), { recursive: true });
+    writeFileSync(join(checkout, 'node_modules', '.repo-harness-writer-install'), `${head}\n`);
+
+    const envJson = (data: Record<string, unknown>, ok = true) => JSON.stringify({ schemaVersion: 'archcontext.envelope/v1', ok, data });
+    expect(parseProjectionPublishRunCompletion(envJson({ result: 'up-to-date', projectionStatus: null, error: null, baseSha: head }))).toEqual({
+      complete: true,
+      result: 'up-to-date',
+      baseSha: head,
+    });
+    expect(parseProjectionPublishRunCompletion(envJson({ result: 'already-processed', projectionStatus: null, error: null, baseSha: head }))).toEqual({
+      complete: true,
+      result: 'already-processed',
+      baseSha: head,
+    });
+    expect(parseProjectionPublishRunCompletion(envJson({ result: 'published', projectionStatus: 'applied', error: null, baseSha: head }))).toEqual({
+      complete: true,
+      result: 'published',
+      baseSha: head,
+    });
+    for (const incompleteStdout of [
+      envJson({ result: 'busy', projectionStatus: null, error: null, baseSha: null }),
+      envJson({ result: 'human-action-required', projectionStatus: null, error: null, baseSha: head }),
+      envJson({ result: 'published', projectionStatus: 'applied-partial', error: null, baseSha: head }),
+      envJson({ result: 'failed', projectionStatus: null, error: { code: 'AC_FAILED', message: 'fail' }, baseSha: head }, false),
+      'not-json',
+    ]) {
+      expect(parseProjectionPublishRunCompletion(incompleteStdout)).toEqual({ complete: false });
+    }
+
+    const windowStatePath = projectionPublishWindowStatePath(stateDir, checkout);
+    const windowConfig = resolveProjectionPublishWindowConfig({});
+    const now = new Date(2026, 11, 3, 2, 10, 0);
+
+    for (const incomplete of [
+      { exitCode: 0, stdout: envJson({ result: 'busy', projectionStatus: null, error: null, baseSha: null }) },
+      { exitCode: 0, stdout: envJson({ result: 'human-action-required', projectionStatus: null, error: null, baseSha: head }) },
+      { exitCode: 0, stdout: envJson({ result: 'published', projectionStatus: 'applied-partial', error: null, baseSha: head }) },
+    ]) {
+      await expect(followArchitectureWriter(checkout, head, process.execPath, {
+        windowConfig,
+        windowStatePath,
+        now: () => now,
+        publishOnce: async () => incomplete,
+        wait: async () => true,
+        stdout: () => {},
+        stderr: () => {},
+      })).resolves.toBe(0);
+      expect(existsSync(windowStatePath)).toBe(false);
+    }
+
+    await expect(followArchitectureWriter(checkout, head, process.execPath, {
+      windowConfig,
+      windowStatePath,
+      now: () => now,
+      publishOnce: async () => ({
+        exitCode: 0,
+        stdout: envJson({ result: 'published', projectionStatus: 'applied', error: null, baseSha: head }),
+      }),
+      wait: async () => true,
+      stdout: () => {},
+      stderr: () => {},
+    })).resolves.toBe(0);
+    expect(readProjectionPublishWindowState(windowStatePath)).toMatchObject({
+      last_published_slot: '2026-12-03@02:00',
+      last_published_sha: head,
+    });
+  });
+
+  test('evaluateRepositoryFreshnessGate bypasses stale lastSuccessfulSha and keeps repoRoot .codegraph/.gitignore read-only', () => {
+    if (process.platform === 'win32') return;
+    const root = mkdtempSync(join(tmpdir(), 'rh-freshness-gate-'));
+    roots.push(root);
+    const remote = join(root, 'origin.git');
+    const repo = join(root, 'repo');
+    const stateDir = join(root, 'state');
+    const git = (cwd: string | undefined, args: string[], env?: NodeJS.ProcessEnv) => execFileSync(
+      'git',
+      cwd ? ['-C', cwd, ...args] : args,
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...(env ? { env } : {}) },
+    ).trim();
+
+    git(undefined, ['init', '--bare', remote]);
+    git(undefined, ['clone', '--quiet', remote, repo]);
+    git(repo, ['checkout', '-b', 'main']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    git(repo, ['config', 'user.name', 'Test']);
+
+    const legacyGitignore = '# CodeGraph data files\n*.db\n# custom keep rule\n';
+    mkdirSync(join(repo, '.archcontext', 'model', 'nodes'), { recursive: true });
+    mkdirSync(join(repo, '.ai', 'harness'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'architecture'), { recursive: true });
+    mkdirSync(join(repo, '.codegraph'), { recursive: true });
+    writeFileSync(join(repo, '.ai', 'harness', 'policy.json'), `${JSON.stringify({
+      context: { capability_source: 'archcontext' },
+      architecture: { projection_provider: 'archctx', projection_apply: 'manual', projection_version: ARCHCTX_REQUIRED_VERSION, projection_timeout_ms: 120_000 },
+    })}\n`);
+    writeFileSync(join(repo, 'package.json'), `${JSON.stringify({ name: 'freshness-test', version: '1.0.0', dependencies: { archctx: ARCHCTX_REQUIRED_VERSION } })}\n`);
+    writeFileSync(join(repo, '.archcontext', 'manifest.yaml'), 'schemaVersion: archcontext.manifest/v1\n');
+    copyFileSync(join(PACKAGE_ROOT, 'node_modules', 'archctx-contracts', 'fixtures', 'valid', 'projection-manifest.json'), join(repo, 'docs', 'architecture', '.projection-manifest.json'));
+    writeFileSync(join(repo, 'docs', 'architecture', 'index.md'), 'old\n');
+    writeFileSync(join(repo, '.codegraph', '.gitignore'), legacyGitignore);
+    writeFileSync(join(repo, 'src.ts'), 'export const a = 1;\n');
+    const oldCommitEnv = { ...process.env, GIT_AUTHOR_DATE: '2026-12-03T06:00:00Z', GIT_COMMITTER_DATE: '2026-12-03T06:00:00Z' };
+    git(repo, ['add', '.'], oldCommitEnv);
+    git(repo, ['commit', '-m', 'manifest baseline'], oldCommitEnv);
+
+    writeFileSync(join(repo, 'src.ts'), 'export const a = 2;\n');
+    git(repo, ['add', 'src.ts'], oldCommitEnv);
+    git(repo, ['commit', '-m', 'change after manifest'], oldCommitEnv);
+    git(repo, ['push', '-u', 'origin', 'main']);
+    git(remote, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    const head = git(repo, ['rev-parse', 'HEAD']);
+
+    // Even with a dummy codegraph.db + legacy .gitignore on repoRoot, syncPackageLocalCodeGraph rejects in-place sync.
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), 'SQLite format 3\0'.padEnd(128, '\0'));
+    expect(() => syncPackageLocalCodeGraph(repo, { env: { ...process.env, ARCHCONTEXT_STATE_DIR: stateDir } })).toThrow('stale-default pattern');
+    expect(readFileSync(join(repo, '.codegraph', '.gitignore'), 'utf8')).toBe(legacyGitignore);
+
+    const symlinkRepo = join(root, 'symlink-repo');
+    const externalCodegraph = join(root, 'external-codegraph');
+    mkdirSync(symlinkRepo, { recursive: true });
+    mkdirSync(externalCodegraph, { recursive: true });
+    git(symlinkRepo, ['init', '-q']);
+    symlinkSync(externalCodegraph, join(symlinkRepo, '.codegraph'));
+    expect(() => syncPackageLocalCodeGraph(symlinkRepo, { env: { ...process.env, ARCHCONTEXT_STATE_DIR: stateDir } })).toThrow('regular directory, not a symlink');
+
+    const handlerJs = join(root, 'fake-archctx-handler.cjs');
+    const stubNode = join(root, 'fake-node');
+    writeFileSync(handlerJs, `
+const { createRequire } = require('node:module');
+const reqFromPkg = createRequire(${JSON.stringify(join(PACKAGE_ROOT, 'package.json'))});
+const { ARCHCTX_CAPABILITIES_SCHEMA_VERSION, projectionResultReceiptDigest } = reqFromPkg('archctx-contracts');
+const args = process.argv.slice(3);
+const envelope = (requestId, data) => console.log(JSON.stringify({ schemaVersion: 'archcontext.envelope/v1', ok: true, requestId, data }));
+if (args[0] === 'capabilities') {
+  console.log(JSON.stringify({
+    schemaVersion: ARCHCTX_CAPABILITIES_SCHEMA_VERSION,
+    package: { name: 'archctx', version: ${JSON.stringify(ARCHCTX_REQUIRED_VERSION)} },
+    protocol: { wire: 'v1' },
+    schemas: {},
+    renderers: {},
+    features: [],
+  }));
+} else if (args[0] === 'projection' && args[1] === 'publish-status') {
+  envelope('projection.publish-status', {
+    schemaVersion: 'archcontext.projection-publish-status/v1',
+    remote: 'origin',
+    base: 'main',
+    branch: 'archctx/projection',
+    worktreePath: ${JSON.stringify(join(stateDir, 'missing-writer-wt'))},
+    running: null,
+    lastProcessedSha: ${JSON.stringify(head)},
+    lastSuccessfulSha: ${JSON.stringify(head)},
+    lastRun: null,
+  });
+} else if (args[0] === 'projection' && args[1] === 'snapshot') {
+  envelope('projection.snapshot', {
+    expected: {
+      repositoryId: 'repo.0123456789abcdef',
+      workspaceId: 'workspace.0123456789abcdef',
+      headSha: ${JSON.stringify(head)},
+      worktreeDigest: ${JSON.stringify(digest('1'))},
+    },
+  });
+} else if (args[0] === 'export' && args[1] === 'native') {
+  const nativeFixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(join(PACKAGE_ROOT, 'node_modules', 'archctx-contracts', 'fixtures', 'valid', 'native-context-export.json'))}, 'utf8'));
+  envelope('export.native', {
+    ...nativeFixture,
+    snapshot: { source: 'worktree', headSha: ${JSON.stringify(head)}, headTreeOid: 'b'.repeat(40), validation: 'stable-read' },
+  });
+} else if (args[0] === 'resolve') {
+  const idx = args.indexOf('--paths-from');
+  const paths = require('node:fs').readFileSync(args[idx + 1], 'utf8').split('\\n').filter(Boolean);
+  envelope('resolve', {
+    results: paths.map((p) => ({ path: p, matched: false, ambiguous: false, owningCapabilityId: null })),
+  });
+} else if (args[0] === 'projection' && args[1] === 'run') {
+  const idx = args.indexOf('--request-json');
+  const req = JSON.parse(args[idx + 1]);
+  const resFixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(join(PACKAGE_ROOT, 'node_modules', 'archctx-contracts', 'fixtures', 'valid', 'projection-result.json'))}, 'utf8'));
+  const snap = { ...resFixture.inputSnapshot, repositoryId: req.expected.repositoryId, workspaceId: req.expected.workspaceId, headSha: req.expected.headSha, baseHeadSha: req.expected.headSha, worktreeDigest: req.expected.worktreeDigest };
+  const withoutReceipt = {
+    schemaVersion: 'archcontext.projection-result/v3',
+    requestId: req.requestId,
+    status: 'planned',
+    inputSnapshot: snap,
+    outputSnapshot: snap,
+    affectedNodeIds: [],
+    files: [{ path: 'docs/architecture/index.md', action: 'update', preimageDigest: ${JSON.stringify(digest('6'))}, outputDigest: ${JSON.stringify(digest('7'))} }],
+    changes: [{
+      targetId: 'projection_target.architecture.index',
+      path: 'docs/architecture/index.md',
+      affectedCapabilityIds: [],
+      outputChanged: true,
+      semanticChanged: false,
+      proofChanged: false,
+      plannedAction: 'update',
+      classification: 'output-change',
+      reasonCodes: ['rendered-output-changed'],
+    }],
+    humanActions: [],
+    refreshSignals: [],
+  };
+  envelope('projection.run', { ...withoutReceipt, receiptDigest: projectionResultReceiptDigest(withoutReceipt) });
+} else {
+  process.exit(1);
+}
+`);
+    writeFileSync(stubNode, [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then echo v24.18.0; exit 0; fi',
+      `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(handlerJs)} "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(stubNode, 0o755);
+
+    const evaluation = evaluateRepositoryFreshnessGate(
+      repo,
+      repo,
+      { ...process.env, ARCHCONTEXT_STATE_DIR: stateDir, REPO_HARNESS_NODE_BIN: stubNode },
+      new Date('2026-12-03T10:30:00Z'),
+    );
+    expect(evaluation).toEqual({
+      wouldFail: true,
+      freshness: 'stale',
+      baseSha: head,
+    });
+    expect(readFileSync(join(repo, '.codegraph', '.gitignore'), 'utf8')).toBe(legacyGitignore);
   });
 
   test('publish once executes immediately without publish window gating', async () => {
