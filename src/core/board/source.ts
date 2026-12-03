@@ -284,7 +284,7 @@ export function decodePullRequestsRead(data: unknown, numbers: readonly number[]
   });
 }
 
-/** One open issue of the parent list read, with its creation/update times, body/labels, and sub-issue counts. */
+/** One open issue of the parent list read, with its creation/update times, body/labels, optional parent issue number, and sub-issue counts. */
 export interface BoardOpenIssueSummaryV1 {
   readonly number: number;
   readonly title: string;
@@ -293,6 +293,7 @@ export interface BoardOpenIssueSummaryV1 {
   readonly updated_at: string;
   readonly body?: string;
   readonly labels?: readonly string[];
+  readonly parent_number?: number | null;
   readonly sub_issues: { readonly total: number; readonly completed: number };
 }
 
@@ -330,6 +331,11 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
       const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
       const body = node.body === undefined ? undefined : str(node.body, `${label}.body`);
       const labels = normalizeOpenIssueLabels(node.labels, label);
+      const parentNumber = node.parent === undefined
+        ? undefined
+        : node.parent === null
+          ? null
+          : int(obj(node.parent, `${label}.parent`).number, `${label}.parent.number`);
       return Object.freeze({
         number: int(node.number, `${label}.number`),
         title: str(node.title, `${label}.title`),
@@ -338,6 +344,7 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
         updated_at: time(node.updatedAt, `${label}.updatedAt`),
         ...(body === undefined ? {} : { body }),
         ...(labels === undefined ? {} : { labels }),
+        ...(parentNumber === undefined ? {} : { parent_number: parentNumber }),
         sub_issues: Object.freeze({ total: count(summary.total, `${label}.subIssuesSummary.total`), completed: count(summary.completed, `${label}.subIssuesSummary.completed`) }),
       });
     });
@@ -368,21 +375,6 @@ export interface BoardStandaloneCandidateDetailV1 {
   readonly comments: BoardCommentPageV1;
   readonly open_pr_bodies: readonly string[];
   readonly timeline_truncated: boolean;
-}
-
-export interface BoardStandaloneIssueCandidateV1 extends BoardIssueReadV1 {
-  readonly blocked_by: readonly BoardIssueDependencyV1[];
-  readonly labels_truncated: boolean;
-  readonly blocked_by_truncated: boolean;
-  readonly timeline_truncated: boolean;
-}
-
-export interface BoardStandaloneOpenIssuesPageV1 {
-  readonly repository: string;
-  readonly has_next_page: boolean;
-  readonly end_cursor: string | null;
-  readonly candidates: readonly BoardStandaloneIssueCandidateV1[];
-  readonly open_pr_bodies: readonly string[];
 }
 
 function decodeOpenCrossReferencedPrBodies(
@@ -499,42 +491,6 @@ export function decodeStandaloneCandidateDetail(
     comments: comments(node.comments, `${label}.comments`),
     open_pr_bodies: timeline.open_pr_bodies,
     timeline_truncated: timeline.timeline_truncated,
-  });
-}
-
-/** Decode one GraphQL page of open non-parent standalone issue candidates (`advisor-timer` live check). */
-export function decodeStandaloneOpenIssuesPage(data: unknown, expectedRepository: string): BoardStandaloneOpenIssuesPageV1 {
-  const { repository, has_next_page, end_cursor, raw_nodes } = decodeStandaloneIssuesConnection(data, expectedRepository);
-  const candidates: BoardStandaloneIssueCandidateV1[] = [];
-  const openPrBodies: string[] = [];
-  raw_nodes.forEach((entry, index) => {
-    const label = `repository.issues[${index}]`;
-    const node = obj(entry, label);
-    const meta = decodeStandaloneNodeMetadata(node, label, repository);
-    if (meta === null) return;
-    const timeline = decodeOpenCrossReferencedPrBodies(node.timelineItems, label, repository);
-    openPrBodies.push(...timeline.open_pr_bodies);
-    const milestone = node.milestone === null ? null : str(obj(node.milestone, `${label}.milestone`).title, `${label}.milestone.title`);
-    candidates.push(Object.freeze({
-      number: meta.number,
-      title: meta.title,
-      url: meta.url,
-      state: meta.state,
-      labels: meta.labels,
-      milestone,
-      comments: comments(node.comments, `${label}.comments`),
-      blocked_by: meta.blocked_by,
-      labels_truncated: meta.labels_truncated,
-      blocked_by_truncated: meta.blocked_by_truncated,
-      timeline_truncated: timeline.timeline_truncated,
-    }));
-  });
-  return Object.freeze({
-    repository,
-    has_next_page,
-    end_cursor,
-    candidates: Object.freeze(candidates),
-    open_pr_bodies: Object.freeze(openPrBodies),
   });
 }
 

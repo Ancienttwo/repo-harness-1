@@ -1,5 +1,5 @@
 import { AutopilotError, type AutopilotParkedItemV1 } from '../../core/board/autopilot';
-import { validateAdvisorPlan } from '../../core/board/autopilot-tick-delivery';
+import { validateAdvisorPlan, type StandaloneIntakeCandidateV1 } from '../../core/board/autopilot-tick-delivery';
 import { readParkedItem } from '../../core/board/merge';
 import { isRecord } from '../../core/evidence/is-record';
 import {
@@ -14,8 +14,9 @@ export interface AdvisorPlanPostContextV1 {
   readonly open_issue_numbers?: readonly number[];
   readonly parent_issue_numbers?: readonly number[];
   readonly parent_sub_issue_numbers?: readonly number[];
+  readonly unavailable_parent_sub_issue_numbers?: readonly number[];
   readonly approved_units?: readonly (readonly number[])[];
-  readonly standalone_dispatchable_issues?: readonly number[];
+  readonly standalone_intake_candidates?: readonly StandaloneIntakeCandidateV1[];
   readonly dispatchable_issues?: readonly number[];
   readonly dispatchable_count?: number;
   readonly capacity_observed?: boolean;
@@ -127,8 +128,9 @@ export function runBoardPost(input: BoardPostInput, ports: BoardPostPorts, env: 
           ...(context.open_issue_numbers === undefined ? {} : { open_issue_numbers: context.open_issue_numbers }),
           ...(context.parent_issue_numbers === undefined ? {} : { parent_issue_numbers: context.parent_issue_numbers }),
           ...(context.parent_sub_issue_numbers === undefined ? {} : { parent_sub_issue_numbers: context.parent_sub_issue_numbers }),
+          ...(context.unavailable_parent_sub_issue_numbers === undefined ? {} : { unavailable_parent_sub_issue_numbers: context.unavailable_parent_sub_issue_numbers }),
           ...(context.approved_units === undefined ? {} : { approved_units: context.approved_units }),
-          ...(context.standalone_dispatchable_issues === undefined ? {} : { standalone_dispatchable_issues: context.standalone_dispatchable_issues }),
+          ...(context.standalone_intake_candidates === undefined ? {} : { standalone_intake_candidates: context.standalone_intake_candidates }),
           ...(context.dispatchable_issues === undefined ? {} : { dispatchable_issues: context.dispatchable_issues }),
           ...(context.dispatchable_count === undefined ? {} : { dispatchable_count: context.dispatchable_count }),
           ...(context.capacity_observed === undefined ? {} : { capacity_observed: context.capacity_observed }),

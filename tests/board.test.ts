@@ -2161,6 +2161,9 @@ test('parent list: one paginated issue read and one hc list give the open parent
   const enrichedNode = enrichedPages[0].data.repository.issues.nodes[0];
   enrichedNode.body = 'Issue specification v2';
   enrichedNode.labels = { pageInfo: { hasNextPage: false }, nodes: [{ name: 'P1' }, { name: 'bug' }, { name: 'P1' }] };
+  enrichedNode.parent = { number: 1651 };
+  const siblingNode = enrichedPages[0].data.repository.issues.nodes[1];
+  siblingNode.parent = null;
   const withRichRepo = collectBoardParentsWithRepository({
     repo_root: withRepoRoot,
     now: () => REPLAY_NOW,
@@ -2171,7 +2174,9 @@ test('parent list: one paginated issue read and one hc list give the open parent
     number: enrichedNode.number,
     body: 'Issue specification v2',
     labels: ['P1', 'bug'],
+    parent_number: 1651,
   });
+  expect(withRichRepo.open_issues?.find(issue => issue.number === siblingNode.number)?.parent_number).toBeNull();
 
   const truncatedLabelsPages = JSON.parse(fixture('open-issues.graphql.json'));
   truncatedLabelsPages[0].data.repository.issues.nodes[0].labels = { pageInfo: { hasNextPage: true }, nodes: [{ name: 'P1' }] };

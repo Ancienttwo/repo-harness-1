@@ -30,17 +30,19 @@ import {
   classifyAdvisorTimerSeatEvent,
   diffOpenIssuesSinceTick,
   extractBotIssueEventNumber,
+  filterReadyStandaloneCandidates,
   formatAdvisorStallNotice,
   formatCapacityReadyNotice,
   isAdvisorStallSkipReason,
   isOrchestratorSettled,
-  isStandaloneIssueReadyAfterIntake,
+  isStandaloneCandidateStructurallyEligible,
   isStandaloneMetadataEligible,
   isTimerSelfPostEcho,
   resolveLiveOrchestratorSeat,
   validateBotEventEnvelope,
   type AdvisorTimerWakeKind,
   type OpenIssueStampV1,
+  type StandaloneEvaluatedCandidateV1,
 } from '../../core/board/autopilot-tick-delivery';
 import { bodyLinks, type BoardHostPortsV1, type BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { busyRepositoryWorkerCount } from '../../core/board/desk';
@@ -55,6 +57,7 @@ import {
   BoardSourceError,
   decodeStandaloneCandidateDetail,
   decodeStandaloneOpenIssuesMetadataPage,
+  issueClaim,
   type BoardCommentPageV1,
   type BoardOpenIssueSummaryV1,
   type BoardStandaloneIssueMetadataV1,
@@ -390,24 +393,27 @@ export function createAdvisorTimerEventSpoolSubscriber(
   };
 }
 
-export interface ScanReadyStandaloneIssuesInput {
+export interface ScanStandaloneIntakeCandidatesInput {
   readonly repo_root: string;
   readonly repository: string;
   readonly open_issues: readonly BoardOpenIssueSummaryV1[];
   readonly terminals: readonly BoardSeatTerminalReadV1[];
-  readonly seats: SeatsConfigV1;
-  readonly quota: SeatAccountQuotas;
-  readonly overrides?: SeatOverridesV1;
   readonly gh_runner?: (args: readonly string[]) => GhCallResult;
 }
 
-/**
- * Scan every page of open standalone (non-parent, non-sub-issue) issues in `repository`
- * and return sorted issue numbers ready for automatic workshop intake (#3833).
- * Truncated edges or unreadable comments fail closed per candidate without hiding others.
- */
-export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput): readonly number[] {
-  if (input.open_issues.length > 0 && input.open_issues.every(issue => issue.sub_issues.total > 0)) return [];
+export interface ScanReadyStandaloneIssuesInput extends ScanStandaloneIntakeCandidatesInput {
+  readonly seats: SeatsConfigV1;
+  readonly quota: SeatAccountQuotas;
+  readonly overrides?: SeatOverridesV1;
+}
+
+function scanStandaloneCandidatesInternal(
+  input: ScanStandaloneIntakeCandidatesInput,
+  readyFilter?: { readonly seats: SeatsConfigV1; readonly quota: SeatAccountQuotas; readonly overrides?: SeatOverridesV1 },
+): readonly StandaloneEvaluatedCandidateV1[] {
+  if (input.open_issues.length > 0 && input.open_issues.every(issue => issue.sub_issues.total > 0 || (typeof issue.parent_number === 'number' && issue.parent_number > 0))) {
+    return [];
+  }
   const [owner, name] = input.repository.split('/') as [string, string];
   const candidates: BoardStandaloneIssueMetadataV1[] = [];
   const cursors = new Set<string>();
@@ -435,22 +441,28 @@ export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput)
   const liveIssues = new Set(input.terminals
     .filter(terminal => terminal.state === 'live' && terminal.labels.seat !== undefined && isWorkerSeat(terminal.labels.seat as SeatId))
     .map(terminal => terminal.labels.issue));
-  const ready: number[] = [];
+  const evaluated: StandaloneEvaluatedCandidateV1[] = [];
   for (const candidate of candidates) {
     if (candidate.state !== 'open') continue;
     const hasLiveWorker = liveIssues.has(String(candidate.number));
-    if (!isStandaloneMetadataEligible({
-      labels: candidate.labels,
-      blocked_by: candidate.blocked_by,
-      has_live_worker: hasLiveWorker,
-      labels_truncated: candidate.labels_truncated,
-      blocked_by_truncated: candidate.blocked_by_truncated,
-      seats: input.seats,
-      quota: input.quota,
-      overrides: input.overrides,
-    })) {
-      continue;
-    }
+    const stage2Eligible = readyFilter === undefined
+      ? isStandaloneCandidateStructurallyEligible({
+        labels: candidate.labels,
+        has_live_worker: hasLiveWorker,
+        labels_truncated: candidate.labels_truncated,
+        blocked_by_truncated: candidate.blocked_by_truncated,
+      })
+      : isStandaloneMetadataEligible({
+        labels: candidate.labels,
+        blocked_by: candidate.blocked_by,
+        has_live_worker: hasLiveWorker,
+        labels_truncated: candidate.labels_truncated,
+        blocked_by_truncated: candidate.blocked_by_truncated,
+        seats: readyFilter.seats,
+        quota: readyFilter.quota,
+        overrides: readyFilter.overrides,
+      });
+    if (!stage2Eligible) continue;
     try {
       const detailResponse = readGhJson({ repo_root: input.repo_root, gh_runner: input.gh_runner }, [
         'api', 'graphql', '--hostname', 'github.com',
@@ -474,29 +486,49 @@ export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput)
         : detail.comments;
       const parked = readParkedItem('issue', candidate.number, thread) !== null
         || readMergeHold(thread, false).status !== 'none';
-      if (isStandaloneIssueReadyAfterIntake({
+      if (parked || issueClaim(thread, candidate.number).status !== 'none') continue;
+      const openLocalBlockers = [...new Set(
+        candidate.blocked_by
+          .filter(blocker => blocker.state === 'open' && blocker.repository === undefined)
+          .map(blocker => blocker.number),
+      )].sort((left, right) => left - right);
+      const hasExternalOpenBlocker = candidate.blocked_by.some(
+        blocker => blocker.state === 'open' && blocker.repository !== undefined,
+      );
+      evaluated.push(Object.freeze({
         number: candidate.number,
         labels: candidate.labels,
-        blocked_by: candidate.blocked_by,
-        comments: thread,
-        has_open_pr: false,
-        has_live_worker: hasLiveWorker,
-        parked,
-        labels_truncated: candidate.labels_truncated,
-        blocked_by_truncated: candidate.blocked_by_truncated,
-        timeline_truncated: detail.timeline_truncated,
-        seats: input.seats,
-        quota: input.quota,
-        overrides: input.overrides,
-      })) {
-        ready.push(candidate.number);
-      }
+        open_local_blockers: Object.freeze(openLocalBlockers),
+        has_external_open_blocker: hasExternalOpenBlocker,
+      }));
     } catch (error) {
       if (error instanceof BoardCollectError || error instanceof BoardSourceError) continue;
       throw error;
     }
   }
-  return ready.sort((left, right) => left - right);
+  return Object.freeze(evaluated.sort((left, right) => left.number - right.number));
+}
+
+/**
+ * Quota-independent structural intake scan for standalone (non-parent, non-sub-issue) issues (#3833).
+ * Returns each candidate's open local blockers and external blocker bit so `validateAdvisorPlan` permits intra-bundle dependencies.
+ */
+export function scanStandaloneIntakeCandidates(input: ScanStandaloneIntakeCandidatesInput): readonly StandaloneEvaluatedCandidateV1[] {
+  return scanStandaloneCandidatesInternal(input);
+}
+
+/**
+ * Scan every page of open standalone (non-parent, non-sub-issue) issues in `repository`
+ * and return sorted unblocked issue numbers with an available quota route (`#3833`).
+ * Truncated edges or unreadable comments fail closed per candidate without hiding others.
+ */
+export function scanReadyStandaloneIssues(input: ScanReadyStandaloneIssuesInput): readonly number[] {
+  return filterReadyStandaloneCandidates(
+    scanStandaloneCandidatesInternal(input, { seats: input.seats, quota: input.quota, overrides: input.overrides }),
+    input.seats,
+    input.quota,
+    input.overrides,
+  );
 }
 
 export function advisorTimerLogPath(repositoryId: number, env: NodeJS.ProcessEnv = process.env): string {

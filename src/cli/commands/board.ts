@@ -15,10 +15,11 @@ import {
   createAdvisorTimerEventSpoolSubscriber,
   ingestAdvisorTimerBotEvent,
   runAdvisorTimerCycle,
-  scanReadyStandaloneIssues,
+  scanStandaloneIntakeCandidates,
   startAdvisorTimer,
   type AdvisorTimerIssueEventSubscriber,
 } from '../../effects/board/advisor-timer';
+import { filterReadyStandaloneCandidates, type StandaloneEvaluatedCandidateV1 } from '../../core/board/autopilot-tick-delivery';
 import { readAutopilotQuotaAuthority } from '../../effects/board/attention-autopilot';
 import { readQuotaReport } from '../../effects/board/quota';
 import type { QuotaReport } from '../../core/board/quota';
@@ -919,15 +920,12 @@ export async function buildAdvisorPlanPostContext(input: {
   readonly read_seats?: () => { readonly seats: SeatsConfigV1; readonly overrides: SeatOverridesV1 };
   readonly read_quota?: () => Promise<QuotaReport>;
   readonly read_state?: () => AutopilotStateV1 | null;
-  readonly scan_standalone?: (args: {
+  readonly scan_standalone_intake?: (args: {
     readonly repo_root: string;
     readonly repository: string;
     readonly open_issues: readonly BoardOpenIssueSummaryV1[];
     readonly terminals: readonly BoardSeatTerminalReadV1[];
-    readonly seats: SeatsConfigV1;
-    readonly quota: SeatAccountQuotas;
-    readonly overrides?: SeatOverridesV1;
-  }) => readonly number[];
+  }) => readonly StandaloneEvaluatedCandidateV1[];
 }): Promise<AdvisorPlanPostContextV1> {
   const parentsWithRepo = input.read_parents?.() ?? collectBoardParentsWithRepository({ repo_root: input.repo_root, host: input.host });
   const { seats, overrides } = input.read_seats?.() ?? readSeatsConfiguration(process.env);
@@ -956,6 +954,7 @@ export async function buildAdvisorPlanPostContext(input: {
   const readParentBoard = input.read_parent_board ?? (args => readParent(args));
   const readThread = input.read_issue_comments ?? ((repository, issue) => readIssueComments({ repo_root: input.repo_root }, repository, issue));
   const parentBoards: BoardParentReadV1[] = [];
+  const failedParentNumbers = new Set<number>();
   const parentSubIssueNumbers = new Set<number>();
   const approvedUnits: (readonly number[])[] = [];
   for (const parent of parentsWithRepo.parents.parents) {
@@ -987,15 +986,45 @@ export async function buildAdvisorPlanPostContext(input: {
       }
     } catch (error) {
       if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
+        failedParentNumbers.add(parent.number);
         unavailableScopes.push(`parent #${parent.number}`);
         continue;
       }
       throw error;
     }
   }
+  const unavailableParentSubIssueNumbers = openIssueList
+    .filter(issue => typeof issue.parent_number === 'number' && failedParentNumbers.has(issue.parent_number))
+    .map(issue => issue.number)
+    .sort((left, right) => left - right);
+
+  let evaluatedStandalone: readonly StandaloneEvaluatedCandidateV1[] | undefined;
+  let standaloneIntakeCandidates: readonly {
+    readonly number: number;
+    readonly open_local_blockers: readonly number[];
+    readonly has_external_open_blocker: boolean;
+  }[] | undefined;
+  if (capacityObserved) {
+    const scanStandaloneIntake = input.scan_standalone_intake ?? (args => scanStandaloneIntakeCandidates(args));
+    try {
+      evaluatedStandalone = scanStandaloneIntake({
+        repo_root: input.repo_root,
+        repository: parentsWithRepo.parents.repository,
+        open_issues: openIssueList,
+        terminals,
+      });
+      standaloneIntakeCandidates = evaluatedStandalone.map(({ number, open_local_blockers, has_external_open_blocker }) => Object.freeze({
+        number,
+        open_local_blockers: Object.freeze([...open_local_blockers]),
+        has_external_open_blocker,
+      }));
+    } catch (error) {
+      if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
+      unavailableScopes.push('standalone');
+    }
+  }
 
   let dispatchableIssues: readonly number[] | undefined;
-  let standaloneDispatchableIssues: readonly number[] | undefined;
   if (capacityObserved && quotaAuthority.status === 'observed') {
     const accountQuotas = seatAccountQuotas(quotaAuthority.report.accounts, seats.routing);
     const dispatchable = new Set<number>();
@@ -1020,22 +1049,10 @@ export async function buildAdvisorPlanPostContext(input: {
         throw error;
       }
     }
-    const scanStandalone = input.scan_standalone ?? (args => scanReadyStandaloneIssues(args));
-    try {
-      const standaloneReady = [...scanStandalone({
-        repo_root: input.repo_root,
-        repository: parentsWithRepo.parents.repository,
-        open_issues: openIssueList,
-        terminals,
-        seats,
-        quota: accountQuotas,
-        overrides,
-      })].sort((left, right) => left - right);
-      standaloneDispatchableIssues = standaloneReady;
-      for (const issueNumber of standaloneReady) dispatchable.add(issueNumber);
-    } catch (error) {
-      if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
-      unavailableScopes.push('standalone');
+    if (evaluatedStandalone !== undefined) {
+      for (const issueNumber of filterReadyStandaloneCandidates(evaluatedStandalone, seats, accountQuotas, overrides)) {
+        dispatchable.add(issueNumber);
+      }
     }
     dispatchableIssues = [...dispatchable].sort((left, right) => left - right);
   }
@@ -1045,8 +1062,9 @@ export async function buildAdvisorPlanPostContext(input: {
     ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
     parent_issue_numbers: parentIssueNumbers,
     parent_sub_issue_numbers: [...parentSubIssueNumbers].sort((left, right) => left - right),
+    ...(unavailableParentSubIssueNumbers.length === 0 ? {} : { unavailable_parent_sub_issue_numbers: unavailableParentSubIssueNumbers }),
     approved_units: approvedUnits,
-    ...(standaloneDispatchableIssues === undefined ? {} : { standalone_dispatchable_issues: standaloneDispatchableIssues }),
+    ...(standaloneIntakeCandidates === undefined ? {} : { standalone_intake_candidates: standaloneIntakeCandidates }),
     ...(dispatchableIssues === undefined ? {} : { dispatchable_issues: dispatchableIssues }),
     ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: [...new Set(unavailableScopes)] }),
     capacity_observed: capacityObserved,

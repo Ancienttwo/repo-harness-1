@@ -41,7 +41,7 @@ import { evaluateBoardAttention } from '../src/core/board/attention';
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../src/core/board/attention-delivery';
 import { BOARD_PROTOCOL, type BoardPullRequestV1, type BoardSeatTerminalReadV1, type BoardTerminalV1, type BoardV1 } from '../src/core/board/board';
 import { sha256Hex } from '../src/core/evidence/sha256';
-import { ADVISOR_PLAN_HEADER, BoardSourceError, DECISION_HEADER, decodeStandaloneOpenIssuesPage } from '../src/core/board/source';
+import { ADVISOR_PLAN_HEADER, BoardSourceError, DECISION_HEADER, decodeStandaloneCandidateDetail, decodeStandaloneOpenIssuesMetadataPage } from '../src/core/board/source';
 import { BOARD_PARENTS_KIND, BOARD_PARENTS_PROTOCOL } from '../src/core/board/parents';
 import { SEAT_RESET_TRANSCRIPT_BYTES, seatResetClaimPath, seatResetDirectory } from '../src/core/board/seat-reset';
 import { DEFAULT_SEATS_CONFIG } from '../src/core/board/seats-settings';
@@ -68,6 +68,7 @@ import {
   ingestAdvisorTimerBotEvent,
   runAdvisorTimerCycle,
   scanReadyStandaloneIssues,
+  scanStandaloneIntakeCandidates,
   startAdvisorTimer,
 } from '../src/effects/board/advisor-timer';
 import {
@@ -2664,10 +2665,58 @@ test('diffOpenIssuesSinceTick, classifyBotIssueEvent, classifyAdvisorPlanPriorit
     open_issue_numbers: [3799, 200, 201],
     parent_issue_numbers: [3799],
     approved_units: [],
-    standalone_dispatchable_issues: [200],
+    standalone_intake_candidates: [{ number: 200, open_local_blockers: [], has_external_open_blocker: false }],
     busy: 0,
     target: 5,
   })).toMatchObject({ ok: false, reason: 'non_dispatchable_standalone_issue', invalid_issues: [201] });
+
+  // t6hg P1: standalone bundle internal blocker passes as a bundle [[#21, #22]], rejects singleton #22, and rejects external blocker #99.
+  const bundleIntakeCandidates = [
+    { number: 21, open_local_blockers: [], has_external_open_blocker: false },
+    { number: 22, open_local_blockers: [21], has_external_open_blocker: false },
+    { number: 23, open_local_blockers: [21], has_external_open_blocker: true },
+  ];
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#21, #22]] — standalone bundle with internal dep'],
+    blocked: [],
+    open_issue_numbers: [21, 22, 23],
+    standalone_intake_candidates: bundleIntakeCandidates,
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P1' });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#22 — standalone blocked outside singleton'],
+    blocked: [],
+    open_issue_numbers: [21, 22, 23],
+    standalone_intake_candidates: bundleIntakeCandidates,
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'non_dispatchable_standalone_issue', invalid_issues: [22] });
+
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['[[#21, #23]] — external cross-repo blocker'],
+    blocked: [],
+    open_issue_numbers: [21, 22, 23],
+    standalone_intake_candidates: bundleIntakeCandidates,
+    busy: 0,
+    target: 5,
+  })).toMatchObject({ ok: false, reason: 'non_dispatchable_standalone_issue', invalid_issues: [23] });
+
+  // t6hg P2: child of an unreadable parent (#10 -> #11) is not misclassified into standalone rejection.
+  expect(validateAdvisorPlan({
+    ready_to_dispatch: ['#11 — child of unavailable parent #10'],
+    blocked: [],
+    open_issue_numbers: [10, 11],
+    parent_issue_numbers: [10],
+    parent_sub_issue_numbers: [],
+    unavailable_parent_sub_issue_numbers: [11],
+    approved_units: [],
+    standalone_intake_candidates: [],
+    unavailable_scopes: ['parent #10'],
+    busy: 0,
+    target: 5,
+  })).toEqual({ ok: true, priority: 'P1', unavailable_scopes: ['parent #10'] });
 });
 
 test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAdvisorTimerTickMessage cover standalone intake and #3833 directives', () => {
@@ -2697,7 +2746,7 @@ test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAd
     standalone_issues: [3840],
   })).toContain('ready=1 standalone=#3840');
 
-  const decodedStandalone = decodeStandaloneOpenIssuesPage({
+  const decodedMetadata = decodeStandaloneOpenIssuesMetadataPage({
     repository: {
       nameWithOwner: 'aimpact-inc/repo-harness',
       issues: {
@@ -2708,52 +2757,48 @@ test('formatCapacityReadyNotice, isStandaloneIssueReadyAfterIntake, and formatAd
             title: 'Standalone candidate',
             url: 'https://github.com/aimpact-inc/repo-harness/issues/3840',
             state: 'OPEN',
-            milestone: null,
-            createdAt: clockIso,
-            updatedAt: clockIso,
             labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
             parent: null,
             subIssuesSummary: { total: 0 },
-            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
             blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
           },
           {
             number: 3841,
             title: 'Child issue ignored',
             url: 'https://github.com/aimpact-inc/repo-harness/issues/3841',
             state: 'OPEN',
-            milestone: null,
-            createdAt: clockIso,
-            updatedAt: clockIso,
             labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }] },
             parent: { number: 3799 },
             subIssuesSummary: { total: 0 },
-            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
             blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
           },
           {
             number: 3842,
             title: 'Standalone with open PR',
             url: 'https://github.com/aimpact-inc/repo-harness/issues/3842',
             state: 'OPEN',
-            milestone: null,
-            createdAt: clockIso,
-            updatedAt: clockIso,
             labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }] },
             parent: null,
             subIssuesSummary: { total: 0 },
-            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
             blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-            timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [{ source: { __typename: 'PullRequest', state: 'OPEN', body: 'Closes #3842', repository: { nameWithOwner: 'aimpact-inc/repo-harness' } } }] },
           },
         ],
       },
     },
   }, 'aimpact-inc/repo-harness');
-  expect(decodedStandalone.candidates.map(item => item.number)).toEqual([3840, 3842]);
-  expect(decodedStandalone.open_pr_bodies).toEqual(['Closes #3842']);
+  expect(decodedMetadata.candidates.map(item => item.number)).toEqual([3840, 3842]);
+
+  const decodedDetail = decodeStandaloneCandidateDetail({
+    repository: {
+      nameWithOwner: 'aimpact-inc/repo-harness',
+      issue: {
+        number: 3842,
+        comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+        timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [{ source: { __typename: 'PullRequest', state: 'OPEN', body: 'Closes #3842', repository: { nameWithOwner: 'aimpact-inc/repo-harness' } } }] },
+      },
+    },
+  }, 'aimpact-inc/repo-harness', 3842);
+  expect(decodedDetail.open_pr_bodies).toEqual(['Closes #3842']);
 
   const healthyQuotas = seatAccountQuotas(healthyQuotaReport(Date.parse(clockIso)).accounts, DEFAULT_SEATS_CONFIG.routing);
   const emptyComments = { comments: [], truncated: false, total_count: 0 };
@@ -3625,6 +3670,108 @@ test('scanReadyStandaloneIssues splits lightweight metadata pages from bounded p
   expect(sawMetadataCommentsOrTimeline).toBe(false);
   expect(detailCalls).toEqual([10, 12, 15, 16, 1200]);
   expect(result).toEqual([10, 1200]);
+});
+
+test('scanStandaloneIntakeCandidates returns local and external blockers quota-independently while scanReadyStandaloneIssues excludes blocked issues (#3833)', () => {
+  const clockIso = '2026-12-03T10:00:00.000Z';
+  const intakeGhRunner = (args: readonly string[]) => {
+    const numberArg = args.find(arg => arg.startsWith('number='));
+    if (numberArg !== undefined) {
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              nameWithOwner: 'aimpact-inc/repo-harness',
+              issue: {
+                number: Number(numberArg.slice('number='.length)),
+                comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+              },
+            },
+          },
+        }),
+      };
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            nameWithOwner: 'aimpact-inc/repo-harness',
+            issues: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  number: 21,
+                  title: 'Base standalone #21',
+                  url: 'https://github.com/aimpact-inc/repo-harness/issues/21',
+                  state: 'OPEN',
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+                  parent: null,
+                  subIssuesSummary: { total: 0 },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+                {
+                  number: 22,
+                  title: 'Bundle member #22',
+                  url: 'https://github.com/aimpact-inc/repo-harness/issues/22',
+                  state: 'OPEN',
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+                  parent: null,
+                  subIssuesSummary: { total: 0 },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 21, state: 'OPEN', repository: { nameWithOwner: 'aimpact-inc/repo-harness' } }] },
+                },
+                {
+                  number: 23,
+                  title: 'External blocked #23',
+                  url: 'https://github.com/aimpact-inc/repo-harness/issues/23',
+                  state: 'OPEN',
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'tier:low' }, { name: 'route:simple_fast' }] },
+                  parent: null,
+                  subIssuesSummary: { total: 0 },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 99, state: 'OPEN', repository: { nameWithOwner: 'other/repo' } }] },
+                },
+              ],
+            },
+          },
+        },
+      }),
+    };
+  };
+
+  const openIssues = [{
+    number: 21,
+    title: 'Base standalone #21',
+    url: 'https://github.com/aimpact-inc/repo-harness/issues/21',
+    created_at: clockIso,
+    updated_at: clockIso,
+    parent_number: null,
+    sub_issues: { total: 0, completed: 0 },
+  }];
+
+  const intakeCandidates = scanStandaloneIntakeCandidates({
+    repo_root: '/tmp/unused',
+    repository: 'aimpact-inc/repo-harness',
+    open_issues: openIssues,
+    terminals: [],
+    gh_runner: intakeGhRunner,
+  });
+  expect(intakeCandidates).toEqual([
+    { number: 21, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: false },
+    { number: 22, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [21], has_external_open_blocker: false },
+    { number: 23, labels: ['tier:low', 'route:simple_fast'], open_local_blockers: [], has_external_open_blocker: true },
+  ]);
+
+  expect(scanReadyStandaloneIssues({
+    repo_root: '/tmp/unused',
+    repository: 'aimpact-inc/repo-harness',
+    open_issues: openIssues,
+    terminals: [],
+    seats: DEFAULT_SEATS_CONFIG,
+    quota: seatAccountQuotas(healthyQuotaReport(Date.parse(clockIso)).accounts, DEFAULT_SEATS_CONFIG.routing),
+    gh_runner: intakeGhRunner,
+  })).toEqual([21]);
 });
 
 test('isTimerSelfPostEcho requires an advisor seat trace line and wakes on owner or orchestrator decisions (#3833)', async () => {

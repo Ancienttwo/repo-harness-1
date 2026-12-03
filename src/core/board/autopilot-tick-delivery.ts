@@ -239,25 +239,33 @@ export function classifyBotIssueEvent(
 
 export { parsePlanEntrySubject } from './plan-block';
 
-export interface StandaloneCandidateMetadataInput {
-  readonly labels: readonly string[];
-  readonly blocked_by: readonly BoardIssueDependencyV1[];
-  readonly has_live_worker: boolean;
-  readonly labels_truncated?: boolean;
-  readonly blocked_by_truncated?: boolean;
-  readonly seats: SeatsConfigV1;
-  readonly quota: SeatAccountQuotas;
-  readonly overrides?: SeatOverridesV1;
+export interface StandaloneIntakeCandidateV1 {
+  readonly number: number;
+  readonly open_local_blockers: readonly number[];
+  readonly has_external_open_blocker: boolean;
 }
 
-/** True when standalone issue metadata passes label, blocker, worker-claim, tier, and route eligibility checks before per-candidate thread reads. */
-export function isStandaloneMetadataEligible(input: StandaloneCandidateMetadataInput): boolean {
-  if (input.labels_truncated === true || input.blocked_by_truncated === true) return false;
+export interface StandaloneEvaluatedCandidateV1 extends StandaloneIntakeCandidateV1 {
+  readonly labels: readonly string[];
+}
+
+export interface StandaloneCandidateStructuralInput {
+  readonly labels: readonly string[];
+  readonly has_live_worker: boolean;
+  readonly has_open_pr?: boolean;
+  readonly parked?: boolean;
+  readonly labels_truncated?: boolean;
+  readonly blocked_by_truncated?: boolean;
+  readonly timeline_truncated?: boolean;
+}
+
+/** Quota- and blocker-independent structural intake eligibility for standalone issues (tier, route label syntax, no hold/deferred/credentials/live-worker/open-PR/truncated edges). */
+export function isStandaloneCandidateStructurallyEligible(input: StandaloneCandidateStructuralInput): boolean {
+  if (input.labels_truncated === true || input.blocked_by_truncated === true || input.timeline_truncated === true) return false;
+  if (input.has_live_worker || input.has_open_pr === true || input.parked === true) return false;
   if (input.labels.some(label => label === 'status:deferred' || label === CREDENTIALS_LABEL || isAutopilotParkCategory(label))) {
     return false;
   }
-  if (input.has_live_worker) return false;
-  if (input.blocked_by.some(blocker => blocker.state === 'open')) return false;
   try {
     tierOf(input.labels);
   } catch {
@@ -268,11 +276,58 @@ export function isStandaloneMetadataEligible(input: StandaloneCandidateMetadataI
     .map(label => label.slice(ROUTE_LABEL_PREFIX.length));
   if (routeNames.length > 1) return false;
   if (routeNames.length === 1) {
+    return ROUTING_CLASSES.some(candidate => candidate === routeNames[0]);
+  }
+  return true;
+}
+
+/** True when at least one eligible seat route has available quota for a standalone candidate's route label(s). */
+export function hasAvailableStandaloneSeatRoute(
+  labels: readonly string[],
+  seats: SeatsConfigV1,
+  quota: SeatAccountQuotas,
+  overrides?: SeatOverridesV1,
+): boolean {
+  const routeNames = labels
+    .filter(label => label.startsWith(ROUTE_LABEL_PREFIX))
+    .map(label => label.slice(ROUTE_LABEL_PREFIX.length));
+  if (routeNames.length > 1) return false;
+  if (routeNames.length === 1) {
     const kind = ROUTING_CLASSES.find(candidate => candidate === routeNames[0]);
     if (kind === undefined) return false;
-    return selectSeatRoute(kind, input.seats, input.quota, undefined, undefined, input.overrides).id !== null;
+    return selectSeatRoute(kind, seats, quota, undefined, undefined, overrides).id !== null;
   }
-  return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, input.seats, input.quota, undefined, undefined, input.overrides).id !== null);
+  return ROUTING_CLASSES.some(kind => selectSeatRoute(kind, seats, quota, undefined, undefined, overrides).id !== null);
+}
+
+/** Derive immediately dispatchable unblocked standalone singletons under current quota from structural candidates. */
+export function filterReadyStandaloneCandidates(
+  candidates: readonly StandaloneEvaluatedCandidateV1[],
+  seats: SeatsConfigV1,
+  quota: SeatAccountQuotas,
+  overrides?: SeatOverridesV1,
+): readonly number[] {
+  return candidates
+    .filter(candidate =>
+      candidate.open_local_blockers.length === 0
+      && !candidate.has_external_open_blocker
+      && hasAvailableStandaloneSeatRoute(candidate.labels, seats, quota, overrides))
+    .map(candidate => candidate.number)
+    .sort((left, right) => left - right);
+}
+
+export interface StandaloneCandidateMetadataInput extends StandaloneCandidateStructuralInput {
+  readonly blocked_by: readonly BoardIssueDependencyV1[];
+  readonly seats: SeatsConfigV1;
+  readonly quota: SeatAccountQuotas;
+  readonly overrides?: SeatOverridesV1;
+}
+
+/** True when standalone issue metadata passes structural, unblocked, and quota-route eligibility checks before per-candidate thread reads. */
+export function isStandaloneMetadataEligible(input: StandaloneCandidateMetadataInput): boolean {
+  if (!isStandaloneCandidateStructurallyEligible(input)) return false;
+  if (input.blocked_by.some(blocker => blocker.state === 'open')) return false;
+  return hasAvailableStandaloneSeatRoute(input.labels, input.seats, input.quota, input.overrides);
 }
 
 export interface StandaloneIssueReadinessInput extends StandaloneCandidateMetadataInput {
@@ -280,12 +335,10 @@ export interface StandaloneIssueReadinessInput extends StandaloneCandidateMetada
   readonly comments: BoardCommentPageV1;
   readonly has_open_pr: boolean;
   readonly parked: boolean;
-  readonly timeline_truncated?: boolean;
 }
 
 /** True when a non-I1/I2/deployment non-parent standalone issue has no blocker, claim, open PR, park, hold, deferred label, truncated edge, or exhausted route. */
 export function isStandaloneIssueReadyAfterIntake(input: StandaloneIssueReadinessInput): boolean {
-  if (input.timeline_truncated === true || input.has_open_pr || input.parked) return false;
   if (!isStandaloneMetadataEligible(input)) return false;
   return issueClaim(input.comments, input.number).status === 'none';
 }
@@ -314,8 +367,9 @@ export interface AdvisorPlanValidationInput {
   readonly open_issue_numbers?: readonly number[];
   readonly parent_issue_numbers?: readonly number[];
   readonly parent_sub_issue_numbers?: readonly number[];
+  readonly unavailable_parent_sub_issue_numbers?: readonly number[];
   readonly approved_units?: readonly (readonly number[])[];
-  readonly standalone_dispatchable_issues?: readonly number[];
+  readonly standalone_intake_candidates?: readonly StandaloneIntakeCandidateV1[];
   readonly capacity_observed?: boolean;
   readonly unavailable_scopes?: readonly string[];
   readonly busy: number;
@@ -410,6 +464,7 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
   }
   const checksParentUnits = input.approved_units !== undefined || input.parent_sub_issue_numbers !== undefined;
   const parentSubIssues = new Set<number>(input.parent_sub_issue_numbers ?? []);
+  const unavailableParentSubIssues = new Set<number>(input.unavailable_parent_sub_issue_numbers ?? []);
   const allowedUnitKeys = new Set<string>();
   for (const unit of input.approved_units ?? []) {
     for (const member of unit) parentSubIssues.add(member);
@@ -420,8 +475,8 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       if (openMembers.length > 0) allowedUnitKeys.add(canonicalSubjectKey(openMembers));
     }
   }
-  const standaloneDispatchable = input.standalone_dispatchable_issues !== undefined
-    ? new Set(input.standalone_dispatchable_issues)
+  const standaloneIntakeByNumber = input.standalone_intake_candidates !== undefined
+    ? new Map(input.standalone_intake_candidates.map(candidate => [candidate.number, candidate] as const))
     : null;
   for (const entry of readyEntries) {
     const overlapsParent = entry.subjects.some(num => parentSubIssues.has(num));
@@ -436,14 +491,35 @@ export function validateAdvisorPlan(input: AdvisorPlanValidationInput): AdvisorP
       }
       continue;
     }
-    if (standaloneDispatchable !== null) {
-      const nonDispatchable = entry.subjects.filter(num => !standaloneDispatchable.has(num)).sort((left, right) => left - right);
-      if (nonDispatchable.length > 0) {
-        return fail(
-          'non_dispatchable_standalone_issue',
-          `Ready to dispatch standalone issue(s) not ready for dispatch: ${nonDispatchable.map(num => `#${num}`).join(', ')}`,
-          { invalid_issues: Object.freeze(nonDispatchable) },
-        );
+    if (entry.subjects.some(num => unavailableParentSubIssues.has(num))) {
+      continue;
+    }
+    if (standaloneIntakeByNumber !== null) {
+      const unitMembers = new Set(entry.subjects);
+      for (const num of entry.subjects) {
+        const candidate = standaloneIntakeByNumber.get(num);
+        if (candidate === undefined) {
+          return fail(
+            'non_dispatchable_standalone_issue',
+            `Ready to dispatch standalone issue #${num} is not structurally eligible for intake/dispatch`,
+            { invalid_issues: Object.freeze([num]) },
+          );
+        }
+        if (candidate.has_external_open_blocker) {
+          return fail(
+            'non_dispatchable_standalone_issue',
+            `Ready to dispatch standalone issue #${num} has an external open blocker`,
+            { invalid_issues: Object.freeze([num]) },
+          );
+        }
+        const outsideBlockers = candidate.open_local_blockers.filter(blocker => !unitMembers.has(blocker));
+        if (outsideBlockers.length > 0) {
+          return fail(
+            'non_dispatchable_standalone_issue',
+            `Ready to dispatch standalone issue #${num} is blocked outside unit by ${outsideBlockers.map(blocker => `#${blocker}`).join(', ')}`,
+            { invalid_issues: Object.freeze([num]) },
+          );
+        }
       }
     }
   }
