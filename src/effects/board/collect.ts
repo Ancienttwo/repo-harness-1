@@ -19,7 +19,7 @@ import { collectPullRequestMergeReadiness } from '../publication/merge-readiness
 import { readAutopilotStateIfGitRepo } from './autopilot-store';
 import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS, PULL_REQUEST_FIELDS, decodeDailyRun, decodeRequiredContexts, followCursor, parentComments, readExternalBlockers } from './collect-github';
 import { acceptanceMerge, boardReadinessTransport, defaultBranchPolicy, fixDeltaFiles, i3Paths, tierEvidence } from './collect-review-evidence';
-import { carriedPassContext } from '../../core/board/review-rules';
+import { carriedPassContext, round3FixCheckContext } from '../../core/board/review-rules';
 import type { RetroRunV1 } from '../../core/board/retro';
 import { execution, seatBranch, tooling } from './collect-seat-observations';
 import { createKeyedSources, readinessKey, type KeyedSources } from './keyed-sources';
@@ -496,7 +496,11 @@ export function collectBoardThrough(input: BoardCollectInput, sources: KeyedSour
   });
   for (const read of pullRequests) {
     if (read.state !== 'open') continue;
-    const hops = carriedPassContext(read).hops;
+    const hops = [...carriedPassContext(read).hops];
+    const r3Hop = round3FixCheckContext(read)?.hop;
+    if (r3Hop !== undefined && r3Hop.blocking_paths !== null && r3Hop.blocking_paths.length > 0 && !hops.some(hop => hop.from === r3Hop.from && hop.to === r3Hop.to)) {
+      hops.push(r3Hop);
+    }
     if (hops.length === 0) continue;
     const current = evidence.get(read.number);
     if (current === undefined) continue;

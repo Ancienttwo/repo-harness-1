@@ -1383,6 +1383,116 @@ test('collectBoard collects per-hop fix deltas for multi-hop R1->R2->R3 carry un
   const afterR3 = planBoard(multiHop({ includeR3Pass: true, headOverride: SHA4 }), goodCompare);
   expect(afterR3.collected.pull_requests.find(pr => pr.number === 1491)?.acceptance.status).toBe('not_accepted');
   expect(afterR3.decision).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+
+  // Single-seat Medium R1 FAIL -> R2 FAIL -> confined R3 fix schedules gatekeeper on SHA3 (delta_from: SHA2), accepts & becomes eligible (#3862 F4).
+  const mediumR2R3 = (includeR3Pass: boolean) => ({
+    parent: (data: Json) => {
+      const labels = issueNode(data, 1475).labels.nodes;
+      labels[labels.length - 1] = { name: 'tier:medium' };
+      issueNode(data, 1475).comments.nodes.push(comment(
+        'repo-harness issue claim\nStatus: active\nRole: writer\nBranch: feat/1475-hc-transport\nRuntime: pi\nModel: claude-sonnet-5-5',
+        '2026-11-02T21:15:00Z',
+      ));
+    },
+    pulls: (data: Json) => {
+      const { pr1491 } = data.repository;
+      const SHA3 = pr1491.headRefOid as string;
+      const claimUrl = (at: string) => `https://github.com/Ancienttwo/repo-harness/pull/1491#issuecomment-${Date.parse(at)}`;
+      const r1Fail: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 1,
+        subject_sha: SHA1, risk_tier: 'medium', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' },
+        verdict: 'FAIL', model_relation: 'different-family', summary: 'Med R1 fail.',
+        findings: [{ id: 'M1', severity: 'P1', path: 'src/a.ts', line: 1, trigger: 'Run a.', evidence: 'Bug a.', fix: 'Fix a.' }],
+      };
+      const r2Fail: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 2,
+        subject_sha: SHA2, risk_tier: 'medium', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' },
+        verdict: 'FAIL', model_relation: 'different-family', summary: 'Med R2 fail.',
+        findings: [{ id: 'M2', severity: 'P1', path: 'src/b.ts', line: 2, trigger: 'Run b.', evidence: 'Bug b.', fix: 'Fix b.' }],
+      };
+      const r3Pass: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 3,
+        subject_sha: SHA3, risk_tier: 'medium', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' },
+        verdict: 'PASS', model_relation: 'different-family', summary: 'Med R3 pass.', findings: [],
+      };
+      pr1491.comments.nodes = [
+        comment(`repo-harness review start\nSubject: ${SHA1}\nSeat: gatekeeper\nRound: 1`, '2026-11-02T20:00:00Z'),
+        comment(renderAcceptanceClaim(r1Fail, undefined, 'gatekeeper'), '2026-11-02T20:01:00Z'),
+        comment(renderAcceptanceRecord(r1Fail, claimUrl('2026-11-02T20:01:00Z'), undefined, 'gatekeeper'), '2026-11-02T20:02:00Z'),
+        comment(`repo-harness review start\nSubject: ${SHA2}\nSeat: gatekeeper\nRound: 2`, '2026-11-02T20:03:00Z'),
+        comment(renderAcceptanceClaim(r2Fail, undefined, 'gatekeeper'), '2026-11-02T20:04:00Z'),
+        comment(renderAcceptanceRecord(r2Fail, claimUrl('2026-11-02T20:04:00Z'), undefined, 'gatekeeper'), '2026-11-02T20:05:00Z'),
+        ...(includeR3Pass ? [
+          comment(`repo-harness review start\nSubject: ${SHA3}\nSeat: gatekeeper\nRound: 3`, '2026-11-02T20:06:00Z'),
+          comment(renderAcceptanceClaim(r3Pass, undefined, 'gatekeeper'), '2026-11-02T20:07:00Z'),
+          comment(renderAcceptanceRecord(r3Pass, claimUrl('2026-11-02T20:07:00Z'), undefined, 'gatekeeper'), '2026-11-02T20:08:00Z'),
+        ] : []),
+      ];
+    },
+  });
+  const medPending = planBoard(mediumR2R3(false), () => compareAnswer([{ filename: 'src/b.ts', status: 'modified' }]));
+  expect(medPending.collected.pull_requests.find(pr => pr.number === 1491)?.round3_fix_confined).toBe(true);
+  expect(medPending.decision).toMatchObject({ action: 'start', tier: 'medium', round: 3, seats: [{ seat: 'gatekeeper', delta_from: SHA2 }] });
+  const medPassed = replay(mergeReplay(mediumR2R3(true), { ...AUTOPILOT_ON, compare: () => compareAnswer([{ filename: 'src/b.ts', status: 'modified' }]) }));
+  expect(medPassed.pull_requests.find(pr => pr.number === 1491)?.acceptance.status).toBe('accepted');
+  expect(boardMergeDecisions(medPassed).find(entry => entry.pr === 1491)).toEqual({ pr: 1491, eligible: true });
+
+  // #3862 F5: auto-pilot High PR linked to touches:credentials editing a non-I1/I2/I3 path never carries even after owner park release.
+  const credCarryBlocked = (includeR2Pass: boolean) => ({
+    parent: (data: Json) => {
+      const labels = issueNode(data, 1475).labels.nodes;
+      labels[labels.length - 1] = { name: 'tier:high' };
+      labels.push({ name: 'touches:credentials' });
+      issueNode(data, 1475).comments.nodes.push(comment(
+        'repo-harness issue claim\nStatus: active\nRole: writer\nBranch: feat/1475-hc-transport\nRuntime: pi\nModel: claude-sonnet-5-5',
+        '2026-11-02T21:15:00Z',
+      ));
+    },
+    pulls: (data: Json) => {
+      const { pr1491 } = data.repository;
+      const SHA_HEAD = pr1491.headRefOid as string;
+      const claimUrl = (at: string) => `https://github.com/Ancienttwo/repo-harness/pull/1491#issuecomment-${Date.parse(at)}`;
+      const r1Pass: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 1,
+        subject_sha: SHA1, risk_tier: 'high', reviewer: { harness: 'codex', actual_model: 'gpt-6.2-sol' },
+        verdict: 'PASS', model_relation: 'different-family', summary: 'R1 passed.', findings: [],
+      };
+      const r1Fail: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 1,
+        subject_sha: SHA1, risk_tier: 'high', reviewer: { harness: 'claude', actual_model: 'claude-opus-5-5' },
+        verdict: 'FAIL', model_relation: 'same-family', summary: 'R1 failed.',
+        findings: [{ id: 'C1', severity: 'P1', path: 'src/effects/terminal/herdr-core.ts', line: 5, trigger: 'Run auth.', evidence: 'Leak.', fix: 'Fix auth.' }],
+      };
+      const r2Pass: ReviewPublishReceipt = {
+        protocol: 3, kind: 'repo-harness-review-publish-receipt', confirmed_fixed: [], round: 2,
+        subject_sha: SHA_HEAD, risk_tier: 'high', reviewer: { harness: 'claude', actual_model: 'claude-opus-5-5' },
+        verdict: 'PASS', model_relation: 'same-family', summary: 'R2 fixed.', findings: [],
+      };
+      pr1491.comments.nodes = [
+        comment(`repo-harness review start\nSubject: ${SHA1}\nSeat: gatekeeper`, '2026-11-02T19:58:00Z'),
+        comment(`repo-harness review start\nSubject: ${SHA1}\nSeat: reviewer`, '2026-11-02T19:59:00Z'),
+        comment(renderAcceptanceClaim(r1Pass, undefined, 'gatekeeper'), '2026-11-02T20:00:00Z'),
+        comment(renderAcceptanceRecord(r1Pass, claimUrl('2026-11-02T20:00:00Z'), undefined, 'gatekeeper'), '2026-11-02T20:01:00Z'),
+        comment(renderAcceptanceClaim(r1Fail, undefined, 'reviewer'), '2026-11-02T20:02:00Z'),
+        comment(renderAcceptanceRecord(r1Fail, claimUrl('2026-11-02T20:02:00Z'), undefined, 'reviewer'), '2026-11-02T20:03:00Z'),
+        comment(renderMergeHoldComment({ issues: null, park: 'high_security_uncertain', reason: 'Owner review' }), '2026-11-02T21:05:00Z'),
+        comment(renderMergeHoldReleaseComment({ category: 'high_security_uncertain', subject: SHA_HEAD, reason: 'Owner released auth helper fix' }), '2026-11-02T21:06:00Z'),
+        ...(includeR2Pass ? [
+          comment(`repo-harness review start\nSubject: ${SHA_HEAD}\nSeat: reviewer`, '2026-11-02T20:05:00Z'),
+          comment(renderAcceptanceClaim(r2Pass, undefined, 'reviewer'), '2026-11-02T20:06:00Z'),
+          comment(renderAcceptanceRecord(r2Pass, claimUrl('2026-11-02T20:06:00Z'), undefined, 'reviewer'), '2026-11-02T20:07:00Z'),
+        ] : []),
+      ];
+    },
+  });
+  const credPending = planBoard(credCarryBlocked(false), () => compareAnswer([{ filename: 'src/effects/terminal/herdr-core.ts', status: 'modified' }]));
+  expect(credPending.collected.pull_requests.find(pr => pr.number === 1491)).toMatchObject({
+    carried_fix_confined: false,
+    gatekeeper_review: 'none',
+    second_review: 'pending',
+  });
+  expect(credPending.decision).toMatchObject({ action: 'start', seats: [{ seat: 'gatekeeper' }, { seat: 'reviewer' }] });
+  expect(mergeReason(credCarryBlocked(true), { ...AUTOPILOT_ON, compare: () => compareAnswer([{ filename: 'src/effects/terminal/herdr-core.ts', status: 'modified' }]) })).toBe('not_accepted');
 });
 
 test('draft fast-CI review lifecycle: draft fast pass starts review, same head marked ready queues full CI, full Required / CI enables merge (#3825)', () => {

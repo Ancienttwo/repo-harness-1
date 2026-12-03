@@ -1,8 +1,11 @@
+import type { Nodes } from 'mdast';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { ACCEPTANCE_RECORD_HEADER, type BoardPullRequestV1, type BoardRequiredCheckV1, type BoardV1 } from './board';
 import { planRefusal, prHasCommentHold, requiredCheckDetail } from './merge';
 import type { SeatRouteV1 } from './seat-routing';
 import { DEFAULT_SEATS_CONFIG, isReviewSeat, SEAT_IDS, type SeatConfigV1, type SeatId } from './seats-settings';
 import { isRecord } from '../evidence/is-record';
+import { sha256Hex } from '../evidence/sha256';
 import { REVIEW_SEVERITY_BAR } from '../review/finding-severity';
 import { modelFamily } from '../review/model-family';
 import { acceptanceReviewRound, receiptSkeleton, type SeatReviewHarness } from '../review/review-publish';
@@ -12,13 +15,13 @@ import {
   carriedPassContext,
   gatekeeperReviewEvidence,
   reviewRule,
+  round3FixCheckContext,
   REVIEW_START_HEADER,
   REVIEW_START_STATUS_HEADER,
 } from './review-rules';
 import {
   ACCEPTANCE_DISPOSITION_HEADER,
   claimStatusTarget,
-  newestProtocolComment,
   parseAcceptanceDisposition,
   parseAcceptanceRecord,
   parseClaimStatus,
@@ -162,32 +165,45 @@ function releasedMarkersForHead(page: BoardCommentPageV1, head: string, seat: Re
 }
 
 /**
- * The newest earlier head that a live marker of this seat started and that has an acceptance row belonging to this seat
- * (`acceptanceRowSeat` first, else legacy seatless row on an earlier head with two start markers matched against distinct
- * configured `reviewer` and `gkFamily`). A start without such a row gives no base, so that seat reviews the whole diff.
+ * The newest earlier head that has an acceptance row belonging to this seat (`acceptanceRowSeat` first, else legacy
+ * seatless row matched against distinct configured `reviewer` and `gkFamily`). Works with or without a live start
+ * marker when `acceptanceRowSeat` establishes the seat; otherwise returns null so that seat reviews the whole diff.
  */
 function deltaBase(page: BoardCommentPageV1, head: string, seat: ReviewSeat, reviewer: string | null, gkFamily: string | null): string | null {
-  const own = (row: NonNullable<ReturnType<typeof parseAcceptanceRecord>>[number]): boolean => {
+  const own = (row: AcceptanceRowV1): boolean => {
     const resolved = acceptanceRowSeat(row, page);
     if (resolved !== null) return resolved === seat;
     if (reviewer === null || gkFamily === null || reviewer === gkFamily) return false;
     const family = row.model === null ? null : modelFamily(row.model);
     return family !== null && (seat === 'reviewer' ? family === reviewer : family === gkFamily);
   };
-  const recorded = new Set(protocolComments(page, ACCEPTANCE_RECORD_HEADER).flatMap(record => parseAcceptanceRecord(record) ?? []).filter(own).map(row => row.subject_sha));
-  const earlier = liveMarkers(page, seat).filter(marker => field(marker, 'Subject') !== head && recorded.has(field(marker, 'Subject') ?? ''));
-  const newest = earlier.length === 0 ? null : newestProtocolComment({ ...page, comments: earlier }, REVIEW_START_HEADER);
-  return newest === null ? null : field(newest, 'Subject');
+  let best: { readonly subject_sha: string; readonly created_at: string } | null = null;
+  for (const record of protocolComments(page, ACCEPTANCE_RECORD_HEADER)) {
+    const rows = parseAcceptanceRecord(record);
+    if (rows === null) continue;
+    for (const row of rows) {
+      if (row.subject_sha === head || !own(row)) continue;
+      if (best === null || record.created_at >= best.created_at) {
+        best = { subject_sha: row.subject_sha, created_at: record.created_at };
+      }
+    }
+  }
+  return best === null ? null : best.subject_sha;
 }
 
 /**
- * The round of a head: the round of an acceptance row or claim that already names it (a High head has two reviews of one round),
- * else one past the newest round of any of them. A claim counts too, so a publish that stopped after its claim keeps its round.
+ * The round of a head: the round of an acceptance row, claim, or live Round-3+ start marker that already names it,
+ * else one past the newest round of any of them. Live Round-3+ start markers bind Round 3 to its first started SHA while released markers allow same-head retries.
  */
 function roundOf(page: BoardCommentPageV1, head: string): number {
+  const released = releasedMarkerUrls(page);
   const rows = [
     ...protocolComments(page, ACCEPTANCE_RECORD_HEADER).flatMap(record => parseAcceptanceRecord(record) ?? []).map(row => ({ round: row.round, subject: row.subject_sha })),
     ...protocolComments(page, 'repo-harness acceptance claim').map(claim => ({ round: Number(field(claim, 'Round')), subject: field(claim, 'Subject') })).filter(row => Number.isSafeInteger(row.round) && row.round > 0),
+    ...protocolComments(page, REVIEW_START_HEADER)
+      .filter(comment => !released.has(comment.url))
+      .map(comment => ({ round: Number(field(comment, 'Round')), subject: field(comment, 'Subject') }))
+      .filter(row => Number.isSafeInteger(row.round) && row.round >= 3 && row.subject !== null && row.subject !== ''),
   ];
   return rows.find(row => row.subject === head)?.round ?? Math.max(0, ...rows.map(row => row.round)) + 1;
 }
@@ -313,39 +329,69 @@ export interface ReviewInputDocumentV1 {
 }
 
 const ISSUE_REVIEW_SECTIONS = ['Goal', 'Do', 'Acceptance', 'Out of scope'] as const;
+const REVIEW_INPUT_MARKER = /^<!-- repo-harness-review-input:v1 pr=(?<pr>[1-9][0-9]*) round=(?<round>[1-9][0-9]*) sha256=(?<sha>[0-9a-f]{64}) -->$/u;
 
 export function reviewInputRelativePath(pr: number, round: number): string {
   return `.repo-harness/review-input/${pr}-${round}.md`;
 }
 
-/** Extract only Goal, Do, Acceptance, and Out of scope markdown sections from an issue body. */
+/** Prefix review-input packets with an integrity-bound ownership marker so existing user/edited files are never overwritten. */
+export function withReviewInputOwnershipMarker(pr: number, round: number, body: string): string {
+  const normalizedBody = body.replace(/\r\n/gu, '\n');
+  return `<!-- repo-harness-review-input:v1 pr=${pr} round=${round} sha256=${sha256Hex(normalizedBody)} -->\n${normalizedBody}`;
+}
+
+/** True only when `content` carries a matching `repo-harness-review-input:v1` header whose SHA-256 matches lines 2..end verbatim. */
+export function isHarnessOwnedReviewInput(content: string, pr: number, round: number): boolean {
+  const normalized = content.replace(/\r\n/gu, '\n');
+  const newline = normalized.indexOf('\n');
+  if (newline === -1) return false;
+  const match = REVIEW_INPUT_MARKER.exec(normalized.slice(0, newline));
+  if (match === null) return false;
+  const body = normalized.slice(newline + 1);
+  return Number(match.groups?.pr) === pr
+    && Number(match.groups?.round) === round
+    && match.groups?.sha === sha256Hex(body);
+}
+
+function headingPlainText(node: Nodes): string {
+  if ('value' in node && typeof node.value === 'string') return node.value;
+  if ('children' in node && Array.isArray(node.children)) return node.children.map(headingPlainText).join('');
+  return '';
+}
+
+function matchIssueReviewSection(title: string): (typeof ISSUE_REVIEW_SECTIONS)[number] | null {
+  const lower = title.trim().toLowerCase();
+  return ISSUE_REVIEW_SECTIONS.find(section => {
+    const target = section.toLowerCase();
+    return lower === target || lower.endsWith(`/ ${target}`);
+  }) ?? null;
+}
+
+/** Extract only Goal, Do, Acceptance, and Out of scope markdown sections from top-level AST headings (ATX, closing-hash, Setext). */
 export function extractIssueReviewSections(body: string): Readonly<Record<(typeof ISSUE_REVIEW_SECTIONS)[number], string | null>> {
-  const lines = body.replace(/\r\n/gu, '\n').split('\n');
+  const normalized = body.replace(/\r\n/gu, '\n');
+  const tree = fromMarkdown(normalized);
   const headings = new Map<string, string>();
-  let active: string | null = null;
-  let buffer: string[] = [];
-  const flush = () => {
+  let active: (typeof ISSUE_REVIEW_SECTIONS)[number] | null = null;
+  let contentStart = 0;
+  const flush = (endOffset: number) => {
     if (active !== null) {
-      const text = buffer.join('\n').trim();
+      const text = normalized.slice(contentStart, endOffset).trim();
       if (text !== '') headings.set(active, text);
     }
     active = null;
-    buffer = [];
   };
-  for (const line of lines) {
-    const match = /^##\s+(.+?)\s*$/u.exec(line);
-    if (match !== null) {
-      flush();
-      const title = match[1]!.toLowerCase();
-      active = ISSUE_REVIEW_SECTIONS.find((section) => {
-        const lower = section.toLowerCase();
-        return title === lower || title.endsWith(`/ ${lower}`);
-      }) ?? null;
-      continue;
-    }
-    if (active !== null) buffer.push(line);
+  for (const node of tree.children) {
+    if (node.type !== 'heading' || node.depth > 2) continue;
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined) continue;
+    flush(start);
+    active = matchIssueReviewSection(headingPlainText(node));
+    contentStart = end;
   }
-  flush();
+  flush(normalized.length);
   return {
     Goal: headings.get('Goal') ?? null,
     Do: headings.get('Do') ?? null,
@@ -354,14 +400,25 @@ export function extractIssueReviewSections(body: string): Readonly<Record<(typeo
   };
 }
 
-/** Redact credential assignments (including case-insensitive keys such as `demo_secret_*`) and secret token literals. */
+const STANDALONE_NETRC_PASSWORD_LINE = /^([ \t]*(?:default[ \t]+)?password[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)((?:[ \t]+(?:machine|default|login|account|macdef)\b.*)?[ \t]*(?:[ \t]#.*)?)$/u;
+const INLINE_NETRC_PASSWORD_FIELD = /((?:^|[\s`:])(?:(?:machine|login|account)[ \t]+(?!password\b)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)|(?:^|[\n])[ \t]*default)(?:[ \t]+(?:(?:machine|login|account|macdef)[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)|default))*[ \t]+password[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`]+)(?=(?:[ \t]+(?:machine|default|login|account|macdef)\b|[ \t]+#|[ \t]*(?:`|$)))/gu;
+
+function redactNetrcPasswordFields(text: string): string {
+  return text.split('\n').map((line) => {
+    let redacted = line.replace(STANDALONE_NETRC_PASSWORD_LINE, '$1[REDACTED]$2');
+    redacted = redacted.replace(INLINE_NETRC_PASSWORD_FIELD, '$1[REDACTED]');
+    return redacted;
+  }).join('\n');
+}
+
+/** Redact credential assignments (including case-insensitive keys such as `demo_secret_*`), `.netrc` password fields, and secret token literals. */
 export function redactReviewInputText(text: string): string {
   const redactedAssignments = redactSecretAssignments(text, {
     caseInsensitiveKeys: true,
     allowQuotedKeys: true,
     notificationProse: true,
   });
-  return replaceSecrets(redactedAssignments);
+  return redactNetrcPasswordFields(replaceSecrets(redactedAssignments));
 }
 
 function renderCheckStatusLines(label: string, check?: BoardRequiredCheckV1): readonly string[] {
@@ -441,7 +498,7 @@ export function renderReviewInputDocument(input: ReviewInputDocumentV1): string 
     `# Review Input: PR #${input.pr} (Round ${input.round})`,
     '',
     `Subject SHA: ${input.head_sha}`,
-    ...(input.codegraph?.status === 'unavailable' ? [`codegraph: unavailable (${input.codegraph.reason})`] : []),
+    ...(input.codegraph?.status === 'unavailable' ? ['codegraph: unavailable'] : []),
     '',
     '## 1. Closed Issues',
   ];
@@ -480,7 +537,7 @@ export function renderReviewInputDocument(input: ReviewInputDocumentV1): string 
     sections.push(...renderCheckStatusLines('Draft fast check', input.draft_fast_check));
   }
   sections.push('');
-  return redactReviewInputText(sections.join('\n'));
+  return withReviewInputOwnershipMarker(input.pr, input.round, redactReviewInputText(sections.join('\n')));
 }
 
 function deltaOpenThreadsLines(pr: number, deltaFrom: string | null, openThreads?: ReviewOpenThreadsStateV1): readonly string[] {
@@ -518,7 +575,7 @@ export function reviewPacket(
     REVIEW_SEVERITY_BAR,
     'In each P0 or P1 finding, "trigger" holds that command or input, or those steps in order, and "fix" names the smallest change that removes the trigger. Do not ask for a guard that the trigger does not need.',
     'Write at most five P3 notes, one line each.',
-    ...(codegraph?.status === 'unavailable' ? [`codegraph: unavailable (${codegraph.reason})`] : []),
+    ...(codegraph?.status === 'unavailable' ? ['codegraph: unavailable'] : []),
     ...deltaOpenThreadsLines(decision.pr, start.delta_from, openThreads),
     'Do not publish. End your last reply with the line RECEIPT-JSON and then this receipt as one JSON object, with your values in place of each <...>. Include only your findings and write each line number as an integer.',
     receipt,
@@ -586,7 +643,9 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
         : (rule === 'dual' || (rule === 'high' && carryCtx.target_round === 3)) && pr.carried_fix_confined === true
           ? carryCtx.rows
           : [];
-    if (round === 3 && (carryCtx.target_round !== 3 || pr.carried_fix_confined !== true || carried.length === 0)) {
+    const r3Ctx = round === 3 ? round3FixCheckContext({ head_sha: pr.head_sha, comments: page }) : null;
+    const r3Seat = r3Ctx === null ? null : r3Ctx.fail_seat ?? resolveSingleFailSeat(r3Ctx.fail_rows, carried, page, reviewer, gkFamily);
+    if (round === 3 && (r3Ctx === null || pr.round3_fix_confined !== true || (tier === 'high' && (carryCtx.target_round !== 3 || pr.carried_fix_confined !== true || carried.length === 0)) || r3Seat === null)) {
       return skip('review_round_cap', 'round 3 only runs as a confined single-seat fix check (no unconfined, missing-delta, dual-fail, or I1/I2 carry bypass); close/narrow and redispatch');
     }
     const carriedFamilies = carried.map(row => (row.model === null ? null : modelFamily(row.model))).filter((family): family is string => family !== null);
@@ -599,10 +658,14 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
     const mediumUseReviewer = (gkFamily === null && input.gatekeeper.id === null && reviewer !== null && reviewer !== pr.writer_family)
       || (gkFamily !== null && pr.writer_family === gkFamily);
     // For a confined Medium fix head carrying a different-family PASS, route the fix check to the seat that raised the prior blocking FAIL.
-    const mediumFailSeat = rule === 'medium' && pr.carried_fix_confined === true && carried.length > 0
-      ? resolveSingleFailSeat(carryCtx.fail_rows, carried, page, reviewer, gkFamily)
-      : null;
-    const required: readonly ReviewSeat[] = tier === 'medium' ? [mediumFailSeat ?? (mediumUseReviewer ? 'reviewer' : 'gatekeeper')]
+    const mediumFailSeat = round === 3
+      ? r3Seat
+      : rule === 'medium' && pr.carried_fix_confined === true && carried.length > 0
+        ? resolveSingleFailSeat(carryCtx.fail_rows, carried, page, reviewer, gkFamily)
+        : null;
+    const required: readonly ReviewSeat[] = round === 3
+      ? [r3Seat!]
+      : tier === 'medium' ? [mediumFailSeat ?? (mediumUseReviewer ? 'reviewer' : 'gatekeeper')]
       : pr.second_review !== 'pending' ? ['gatekeeper']
       : relayOpen || carriedGatekeeperOnly ? ['reviewer']
       : carriedReviewerOnly ? ['gatekeeper']
@@ -620,7 +683,7 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
     const seats = attempts.filter(({ released }) => released < REVIEW_LAUNCH_BREAKER_LIMIT)
       .map(({ seat }): ReviewSeatStartV1 => ({
         seat, reviewer_family: seat === 'gatekeeper' ? gkFamily : reviewer,
-        delta_from: deltaBase(page, pr.head_sha, seat, reviewer, gkFamily),
+        delta_from: round === 3 && r3Ctx !== null ? r3Ctx.source_sha : deltaBase(page, pr.head_sha, seat, reviewer, gkFamily),
       }));
     if (seats.length === 0) {
       const counts = attempts.map(({ seat, released }) => `${seat} (${released})`).join(', ');
@@ -628,18 +691,27 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
     }
     // A High head that takes a reviewer row needs a gatekeeper of another family than the reviewer's, or the two rows are one family.
     const reviewerRow = tier === 'high' && pr.second_review !== 'not_required';
-    // Where the reviewer takes part in a High head, or a valid carried different-family PASS covers Medium, the active seat does not need to differ from the writer family.
-    const givesDifferentFamily = (tier === 'medium' && mediumFailSeat === null) || (tier === 'high' && pr.second_review === 'not_required');
+    const hasCarriedDifferentFamily = carried.some(row => row.different_family);
+    // Where the reviewer takes part in a High head, or a valid carried different-family PASS covers Medium/R3, the active seat does not need to differ from the writer family.
+    const givesDifferentFamily = tier === 'medium'
+      ? !hasCarriedDifferentFamily
+      : round === 3
+        ? !hasCarriedDifferentFamily
+        : pr.second_review === 'not_required';
     const gatekeeperGap = seats.some(entry => entry.seat === 'gatekeeper') ? gatekeeperFamilyGap(input.gatekeeper, pr.writer_family, givesDifferentFamily, reviewerRow ? reviewer : null) : null;
     if (gatekeeperGap !== null) return skip('review_family_unavailable', `${gatekeeperGap}; ${routeWithoutModel(input.gatekeeper)}`);
     if (seats.some(entry => entry.seat === 'reviewer')) {
+      const carriedGkFamilies = carried
+        .filter(row => acceptanceRowSeat(row, page) === 'gatekeeper' || (acceptanceRowSeat(row, page) === null && carriedGatekeeperOnly))
+        .map(row => (row.model === null ? null : modelFamily(row.model)))
+        .filter((family): family is string => family !== null);
       const families = tier === 'high' && relayOpen
         ? gatekeeperReviewEvidence({ comments: page, head_sha: pr.head_sha }, carried).passFamilies
-        : carriedGatekeeperOnly || (tier === 'medium' && mediumFailSeat !== null)
-          ? carriedFamilies
+        : carriedGkFamilies.length > 0 || (tier === 'medium' && mediumFailSeat !== null && hasCarriedDifferentFamily)
+          ? (carriedGkFamilies.length > 0 ? carriedGkFamilies : carriedFamilies)
           : [gkFamily];
       if (families.length === 0) return skip('review_family_unavailable', 'the gatekeeper PASS has no recorded model family');
-      const gap = reviewerFamilyGap(reviewer, pr.writer_family, families, tier, mediumFailSeat !== null);
+      const gap = reviewerFamilyGap(reviewer, pr.writer_family, families, tier, tier === 'medium' && hasCarriedDifferentFamily);
       if (gap !== null) return skip('review_family_unavailable', gap);
     }
     return {

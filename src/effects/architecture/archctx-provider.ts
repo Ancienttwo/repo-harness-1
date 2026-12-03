@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { ARCHCONTEXT_NODE_RANGE, ARCHITECTURE_DOCS_PROJECTION_MANIFEST_SCHEMA_VERSION, ARCHITECTURE_DOCS_PROJECTION_MANIFEST_UPGRADE_COMMAND, ERROR_CATALOG, PROJECTION_MANIFEST_UPGRADE_REQUIRED, errorEnvelope, failureIssues, architectureDocsProjectionCompatibilityIssues, PROJECTION_REQUEST_SCHEMA_VERSION, digestJson, type ArchContextError, type ArchctxCapabilitiesV1, type ArchitectureDebtDeltaReportV1, type ArchitectureDebtReportV1, type DocsAnchorsReportV1, type IndexSeedResultV1, type Json, type ProjectionExpectedSnapshotV1, type ProjectionMode, type ProjectionRequestV1, type ProjectionResultV3 } from 'archctx-contracts';
 import { isRecord } from '../../core/evidence/is-record';
+import { errorMessage } from '../../core/evidence/error-message';
 import { readWorkflowPolicyDocument } from '../state/resolve-effective-state';
 import { POLICY_ABSENT, isPolicyObject, policyValue } from '../../core/workflow/policy-schema';
 import { trustedNodeCandidates } from '../runtime/node-candidates';
@@ -1667,6 +1668,85 @@ export function bootstrapWorktreeCodeGraph(primaryRoot: string, worktreeRoot: st
 function reportBootstrapSyncFailure(step: string, error: unknown): void {
   const reason = error instanceof ArchctxClientError ? error.reasonCode ?? error.code : '';
   console.error(`[ContractWorktree] ${step} did not complete${/^[a-zA-Z0-9_-]+$/.test(reason) ? ` (${reason})` : ''}`);
+}
+
+export type SyncPackageLocalCodeGraphOptions = ArchctxProviderOptions & {
+  readonly destinationProbe?: Omit<CodeGraphDestinationProbe, 'env' | 'pinDefaultDir'>;
+  readonly timeoutMs?: number;
+};
+
+/**
+ * Validates `<worktreeRoot>/.codegraph` and indexes or refreshes it using the installed
+ * package-local CodeGraph binary (never executing checkout-local scripts). Degrades cleanly
+ * to `{ status: 'unavailable', reason }` on policy disablement, unsafe layouts, or process failure.
+ */
+export function syncPackageLocalCodeGraph(
+  worktreeRoot: string,
+  options: SyncPackageLocalCodeGraphOptions = {},
+): { readonly status: 'ready' } | { readonly status: 'unavailable'; readonly reason: string } {
+  try {
+    const callerEnv = options.env ?? process.env;
+    if (callerEnv.CODEGRAPH_DIR !== undefined && callerEnv.CODEGRAPH_DIR !== CODEGRAPH_DEFAULT_DIR) {
+      return {
+        status: 'unavailable',
+        reason: `CodeGraph resolves ${callerEnv.CODEGRAPH_DIR} instead of ${CODEGRAPH_DEFAULT_DIR}; refusing unchecked destination`.slice(0, 240),
+      };
+    }
+    const env: NodeJS.ProcessEnv = {
+      ...withoutEnvKeys(sanitizeGitDiscoveryEnv(callerEnv), [
+        ...CODEGRAPH_SEED_STRIPPED_ENV_KEYS,
+        'CODEGRAPH_NO_DOWNLOAD',
+        'CODEGRAPH_TELEMETRY',
+        'DO_NOT_TRACK',
+      ]),
+      CODEGRAPH_DIR: CODEGRAPH_DEFAULT_DIR,
+      CODEGRAPH_NO_DOWNLOAD: '1',
+      CODEGRAPH_FORCE_WATCH: '1',
+      CODEGRAPH_TELEMETRY: '0',
+      DO_NOT_TRACK: '1',
+    };
+    const realRoot = assertSafeArchctxRepoRoot(worktreeRoot, env, 'CodeGraph worktree');
+    if (lstatSync(realRoot, { throwIfNoEntry: false })?.isDirectory() !== true) {
+      return { status: 'unavailable', reason: `CodeGraph worktree does not exist: ${worktreeRoot}`.slice(0, 240) };
+    }
+    const destinationProbe: CodeGraphDestinationProbe = { ...options.destinationProbe, env };
+    const wslPath = destinationProbe.pathForWslCheck ?? resolve(realRoot);
+    if (isWslRuntime(destinationProbe) && WSL_WINDOWS_DRIVE_PATTERN.test(wslPath)) {
+      if (lstatSync(join(realRoot, CODEGRAPH_WSL_DIR), { throwIfNoEntry: false })) {
+        throw unsafeCodeGraphDestination(
+          `CodeGraph destination ${CODEGRAPH_WSL_DIR} already exists on this WSL drive mount; ordinary CodeGraph readers prefer ${CODEGRAPH_WSL_DIR} over ${CODEGRAPH_DEFAULT_DIR}. Inspect or remove ${CODEGRAPH_WSL_DIR} before syncing the worktree.`,
+        );
+      }
+    }
+    assertSafeCodeGraphDestination(realRoot, { ...destinationProbe, pinDefaultDir: true });
+    const policy = options.policy ?? loadArchitectureProjectionPolicy(env);
+    if (policy.provider === 'disabled') {
+      return { status: 'unavailable', reason: 'architecture projection provider is disabled' };
+    }
+    const binaryPath = resolvePackageLocalCodeGraph(resolvePackageLocalArchctx(options.consumerRoot, policy.requiredVersion));
+    const indexDirectory = join(realRoot, CODEGRAPH_DEFAULT_DIR);
+    const args: readonly string[] = hasPrivateCodeGraphIndex(indexDirectory) ? ['sync', '.'] : CODEGRAPH_INIT_ARGS;
+    const timeoutMs = Math.min(policy.timeoutMs, options.timeoutMs ?? 30_000);
+    const result = options.run
+      ? options.run(binaryPath, args, { cwd: realRoot, timeoutMs, env })
+      : DEFAULT_RUNNER(resolveCompatibleNodeRuntime(env, options.trustedNodeCandidateSource), [binaryPath, ...args], { cwd: realRoot, timeoutMs, env });
+    if (result.timedOut || result.signal || result.error || result.status !== 0) {
+      const outcome = result.timedOut ? 'timed out' : result.signal ? `signal ${result.signal}` : result.error ? 'process failed' : `exit ${result.status}`;
+      const detail = (result.stderr || result.stdout || '').replace(/\s+/gu, ' ').trim();
+      const rawReason = detail === '' ? `codegraph ${args[0]} ${outcome}` : `codegraph ${args[0]} ${outcome}: ${detail}`;
+      return { status: 'unavailable', reason: rawReason.slice(0, 240) };
+    }
+    if (!hasPrivateCodeGraphIndex(indexDirectory)) {
+      return { status: 'unavailable', reason: `codegraph ${args[0]} did not create a worktree index` };
+    }
+    const resolvedAfter = effectiveCodeGraphDirName(realRoot, destinationProbe);
+    if (resolvedAfter !== CODEGRAPH_DEFAULT_DIR) {
+      return { status: 'unavailable', reason: `CodeGraph resolves ${resolvedAfter} instead of ${CODEGRAPH_DEFAULT_DIR}`.slice(0, 240) };
+    }
+    return { status: 'ready' };
+  } catch (error) {
+    return { status: 'unavailable', reason: errorMessage(error).slice(0, 240) };
+  }
 }
 
 /**

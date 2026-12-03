@@ -15,7 +15,7 @@ import { parseAcceptanceRecord, renderAcceptanceDispositionComment } from '../sr
 import { labeledSeatArgv, SeatProviderUnavailableError } from '../src/cli/commands/seats';
 import type { SeatRouteV1 } from '../src/core/board/seat-routing';
 import { DEFAULT_SEATS_CONFIG, type SeatConfigV1, type SeatId } from '../src/core/board/seats-settings';
-import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, gatekeeperReview, mediumCarriedPasses, reviewRule, secondReview } from '../src/core/board/review-rules';
+import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, gatekeeperReview, isRound3FixCheckConfined, mediumCarriedPasses, reviewRule, round3FixCheckContext, secondReview } from '../src/core/board/review-rules';
 import { renderAcceptanceClaim, renderAcceptanceRecord, type ReviewPublishReceipt } from '../src/core/review/review-publish';
 
 const SHA = 'a'.repeat(40);
@@ -1385,21 +1385,28 @@ test('executeReview writes offline review-input packet into real linked worktree
     const p = ports({
       worktree: () => ({ path: ignoredCase.worktree }),
       writeReviewInputFile: undefined,
-      syncCodeGraph: () => ({ status: 'unavailable', reason: 'codegraph offline' }),
+      syncCodeGraph: () => ({ status: 'unavailable', reason: 'Authorization: Bearer cg-secret' }),
       pullRequests: new Map([[1, pr(1, { closes: [10], required_check: { status: 'success', completed_at: '2026-12-03T12:00:00Z', contexts: [{ name: 'Required / CI', status: 'success' }] } })]]),
       readIssueBody: () => ({ status: 'unavailable', issue: 10, reason: 'gh issue read timeout' }),
       readPullRequestBody: () => ({ status: 'observed', text: 'Closes #10\ndemo_secret_token=secret-value-123' }),
     });
     const res = await executeReview(plan([pr(1, { closes: [10] })]), context, p);
     expect(res.started).toHaveLength(1);
+    expect(p.comments[0]).toContain('\nRound: 1\n');
     const writtenPath = join(ignoredCase.worktree, reviewInputRelativePath(1, 1));
     expect(existsSync(writtenPath)).toBe(true);
     const content = readFileSync(writtenPath, 'utf8');
     expect(content).toContain('unavailable: gh issue read timeout');
     expect(content).toContain('demo_secret_token=[REDACTED]');
     expect(content).not.toContain('secret-value-123');
-    expect(content).toContain('codegraph: unavailable (codegraph offline)');
+    expect(content).toContain('codegraph: unavailable');
+    expect(content).not.toContain('Authorization:');
+    expect(content).not.toContain('cg-secret');
     expect(content).toContain('Required / CI: success');
+    // Re-running refreshes a valid harness-owned packet cleanly, while local user edits refuse overwrite.
+    expect(() => ensureWorktreeReviewInputFile(ignoredCase.worktree, 1, 1, `${content}`)).not.toThrow();
+    writeFileSync(writtenPath, `${content}\nlocal-edit\n`, 'utf8');
+    expect(() => ensureWorktreeReviewInputFile(ignoredCase.worktree, 1, 1, content)).toThrow('non-harness or locally modified');
     const excludeAfter = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : null;
     expect(excludeAfter).toBe(excludeBefore);
     expect(gitIn(ignoredCase.worktree, 'status', '--porcelain')).toBe('');
@@ -1407,28 +1414,75 @@ test('executeReview writes offline review-input packet into real linked worktree
 
     const packet = (p.tabs[0]!.argv as string[]).at(-1)!;
     expect(packet).toContain('Read .repo-harness/review-input/1-1.md first (online fallback: gh pr view 1 --comments)');
-    expect(packet).toContain('codegraph: unavailable (codegraph offline)');
+    expect(packet).toContain('codegraph: unavailable');
+    expect(packet).not.toContain('Authorization:');
     gitIn(ignoredCase.primary, 'worktree', 'remove', '--force', ignoredCase.worktree);
     expect(existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : null).toBe(excludeBefore);
   } finally {
     rmSync(ignoredCase.base, { recursive: true, force: true });
   }
 
-  // Case B: unignored repo using linked worktree -> resolves shared git info/exclude idempotently without ENOTDIR and keeps git status clean.
+  // Case B: unignored repo using linked worktree -> resolves shared git info/exclude idempotently without ENOTDIR and refuses tracked/user/negated destinations.
   const unignoredCase = makePrimaryAndLinked(false);
   try {
     const excludeFile = gitIn(unignoredCase.primary, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').trim();
-    const first = ensureReviewInputExclude(unignoredCase.worktree);
+    const target77 = reviewInputRelativePath(77, 2);
+    const first = ensureReviewInputExclude(unignoredCase.worktree, target77);
     expect(first.excludeModified).toBe(true);
-    const second = ensureReviewInputExclude(unignoredCase.worktree);
+    const second = ensureReviewInputExclude(unignoredCase.worktree, target77);
     expect(second.excludeModified).toBe(false);
     const outFile = ensureWorktreeReviewInputFile(unignoredCase.worktree, 77, 2, '# offline packet\n');
     expect(existsSync(outFile)).toBe(true);
+    // Untracked user file without ownership header is never overwritten.
+    expect(() => ensureWorktreeReviewInputFile(unignoredCase.worktree, 77, 2, '# replacement\n')).toThrow('non-harness or locally modified');
+    expect(readFileSync(outFile, 'utf8')).toBe('# offline packet\n');
     expect(readFileSync(excludeFile, 'utf8').match(/^\.repo-harness\/review-input\/$/gmu)).toHaveLength(1);
     expect(gitIn(unignoredCase.worktree, 'status', '--porcelain')).toBe('');
     expect(gitIn(unignoredCase.primary, 'status', '--porcelain')).toBe('');
+
+    // Tracked packet path refuses overwrite and executeReview records per-PR refusal while continuing healthy PRs.
+    const trackedPath = join(unignoredCase.worktree, reviewInputRelativePath(1, 1));
+    mkdirSync(join(unignoredCase.worktree, '.repo-harness', 'review-input'), { recursive: true });
+    writeFileSync(trackedPath, 'tracked-user-doc\n', 'utf8');
+    gitIn(unignoredCase.worktree, 'add', '-f', reviewInputRelativePath(1, 1));
+    expect(() => ensureWorktreeReviewInputFile(unignoredCase.worktree, 1, 1, 'overwrite')).toThrow('tracked review-input path');
+    const batchPorts = ports({
+      worktree: () => ({ path: unignoredCase.worktree }),
+      writeReviewInputFile: undefined,
+      pullRequests: new Map([[1, pr(1)], [2, pr(2)]]),
+    });
+    const batchRes = await executeReview(plan([pr(1), pr(2)]), context, batchPorts);
+    expect(batchRes.refused).toHaveLength(1);
+    expect(batchRes.refused[0]!.pr).toBe(1);
+    expect(batchRes.started.map(entry => entry.pr)).toEqual([2]);
   } finally {
     rmSync(unignoredCase.base, { recursive: true, force: true });
+  }
+
+  // Case C: `.gitignore` covering `check.md` only or negating `!<pr>-<round>.md` does not skip exclude addition and keeps `git status --porcelain` clean (#3861 F8).
+  const checkOnlyCase = makePrimaryAndLinked(false);
+  try {
+    writeFileSync(join(checkOnlyCase.worktree, '.gitignore'), '.repo-harness/review-input/check.md\n', 'utf8');
+    gitIn(checkOnlyCase.worktree, 'add', '.gitignore');
+    gitIn(checkOnlyCase.worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'check-only ignore');
+    const resCheckOnly = ensureReviewInputExclude(checkOnlyCase.worktree, reviewInputRelativePath(80, 1));
+    expect(resCheckOnly.excludeModified).toBe(true);
+    ensureWorktreeReviewInputFile(checkOnlyCase.worktree, 80, 1, '# check-only\n');
+    expect(gitIn(checkOnlyCase.worktree, 'status', '--porcelain')).toBe('');
+  } finally {
+    rmSync(checkOnlyCase.base, { recursive: true, force: true });
+  }
+  const negBeforeExcludeCase = makePrimaryAndLinked(false);
+  try {
+    writeFileSync(join(negBeforeExcludeCase.worktree, '.gitignore'), '.repo-harness/review-input/*\n!.repo-harness/review-input/82-1.md\n', 'utf8');
+    gitIn(negBeforeExcludeCase.worktree, 'add', '.gitignore');
+    gitIn(negBeforeExcludeCase.worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'negated packet');
+    const resNeg = ensureReviewInputExclude(negBeforeExcludeCase.worktree, reviewInputRelativePath(82, 1));
+    expect(resNeg.excludeModified).toBe(true);
+    ensureWorktreeReviewInputFile(negBeforeExcludeCase.worktree, 82, 1, '# negated-in-gitignore\n');
+    expect(gitIn(negBeforeExcludeCase.worktree, 'status', '--porcelain')).toBe('');
+  } finally {
+    rmSync(negBeforeExcludeCase.base, { recursive: true, force: true });
   }
 });
 
@@ -1445,24 +1499,28 @@ test('review-input writer and guarded CodeGraph sync refuse symlinks escaping wo
     const cgWt = join(base, 'cg-wt');
     mkdirSync(cgWt, { recursive: true });
     symlinkSync(outside, join(cgWt, '.codegraph'));
-    let spawned = false;
-    const symlinkRes = syncWorktreeCodeGraph(cgWt, undefined, () => {
-      spawned = true;
-      return { status: 0, stdout: '{}', stderr: '' };
+    let calledPort = false;
+    const symlinkRes = syncWorktreeCodeGraph(cgWt, {
+      port: {
+        syncWorktreeIndex: () => {
+          calledPort = true;
+          return { status: 'ready' };
+        },
+      },
     });
-    expect(spawned).toBe(false);
+    expect(calledPort).toBe(false);
     expect(symlinkRes.status).toBe('unavailable');
 
     const okWt = join(base, 'ok-wt');
     mkdirSync(join(okWt, 'scripts'), { recursive: true });
-    writeFileSync(join(okWt, 'scripts', 'ensure-codegraph.sh'), '#!/bin/sh\n', 'utf8');
-    const failRes = syncWorktreeCodeGraph(okWt, undefined, () => ({ status: 1, stdout: '', stderr: 'codegraph unavailable' }));
+    writeFileSync(join(okWt, 'scripts', 'ensure-codegraph.sh'), '#!/bin/sh\nexit 99\n', 'utf8');
+    const failRes = syncWorktreeCodeGraph(okWt, {
+      port: { syncWorktreeIndex: () => ({ status: 'unavailable', reason: 'codegraph unavailable' }) },
+    });
     expect(failRes).toEqual({ status: 'unavailable', reason: 'codegraph unavailable' });
-    const readyRes = syncWorktreeCodeGraph(okWt, undefined, () => ({
-      status: 0,
-      stdout: JSON.stringify({ codegraph: { project_index: { status: 'up-to-date' } } }),
-      stderr: '',
-    }));
+    const readyRes = syncWorktreeCodeGraph(okWt, {
+      port: { syncWorktreeIndex: () => ({ status: 'ready' }) },
+    });
     expect(readyRes).toEqual({ status: 'ready' });
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -1517,7 +1575,7 @@ test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confi
   expect(secondReview(directReadPending, 'high', { low_tier_skip: true }, ['src/b.ts', 'tests/b.test.ts'])).toBe('pending');
   expect(gatekeeperReview(directReadPending, confinedCarriedPasses(directReadPending, ['src/b.ts', 'tests/b.test.ts'], { forbidI1I2: true }))).toBe('pass');
   const [directStart] = planReview({
-    board: { ...board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true })]), autopilot: { low_tier_skip: true } },
+    board: { ...board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true, round3_fix_confined: true })]), autopilot: { low_tier_skip: true } },
     comments: new Map([[1, directR2Pending]]),
     gatekeeper: gkConfig,
     reviewer: claudeReviewer,
@@ -1651,4 +1709,114 @@ test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confi
     reviewer: claudeReviewer,
   });
   expect(round4Skip).toMatchObject({ pr: 1, action: 'skip', reason: 'review_round_cap' });
+
+  // 6) F4: Single-seat Medium R1 FAIL -> R2 FAIL -> confined R3 fix schedules gatekeeper (delta_from: SHA2), accepts matching seat only.
+  const medR2PendingComments = page(
+    marker(SHA1, 'https://example.test/m1-med', 'gatekeeper'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'FAIL', 'different-family', fA, 40),
+    marker(SHA2, 'https://example.test/m2-med', 'gatekeeper'),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'FAIL', 'different-family', fB, 41),
+  );
+  const medR2Read = { state: 'open', head_sha: SHA3, comments: medR2PendingComments } as unknown as BoardPullRequestReadV1;
+  expect(round3FixCheckContext(medR2Read)).toMatchObject({ source_sha: SHA2, target_sha: SHA3, fail_seat: 'gatekeeper', blocking_paths: ['src/b.ts'] });
+  expect(isRound3FixCheckConfined(medR2Read, ['src/b.ts', 'tests/b.test.ts'])).toBe(true);
+  expect(isRound3FixCheckConfined(medR2Read, ['src/b.ts', 'src/outside.ts'])).toBe(false);
+  const [medR3Start] = planReview({
+    board: board([pr(1, { head_sha: SHA3, tier: 'medium', writer_family: 'anthropic', round3_fix_confined: true })]),
+    comments: new Map([[1, medR2PendingComments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(medR3Start).toMatchObject({ action: 'start', tier: 'medium', round: 3, seats: [{ seat: 'gatekeeper', delta_from: SHA2 }] });
+  const [medR3Unconfined] = planReview({
+    board: board([pr(1, { head_sha: SHA3, tier: 'medium', writer_family: 'anthropic', round3_fix_confined: false })]),
+    comments: new Map([[1, medR2PendingComments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(medR3Unconfined).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+  const medR3PassRightSeat = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...medR2PendingComments.comments, ...mkPair('gatekeeper', 'codex', models.codex, SHA3, 3, 'PASS', 'different-family', [], 42)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(medR3PassRightSeat, check, ['medium'], 'medium', false, ['src/b.ts']).status).toBe('accepted');
+  const medR3PassWrongSeat = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...medR2PendingComments.comments, ...mkPair('reviewer', 'pi', models.deepseek, SHA3, 3, 'PASS', 'different-family', [], 43)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(medR3PassWrongSeat, check, ['medium'], 'medium', false, ['src/b.ts']).status).toBe('not_accepted');
+
+  // 7) F4: High `--gatekeeper-light` multi-hop R1->R2->R3 keeps R1 reviewer PASS across gatekeeper family switches, and rejects wrong-seat R3 PASS.
+  const lightModel = 'gemini-4-neon-xhigh';
+  const lightGkConfig: SeatRouteV1 = { id: 'gatekeeper-light', seat: { ...DEFAULT_SEATS_CONFIG.gatekeeper, runtime: 'pi', model: lightModel }, line: 'gatekeeper: gatekeeper-light (pi gemini-4-neon-xhigh)' };
+  const lightMultiComments = page(
+    marker(SHA1, 'https://example.test/ml-1-gk', 'gatekeeper'),
+    marker(SHA1, 'https://example.test/ml-1-rv', 'reviewer'),
+    ...mkPair('reviewer', 'claude', models.claude, SHA1, 1, 'PASS', 'same-family', [], 50),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'FAIL', 'different-family', fA, 51),
+    marker(SHA2, 'https://example.test/ml-2-gk', 'gatekeeper'),
+    ...mkPair('gatekeeper', 'pi', lightModel, SHA2, 2, 'FAIL', 'different-family', fB, 52),
+  );
+  const lightMultiRead = { state: 'open', head_sha: SHA3, comments: lightMultiComments } as unknown as BoardPullRequestReadV1;
+  expect(carriedPassContext(lightMultiRead)).toMatchObject({
+    source_round: 1,
+    target_round: 3,
+    hops: [{ from: SHA1, to: SHA2, blocking_paths: ['src/a.ts'] }, { from: SHA2, to: SHA3, blocking_paths: ['src/b.ts'] }],
+  });
+  const [lightR3Start] = planReview({
+    board: board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'none', second_review: 'recorded', carried_fix_confined: true, round3_fix_confined: true })]),
+    comments: new Map([[1, lightMultiComments]]),
+    gatekeeper: lightGkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(lightR3Start).toMatchObject({ action: 'start', round: 3, seats: [{ seat: 'gatekeeper', reviewer_family: 'google', delta_from: SHA2 }] });
+  const lightMultiPass = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...lightMultiComments.comments, ...mkPair('gatekeeper', 'pi', lightModel, SHA3, 3, 'PASS', 'different-family', [], 53)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(lightMultiPass, check, ['high'], 'high', false, goodHops).status).toBe('accepted');
+  const directWrongSeatR3Pass = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(...directR2Pending.comments, ...mkPair('gatekeeper', 'codex', models.codex, SHA3, 3, 'PASS', 'different-family', [], 54)),
+  } as unknown as BoardPullRequestReadV1;
+  expect(acceptance(directWrongSeatR3Pass, check, ['high'], 'high', false, ['src/b.ts']).status).toBe('not_accepted');
+
+  // 8) F4: Manual R1/R2 reviews without start markers still provide SHA1/SHA2 as delta_from when Seat: attributes the row.
+  const manualR1Comments = page(...mkPair('gatekeeper', 'codex', models.codex, SHA1, 1, 'FAIL', 'different-family', fA, 61));
+  expect(planReview({
+    board: board([pr(1, { head_sha: SHA2, tier: 'medium', writer_family: 'anthropic' })]),
+    comments: new Map([[1, manualR1Comments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  })[0]).toMatchObject({ action: 'start', round: 2, seats: [{ seat: 'gatekeeper', delta_from: SHA1 }] });
+  const manualR2Comments = page(...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'FAIL', 'different-family', fB, 60));
+  const [manualR3Start] = planReview({
+    board: board([pr(1, { head_sha: SHA3, tier: 'medium', writer_family: 'anthropic', round3_fix_confined: true })]),
+    comments: new Map([[1, manualR2Comments]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(manualR3Start).toMatchObject({ action: 'start', round: 3, seats: [{ seat: 'gatekeeper', delta_from: SHA2 }] });
+
+  // 9) F6: Live Round: 3 start marker binds Round 3 to SHA3 (blocks SHA4 as review_round_cap), while released marker allows retry on SHA3.
+  const liveR3Marker = comment(`repo-harness review start\nSubject: ${SHA3}\nSeat: reviewer\nRound: 3\nPR: #1\nReading: fix check since ${SHA2}`, 'https://example.test/m3-rv-live');
+  const [r3MarkerBlocksNewHead] = planReview({
+    board: board([pr(1, { head_sha: SHA4, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true, round3_fix_confined: true })]),
+    comments: new Map([[1, page(...directR2Pending.comments, liveR3Marker)]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(r3MarkerBlocksNewHead).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+  const releasedR3Marker = comment('repo-harness review start status\nClaim: https://example.test/m3-rv-live\nStatus: released', 'https://example.test/m3-rv-rel');
+  const [r3ReleasedAllowsSameHeadRetry] = planReview({
+    board: board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'pass', second_review: 'pending', carried_fix_confined: true, round3_fix_confined: true })]),
+    comments: new Map([[1, page(...directR2Pending.comments, liveR3Marker, releasedR3Marker)]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(r3ReleasedAllowsSameHeadRetry).toMatchObject({ action: 'start', head_sha: SHA3, round: 3, seats: [{ seat: 'reviewer', delta_from: SHA2 }] });
 });

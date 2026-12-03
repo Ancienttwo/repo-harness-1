@@ -1,16 +1,18 @@
-import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { architecturePort, isArchitectureUnavailable, type CodegraphPort } from '../../core/architecture/contracts';
 import type { BoardPullRequestV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { collectBoard, type BoardCollectInput, BoardCollectError, readRepositoryId, runGhText } from './collect';
 import { isPathInside } from '../path-containment';
 import { piSeatStartupFailedMessage } from '../../core/board/pi-seat-startup';
 import {
   extractOpenReviewPublishThreads,
+  isHarnessOwnedReviewInput,
   planReview,
   renderReviewInputDocument,
   reviewGateSkip,
+  reviewInputRelativePath,
   reviewPacket,
   reviewPacketHeader,
   REVIEW_LAUNCH_LINE,
@@ -350,21 +352,55 @@ function assertSafeWorktreeDirectory(realRoot: string, dirPath: string, label: s
   return realDir;
 }
 
-/**
- * Ensure `<worktree>/.repo-harness/review-input/` is ignored by git without assuming `<worktree>/.git` is a directory
- * and without mutating shared `info/exclude` when `.gitignore` or another exclude rule already covers it.
- */
-export function ensureReviewInputExclude(worktreePath: string): { readonly excludeModified: boolean; readonly excludePath: string | null } {
-  const env = withoutRepositorySelectingGitEnv();
-  const check = gitSpawnSync(['-C', worktreePath, 'check-ignore', '-q', '.repo-harness/review-input/check.md'], { env, encoding: 'utf8' });
+function isSafeRelativeReviewInputPath(relativeTargetPath: string): boolean {
+  if (relativeTargetPath === '' || relativeTargetPath.startsWith('/') || relativeTargetPath.includes('\0')) return false;
+  const segments = relativeTargetPath.replace(/\\/gu, '/').split('/');
+  return segments.every(seg => seg !== '' && seg !== '.' && seg !== '..');
+}
+
+function isGitPathIgnored(worktreePath: string, env: NodeJS.ProcessEnv, relativeTargetPath: string): boolean {
+  const check = gitSpawnSync(['-C', worktreePath, 'check-ignore', '-v', '-z', '--stdin'], {
+    env,
+    encoding: 'utf8',
+    input: `${relativeTargetPath}\0`,
+  });
   if (check.error !== undefined) {
     throw new BoardCollectError(`git check-ignore failed in ${worktreePath}: ${check.error.message}`);
   }
-  if (check.status === 0) {
-    return { excludeModified: false, excludePath: null };
-  }
-  if (check.status !== 1) {
+  if (check.status === 1) return false;
+  if (check.status !== 0) {
     throw new BoardCollectError(`git check-ignore exited ${String(check.status)} in ${worktreePath}: ${(check.stderr ?? '').trim()}`);
+  }
+  // `-v -z --stdin` emits `<source>\0<linenum>\0<pattern>\0<pathname>\0`; negated patterns (`!...`) leave the path visible.
+  const parts = check.stdout.split('\0');
+  const pattern = parts.length >= 4 ? parts[2]! : '';
+  return pattern !== '' && !pattern.startsWith('!');
+}
+
+/**
+ * Ensure `<worktree>/<relativeTargetPath>` is untracked and ignored by git without assuming `<worktree>/.git` is a directory,
+ * without mutating shared `info/exclude` when already ignored, and failing closed if still unignored afterward.
+ */
+export function ensureReviewInputExclude(
+  worktreePath: string,
+  relativeTargetPath: string,
+): { readonly excludeModified: boolean; readonly excludePath: string | null } {
+  if (!isSafeRelativeReviewInputPath(relativeTargetPath)) {
+    throw new BoardCollectError(`invalid relative review-input path: ${relativeTargetPath}`);
+  }
+  const env = withoutRepositorySelectingGitEnv();
+  const lsFiles = gitSpawnSync(['-C', worktreePath, 'ls-files', '--error-unmatch', '--', relativeTargetPath], { env, encoding: 'utf8' });
+  if (lsFiles.error !== undefined) {
+    throw new BoardCollectError(`git ls-files failed in ${worktreePath}: ${lsFiles.error.message}`);
+  }
+  if (lsFiles.status === 0) {
+    throw new BoardCollectError(`refusing tracked review-input path in ${worktreePath}: ${relativeTargetPath}`);
+  }
+  if (lsFiles.status !== 1) {
+    throw new BoardCollectError(`git ls-files exited ${String(lsFiles.status)} in ${worktreePath}: ${(lsFiles.stderr ?? '').trim()}`);
+  }
+  if (isGitPathIgnored(worktreePath, env, relativeTargetPath)) {
+    return { excludeModified: false, excludePath: null };
   }
   const revParse = gitSpawnSync(['-C', worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], { env, encoding: 'utf8' });
   if (revParse.error !== undefined || revParse.status !== 0 || revParse.stdout.trim() === '') {
@@ -378,15 +414,26 @@ export function ensureReviewInputExclude(worktreePath: string): { readonly exclu
   mkdirSync(dirname(excludePath), { recursive: true });
   const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
   const alreadyListed = existing.split(/\r?\n/u).some(line => line.trim() === REVIEW_INPUT_IGNORE_ENTRY || line.trim() === '.repo-harness/review-input');
-  if (alreadyListed) {
-    return { excludeModified: false, excludePath };
+  let excludeModified = false;
+  if (!alreadyListed) {
+    const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
+    writeFileSync(excludePath, `${existing}${prefix}${REVIEW_INPUT_IGNORE_ENTRY}\n`, 'utf8');
+    excludeModified = true;
   }
-  const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
-  writeFileSync(excludePath, `${existing}${prefix}${REVIEW_INPUT_IGNORE_ENTRY}\n`, 'utf8');
-  return { excludeModified: true, excludePath };
+  if (!isGitPathIgnored(worktreePath, env, relativeTargetPath)) {
+    throw new BoardCollectError(`refusing visible review-input destination in ${worktreePath}: ${relativeTargetPath} remains unignored by Git`);
+  }
+  return { excludeModified, excludePath };
 }
 
-/** Write `<worktree>/.repo-harness/review-input/<pr>-<round>.md`, verifying symlink containment and git ignore cleanliness. */
+function writeAllSync(fd: number, data: Buffer): void {
+  let offset = 0;
+  while (offset < data.length) {
+    offset += writeSync(fd, data, offset, data.length - offset);
+  }
+}
+
+/** Write `<worktree>/.repo-harness/review-input/<pr>-<round>.md`, verifying ownership, symlink containment, and git ignore cleanliness. */
 export function ensureWorktreeReviewInputFile(worktreePath: string, pr: number, round: number, content: string): string {
   if (!Number.isSafeInteger(pr) || pr < 1 || !Number.isSafeInteger(round) || round < 1) {
     throw new BoardCollectError(`invalid PR or round for review-input path: PR #${pr}, round ${round}`);
@@ -396,43 +443,61 @@ export function ensureWorktreeReviewInputFile(worktreePath: string, pr: number, 
     throw new BoardCollectError(`worktree directory does not exist for review-input: ${worktreePath}`);
   }
   const realRoot = realpathSync.native(worktreePath);
+  const relativePath = reviewInputRelativePath(pr, round);
   const dotHarnessDir = join(realRoot, '.repo-harness');
-  assertSafeWorktreeDirectory(realRoot, dotHarnessDir, '.repo-harness');
   const reviewInputDir = join(dotHarnessDir, 'review-input');
+  for (const [candidate, label] of [[dotHarnessDir, '.repo-harness'], [reviewInputDir, '.repo-harness/review-input']] as const) {
+    const existingStat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (existingStat !== undefined && (existingStat.isSymbolicLink() || !existingStat.isDirectory())) {
+      throw new BoardCollectError(`unsafe review-input path: ${label} must be a regular directory inside the worktree`);
+    }
+  }
+  ensureReviewInputExclude(realRoot, relativePath);
+  assertSafeWorktreeDirectory(realRoot, dotHarnessDir, '.repo-harness');
   const realInputDir = assertSafeWorktreeDirectory(realRoot, reviewInputDir, '.repo-harness/review-input');
   const filePath = join(realInputDir, `${pr}-${round}.md`);
+  try {
+    writeFileSync(filePath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    return filePath;
+  } catch (error) {
+    const code = isRecord(error) ? error.code : undefined;
+    if (code !== 'EEXIST') throw error;
+  }
   const fileStat = lstatSync(filePath, { throwIfNoEntry: false });
-  if (fileStat !== undefined && (fileStat.isSymbolicLink() || !fileStat.isFile())) {
+  if (fileStat === undefined || fileStat.isSymbolicLink() || !fileStat.isFile()) {
     throw new BoardCollectError(`unsafe review-input file: ${filePath} must not be a symlink or directory`);
   }
-  ensureReviewInputExclude(realRoot);
-  writeFileSync(filePath, content, 'utf8');
+  if (!isPathInside(realInputDir, realpathSync.native(filePath))) {
+    throw new BoardCollectError(`unsafe review-input path: ${filePath} resolves outside the worktree`);
+  }
+  const nofollow = constants.O_NOFOLLOW ?? 0;
+  const readFd = openSync(filePath, constants.O_RDONLY | nofollow);
+  let existing: string;
+  try {
+    if (!fstatSync(readFd).isFile()) {
+      throw new BoardCollectError(`unsafe review-input file: ${filePath} must be a regular file`);
+    }
+    existing = readFileSync(readFd, 'utf8');
+  } finally {
+    closeSync(readFd);
+  }
+  if (!isHarnessOwnedReviewInput(existing, pr, round)) {
+    throw new BoardCollectError(`refusing to overwrite non-harness or locally modified review-input file: ${relativePath}`);
+  }
+  const writeFd = openSync(filePath, constants.O_WRONLY | constants.O_TRUNC | nofollow, 0o600);
+  try {
+    if (!fstatSync(writeFd).isFile()) {
+      throw new BoardCollectError(`unsafe review-input file: ${filePath} must be a regular file`);
+    }
+    writeAllSync(writeFd, Buffer.from(content, 'utf8'));
+  } finally {
+    closeSync(writeFd);
+  }
   return filePath;
 }
 
-export type CodeGraphSyncRunner = (
-  command: string,
-  args: readonly string[],
-  options: { readonly cwd: string; readonly timeout: number },
-) => { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: Error };
-
-const defaultCodeGraphRunner: CodeGraphSyncRunner = (command, args, options) => {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd,
-    encoding: 'utf8',
-    timeout: options.timeout,
-    env: withoutRepositorySelectingGitEnv(),
-  });
-  return {
-    status: result.status,
-    stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
-    ...(result.error ? { error: result.error } : {}),
-  };
-};
-
-function assertSafeWorktreeCodeGraphTarget(realRoot: string): void {
-  const configuredDir = process.env.CODEGRAPH_DIR;
+function assertSafeWorktreeCodeGraphTarget(realRoot: string, env: NodeJS.ProcessEnv = process.env): void {
+  const configuredDir = env.CODEGRAPH_DIR;
   if (configuredDir !== undefined && configuredDir !== '.codegraph') {
     throw new BoardCollectError(`CodeGraph resolves ${configuredDir} instead of .codegraph; refusing unchecked destination`);
   }
@@ -452,44 +517,21 @@ function assertSafeWorktreeCodeGraphTarget(realRoot: string): void {
 }
 
 /**
- * Run guarded CodeGraph sync in `<worktree>`: validates `.codegraph` destination against symlinks escaping `<worktree>`,
- * then runs `scripts/ensure-codegraph.sh --sync --no-install-deps --json --repo <worktree>`.
- * Degrades cleanly to `{ status: 'unavailable', reason }` whenever validation or sync fails.
+ * Run guarded CodeGraph sync in `<worktree>` via the registered trusted `codegraph` architecture port
+ * (never executing checkout-local scripts). Degrades cleanly to `{ status: 'unavailable', reason }`.
  */
 export function syncWorktreeCodeGraph(
   worktreePath: string,
-  repoRoot?: string,
-  runCommand: CodeGraphSyncRunner = defaultCodeGraphRunner,
+  options?: { readonly port?: Pick<CodegraphPort, 'syncWorktreeIndex'>; readonly env?: NodeJS.ProcessEnv },
 ): ReviewCodeGraphStateV1 {
   try {
     const realRoot = realpathSync.native(worktreePath);
-    assertSafeWorktreeCodeGraphTarget(realRoot);
-    const candidates = [join(realRoot, 'scripts', 'ensure-codegraph.sh'), ...(repoRoot ? [join(repoRoot, 'scripts', 'ensure-codegraph.sh')] : [])];
-    const scriptPath = candidates.find(candidate => lstatSync(candidate, { throwIfNoEntry: false })?.isFile() === true);
-    if (scriptPath === undefined) {
-      return { status: 'unavailable', reason: 'scripts/ensure-codegraph.sh not found' };
+    assertSafeWorktreeCodeGraphTarget(realRoot, options?.env);
+    const port = options?.port ?? architecturePort('codegraph');
+    if (isArchitectureUnavailable(port)) {
+      return { status: 'unavailable', reason: port.code };
     }
-    const result = runCommand('bash', [scriptPath, '--sync', '--no-install-deps', '--json', '--repo', realRoot], {
-      cwd: realRoot,
-      timeout: CODEGRAPH_SYNC_TIMEOUT_MS,
-    });
-    if (result.error !== undefined || result.status !== 0) {
-      const detail = (result.error?.message || result.stderr || `exit ${String(result.status)}`).replace(/\s+/gu, ' ').trim();
-      return { status: 'unavailable', reason: detail === '' ? 'ensure-codegraph.sh failed' : detail.slice(0, 240) };
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(result.stdout);
-    } catch {
-      return { status: 'unavailable', reason: 'ensure-codegraph.sh returned invalid JSON' };
-    }
-    const cg = isRecord(parsed) && isRecord(parsed.codegraph) ? parsed.codegraph : null;
-    const projectIndex = cg !== null && isRecord(cg.project_index) ? cg.project_index : null;
-    if (projectIndex?.status !== 'up-to-date') {
-      const indexStatus = typeof projectIndex?.status === 'string' ? projectIndex.status : 'unknown';
-      return { status: 'unavailable', reason: `CodeGraph index status is ${indexStatus}` };
-    }
-    return { status: 'ready' };
+    return port.syncWorktreeIndex(realRoot, { env: options?.env, timeoutMs: CODEGRAPH_SYNC_TIMEOUT_MS });
   } catch (error) {
     return { status: 'unavailable', reason: errorMessage(error).slice(0, 240) };
   }
@@ -501,7 +543,7 @@ function markerBody(decision: StartDecision, start: ReviewSeatStartV1): string {
     : decision.round === 3
       ? `fix check since ${start.delta_from}`
       : `delta review since ${start.delta_from}`;
-  return [REVIEW_START_HEADER, `Subject: ${decision.head_sha}`, `Seat: ${start.seat}`, `PR: #${decision.pr}`, `Reading: ${reading}`].join('\n');
+  return [REVIEW_START_HEADER, `Subject: ${decision.head_sha}`, `Seat: ${start.seat}`, `Round: ${decision.round}`, `PR: #${decision.pr}`, `Reading: ${reading}`].join('\n');
 }
 
 function agyBinding(header: string, ports: ReviewPorts): AgyReviewBinding & { readonly launchId: string } {
@@ -517,7 +559,7 @@ function agyBinding(header: string, ports: ReviewPorts): AgyReviewBinding & { re
  * without a second one of the other. A launch that may have created the tab keeps its marker and stops, because a retry could
  * start a second seat of that role for the head.
  */
-export async function executeReview(decisions: readonly ReviewDecisionV1[], context: { readonly repositoryId: string; readonly parent: number; readonly space: string; readonly dry_run: boolean; readonly gatekeeper: SeatRouteV1; readonly reviewer: SeatConfigV1; readonly repo_root?: string; readonly observe?: ReviewObserver }, ports: ReviewPorts): Promise<Omit<ReviewResultV1, 'decisions'>> {
+export async function executeReview(decisions: readonly ReviewDecisionV1[], context: { readonly repositoryId: string; readonly parent: number; readonly space: string; readonly dry_run: boolean; readonly gatekeeper: SeatRouteV1; readonly reviewer: SeatConfigV1; readonly observe?: ReviewObserver }, ports: ReviewPorts): Promise<Omit<ReviewResultV1, 'decisions'>> {
   const started: Array<ReviewResultV1['started'][number]> = [];
   const refused: Array<ReviewResultV1['refused'][number]> = [];
   if (context.dry_run) return { started, refused };
@@ -535,7 +577,7 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
       : undefined;
     const codegraph = ports.syncCodeGraph
       ? ports.syncCodeGraph(worktree.path)
-      : syncWorktreeCodeGraph(worktree.path, context.repo_root);
+      : syncWorktreeCodeGraph(worktree.path);
     const prBoard = ports.pullRequests?.get(decision.pr);
     const closedIssues = prBoard?.closes ?? ports.closingIssues?.get(decision.pr) ?? [];
     const issueReads: ReviewIssueReadV1[] = closedIssues.map(issue => (
@@ -558,7 +600,12 @@ export async function executeReview(decisions: readonly ReviewDecisionV1[], cont
       draft_fast_check: prBoard?.draft_fast_check,
       codegraph,
     });
-    (ports.writeReviewInputFile ?? ensureWorktreeReviewInputFile)(worktree.path, decision.pr, decision.round, reviewInputDoc);
+    try {
+      (ports.writeReviewInputFile ?? ensureWorktreeReviewInputFile)(worktree.path, decision.pr, decision.round, reviewInputDoc);
+    } catch (error) {
+      refuse(decision.pr, errorMessage(error));
+      continue;
+    }
     const launches: Array<{
       readonly start: ReviewSeatStartV1;
       readonly runtime: SeatConfigV1['runtime'];
@@ -687,7 +734,7 @@ export async function runReview(input: ReviewInput): Promise<ReviewResultV1> {
     const seatTerminals = terminalsRead.status === 'observed' ? terminalsRead.terminals : [];
     const closingIssues = new Map(board.pull_requests.map(pr => [pr.number, pr.closes]));
     const pullRequests = new Map(open.map(pr => [pr.number, pr]));
-    return { decisions, ...await executeReview(decisions, { repositoryId, parent: input.parent, space: input.space, dry_run: input.dry_run, gatekeeper, reviewer: seats.reviewer, repo_root: input.repo_root, observe: input.observe }, {
+    return { decisions, ...await executeReview(decisions, { repositoryId, parent: input.parent, space: input.space, dry_run: input.dry_run, gatekeeper, reviewer: seats.reviewer, observe: input.observe }, {
       worktree: (ref, sha) => worktreeAt(input, ref, sha),
       comment: (pr, body) => runGhText(input, ['pr', 'comment', String(pr), '--body-file', '-'], body),
       openReviewThreads: (pr, beforeRound) => readOpenReviewThreads(input, pr, beforeRound),
@@ -695,7 +742,7 @@ export async function runReview(input: ReviewInput): Promise<ReviewResultV1> {
       pullRequests,
       readPullRequestBody: pr => readGhPullRequestBody(input, pr),
       readIssueBody: issue => readGhIssueBody(input, issue),
-      syncCodeGraph: worktreePath => syncWorktreeCodeGraph(worktreePath, input.repo_root),
+      syncCodeGraph: worktreePath => syncWorktreeCodeGraph(worktreePath),
       listSpaceTabs: space => herdrAppSpaceTabs(space),
       seatTerminals: () => seatTerminals,
       closingIssues,

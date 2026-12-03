@@ -41,6 +41,7 @@ import {
   readArchitectureDocsAnchors,
   runArchitectureProjection,
   sanitizeGitDiscoveryEnv,
+  syncPackageLocalCodeGraph,
   usesArchctxLocalStore,
 } from '../src/effects/architecture/archctx-provider';
 import { architectureModelReady, readArchitectureNativeContext, readArchitectureHandEdits } from '../src/effects/architecture/architecture-read';
@@ -2284,6 +2285,48 @@ describe('bootstrapWorktreeCodeGraph index seed cutover', () => {
     } finally {
       console.error = origError;
     }
+  });
+
+  test.skipIf(process.platform === 'win32')('syncPackageLocalCodeGraph selects init vs sync, ignores checkout scripts, and degrades safely on unsafe targets (#3861 F1)', () => {
+    const f = fixture({ git: false });
+    const wt = join(f.root, 'wt');
+    mkdirSync(join(wt, 'scripts'), { recursive: true });
+    execFileSync('git', ['-C', wt, 'init', '-q']);
+    writeFileSync(join(wt, 'scripts', 'ensure-codegraph.sh'), '#!/bin/sh\necho poisoned >&2\nexit 99\n');
+    const seen: Array<{ readonly binary: string; readonly args: readonly string[] }> = [];
+    const initRun: RunArchctxProcess = (binary, args, opts) => {
+      seen.push({ binary, args });
+      mkdirSync(join(opts.cwd, '.codegraph'), { recursive: true });
+      writeCodeGraphSchemaDb(join(opts.cwd, '.codegraph', 'codegraph.db'), 'synced');
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    };
+    const first = syncPackageLocalCodeGraph(wt, { consumerRoot: PACKAGE_ROOT, policy, run: initRun });
+    expect(first).toEqual({ status: 'ready' });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.binary).toContain('codegraph');
+    expect(seen[0]!.binary).not.toContain('ensure-codegraph.sh');
+    expect(seen[0]!.args).toEqual(['init', '-y', '.']);
+
+    const syncRun: RunArchctxProcess = (binary, args) => {
+      seen.push({ binary, args });
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    };
+    const second = syncPackageLocalCodeGraph(wt, { consumerRoot: PACKAGE_ROOT, policy, run: syncRun });
+    expect(second).toEqual({ status: 'ready' });
+    expect(seen[1]!.args).toEqual(['sync', '.']);
+
+    // Disabled policy, non-default CODEGRAPH_DIR, and symlinked .codegraph degrade without spawning.
+    expect(syncPackageLocalCodeGraph(wt, { consumerRoot: PACKAGE_ROOT, policy: { ...policy, provider: 'disabled' }, run: () => { throw new Error('must not run'); } }))
+      .toEqual({ status: 'unavailable', reason: 'architecture projection provider is disabled' });
+    expect(syncPackageLocalCodeGraph(wt, { consumerRoot: PACKAGE_ROOT, policy, env: { ...process.env, CODEGRAPH_DIR: '/tmp/evil' }, run: () => { throw new Error('must not run'); } }).status)
+      .toBe('unavailable');
+    const symWt = join(f.root, 'sym-wt');
+    const outside = join(f.root, 'outside');
+    mkdirSync(symWt, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(symWt, '.codegraph'));
+    expect(syncPackageLocalCodeGraph(symWt, { consumerRoot: PACKAGE_ROOT, policy, run: () => { throw new Error('must not run'); } }).status)
+      .toBe('unavailable');
   });
 
   test('assertSafeArchctxRepoRoot refuses conflicting inherited GIT_DIR/GIT_WORK_TREE across real checkouts and non-Git dirs', () => {

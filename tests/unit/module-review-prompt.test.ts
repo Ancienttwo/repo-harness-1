@@ -10,7 +10,7 @@ import { sha256Hex } from '../../src/core/evidence/sha256';
 import type { JsonValue } from '../../src/core/evidence/types';
 import { canonicalize } from '../../src/core/evidence/canonical-json';
 import { redactMcpText } from '../../src/cli/mcp/redaction';
-import { renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
+import { extractIssueReviewSections, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
 import { containsSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { MODULE_DOC, MODULE_FLOW, MODULE_ID, MODULE_NODE, fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository, projectionCheckResult } from '../helpers/module-repository';
 
@@ -695,10 +695,12 @@ describe('offline review-input document and packet rendering (#3861)', () => {
       },
       required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [{ name: 'Required / CI', status: 'success' }] },
       draft_fast_check: { status: 'failure', completed_at: '2026-12-03T10:09:00Z', contexts: [{ name: 'Typecheck', status: 'failure' }] },
-      codegraph: { status: 'unavailable', reason: 'ensure-codegraph.sh failed' },
+      codegraph: { status: 'unavailable', reason: 'Authorization: Bearer secret-cg-token-999' },
     });
 
-    expect(doc).toContain('codegraph: unavailable (ensure-codegraph.sh failed)');
+    expect(doc).toContain('codegraph: unavailable');
+    expect(doc).not.toContain('secret-cg-token-999');
+    expect(doc).not.toContain('Authorization:');
     expect(doc).toContain('## 1. Closed Issues');
     expect(doc).toContain('#### Goal\nKeep reviewers offline.');
     expect(doc).toContain('#### Do\nWrite .repo-harness/review-input/42-2.md.');
@@ -740,9 +742,78 @@ describe('offline review-input document and packet rendering (#3861)', () => {
       { seat: 'gatekeeper', reviewer_family: 'openai', delta_from: PREV },
       'codex',
       { status: 'observed', threads: [] },
-      { status: 'unavailable', reason: 'ensure-codegraph.sh failed' },
+      { status: 'unavailable', reason: 'Authorization: Bearer secret-cg-token-999' },
     );
     expect(packet).toContain(`Read ${reviewInputRelativePath(42, 2)} first (online fallback: gh pr view 42 --comments). You are read-only.`);
-    expect(packet).toContain('codegraph: unavailable (ensure-codegraph.sh failed)');
+    expect(packet).toContain('codegraph: unavailable');
+    expect(packet).not.toContain('secret-cg-token-999');
+    expect(packet).not.toContain('Authorization:');
+  });
+
+  test('redacts .netrc passwords cleanly without mangling password prose and parses AST section headings (#3861 F3/F7)', () => {
+    const netrcDoc = renderReviewInputDocument({
+      pr: 43,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [103],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 103,
+          title: 'AST + .netrc',
+          body: [
+            '## Goal ##',
+            'Keep `Goal` section.',
+            'machine issue.example.test',
+            '  login ci-bot',
+            '  password netrc-issue-secret # comment',
+            '',
+            '## Current state',
+            '```markdown',
+            '## Acceptance',
+            'FAKE_FENCED_ACCEPTANCE',
+            '```',
+            '',
+            'Acceptance',
+            '---',
+            '- Real AST acceptance item',
+            '',
+            '## Out of scope',
+            'Keep the password check fails and Change your login password when ready prose intact.',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: 'machine pr.example.test login alice password "netrc-pr-secret"\ndefault login bob password netrc-default-pw\nthe password check fails',
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+
+    for (const secretValue of ['netrc-issue-secret', 'netrc-pr-secret', 'netrc-default-pw']) {
+      expect(netrcDoc).not.toContain(secretValue);
+    }
+    expect(netrcDoc).toContain('password [REDACTED] # comment');
+    expect(netrcDoc).toContain('machine pr.example.test login alice password [REDACTED]');
+    expect(netrcDoc).toContain('default login bob password [REDACTED]');
+    expect(netrcDoc).toContain('the password check fails and Change your login password when ready prose intact.');
+    expect(netrcDoc).toContain('#### Acceptance\n- Real AST acceptance item');
+    expect(netrcDoc).not.toContain('FAKE_FENCED_ACCEPTANCE');
+
+    const extracted = extractIssueReviewSections([
+      '## Goal ##',
+      'Top goal.',
+      '```md',
+      '## Acceptance',
+      'Fake fenced.',
+      '```',
+      '',
+      'Acceptance',
+      '---',
+      '- Real item.',
+    ].join('\n'));
+    expect(extracted.Goal).toContain('Top goal.');
+    expect(extracted.Acceptance).toBe('- Real item.');
   });
 });

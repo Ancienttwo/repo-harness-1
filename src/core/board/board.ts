@@ -107,6 +107,8 @@ export interface BoardPullRequestV1 {
   readonly gatekeeper_review: BoardGatekeeperReviewV1;
   /** Present on open fix-head carry candidates (Medium, auto-pilot dual, or round-3); true only when every hop delta stays within that hop's P0/P1 finding files + tests (and avoids I1/I2 paths under dual). */
   readonly carried_fix_confined?: boolean;
+  /** Present on open Round-3 fix-check candidates (`round3FixCheckContext !== null`); true only when the Round-2->Round-3 delta is observed and confined (and non-I1/I2 under dual). */
+  readonly round3_fix_confined?: boolean;
   /** The `Model:` values published by the newest branch-matched writer claims. */
   readonly writer_models: readonly string[];
   /** The shared model family of those claims when the board can establish it. */
