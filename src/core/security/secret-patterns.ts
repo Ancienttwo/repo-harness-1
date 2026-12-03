@@ -76,9 +76,19 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
   const core = caseInsensitive ? SECRET_ASSIGNMENT_EXTENDED_CORE : SECRET_ASSIGNMENT_CORE;
   const keyClass = caseInsensitive ? '[A-Za-z0-9_-]' : '[A-Z0-9_]';
   const bare = `(?=${keyClass}*${core})${keyClass}+`;
-  const keyExpr = allowQuoted ? `(?:(["'])${bare}\\1|${bare})` : bare;
-  const boundary = allowQuoted ? '(?:^|[^\\w"\'])' : '(?:^|[^\\w])';
-  return new RegExp(`${boundary}${keyExpr}[ \\t]*[:=][ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  // Negative lookbehind prevents rescanning inside long runs of key characters (such as `'-'.repeat(65536)`,
+  // `'a'.repeat(65536)`, or `'_'.repeat(65536)`) while allowing bare keys right after punctuation/backticks
+  // (for example `.npmrc` `//registry.npmjs.org/:_authToken=...` or inline `` `_authToken=...` ``).
+  const keyBoundary = caseInsensitive ? '(?<![A-Za-z0-9_-])' : '(?<!\\w)';
+  const bareAssign = `${keyBoundary}${bare}[ \\t]*[:=]`;
+  if (!allowQuoted) {
+    return new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+  }
+  const quotedKey = `(["'])${bare}\\1[ \\t]*[:=]`;
+  const backtickKey = `\`${bare}(?:\`[ \\t]*[:=]|[:=]\`)`;
+  const boldStarKey = `\\*\\*\`?${bare}\`?(?:\\*\\*[ \\t]*[:=]|[:=]\\*\\*)`;
+  const boldUnderKey = `${keyBoundary}__\`?${bare}\`?(?:__[ \\t]*[:=]|[:=]__)`;
+  return new RegExp(`(?:${quotedKey}|${backtickKey}|${boldStarKey}|${boldUnderKey}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
 }
 
 function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number): number {

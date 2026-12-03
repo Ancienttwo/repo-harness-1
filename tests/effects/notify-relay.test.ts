@@ -384,17 +384,57 @@ describe('notify relay', () => {
         .toBe('{"password": [REDACTED], "authorization": [REDACTED]}');
       expect(redactSecretAssignments('password: yaml secret\napi_key: short-yaml-key', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('password: [REDACTED]\napi_key: [REDACTED]');
+      expect(redactSecretAssignments(
+        [
+          '`password`: moss!river7',
+          '**password**: moss!river8',
+          '**password:** moss!river8b',
+          '__password__: moss!river9',
+          '`Authorization`: Bearer md-bearer-7',
+          '//registry.npmjs.org/:_authToken=hunterNpm1',
+          '_authToken=hunterNpm2',
+          '`password`: none',
+          '**password**: <unset>',
+        ].join('\n'),
+        { caseInsensitiveKeys: true, allowQuotedKeys: true },
+      )).toBe([
+        '`password`: [REDACTED]',
+        '**password**: [REDACTED]',
+        '**password:** [REDACTED]',
+        '__password__: [REDACTED]',
+        '`Authorization`: [REDACTED]',
+        '//registry.npmjs.org/:_authToken=[REDACTED]',
+        '_authToken=[REDACTED]',
+        '`password`: none',
+        '**password**: <unset>',
+      ].join('\n'));
 
       // Pre-entropy structured credential scrubbing (long-username postgres URLs, long-hostname ?token= URLs,
-      // JSON/lowercase YAML/Authorization assignments, escaped `#`, and >31-char GitHub owner/repo permalinks).
+      // JSON/lowercase YAML/markdown/Authorization/.npmrc assignments, escaped `#`, and >31-char GitHub permalinks).
       const longPgUser = 'very_long_postgres_service_username_12345';
       const longPgCredUrl = `postgres://${longPgUser}:shortDbPass@db.internal.example:5432/app`;
       const longPgBareUrl = `postgres://${longPgUser}@db.internal.example:5432/app`;
       const longHostTokenUrl = 'https://very-long-first-hostname-label-over-32-chars.example.com/hook?token=shortTok9';
+      const mediumProfileUrl = 'https://medium.com/@author';
       const longOwner = 'a'.repeat(39);
       const longRepo = 'r'.repeat(64);
       const longGithubUrl = `https://github.com/${longOwner}/${longRepo}/issues/3819#issuecomment-5555`;
       const beforeAssign = f.calls.length;
+      const digestBody = [
+        'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
+        'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+        `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
+        '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
+        "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
+        '`password`: moss!river7',
+        '**password**: moss!river8',
+        '__password__: moss!river9',
+        '`Authorization`: Bearer md-bearer-7',
+        '//registry.npmjs.org/:_authToken=hunterNpm1',
+        'Keep API_KEY=none # safe placeholder',
+        `Ref: ${mediumProfileUrl}`,
+        `URL: ${longGithubUrl}`,
+      ].join('\n');
       const assignDigest = await postNotifyEventDetailed(f.env, {
         repository: 'repo-harness',
         kind: 'owner.digest',
@@ -402,31 +442,15 @@ describe('notify relay', () => {
           slot: '2026-12-03@18:00',
           repository: `${longOwner}/${longRepo}`,
           item_count: 1,
-          text: [
-            'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
-            'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
-            `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
-            '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
-            "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
-            'Keep API_KEY=none # safe placeholder',
-            `URL: ${longGithubUrl}`,
-          ].join('\n'),
+          text: digestBody,
           items: [{
             target_number: 3819,
-            question: `Rotate PASSWORD=none#S3cret! and ${longPgCredUrl} and ${longHostTokenUrl}`,
-            recommendation: `Replace PASSWORD='my #secret pass' with PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}`,
+            question: `Rotate PASSWORD=none#S3cret!, \`password\`: moss!river7, **password**: moss!river8, //registry.npmjs.org/:_authToken=hunterNpm1, ${longPgCredUrl}, and ${longHostTokenUrl}`,
+            recommendation: `Replace PASSWORD='my #secret pass' with PASSWORD=<unset>\n{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}\n\`Authorization\`: Bearer md-bearer-7`,
             url: longGithubUrl,
           }],
         },
-        text: [
-          'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
-          'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
-          `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
-          '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
-          "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
-          'Keep API_KEY=none # safe placeholder',
-          `URL: ${longGithubUrl}`,
-        ].join('\n'),
+        text: digestBody,
       }, send);
       expect(assignDigest.status).toBe('sent');
       const assignCalls = f.calls.slice(beforeAssign);
@@ -435,15 +459,40 @@ describe('notify relay', () => {
       for (const leaked of [
         'none#S3cret!', 'S3cret!', 'foo\\ #bar', '#bar', 'my secret pass', 'secret pass', 'my #secret pass', '#secret',
         longPgUser, 'shortDbPass', 'db.internal.example', 'shortTok9', 'json secret', 'dXNlcjpzZWNyZXQ=', 'yaml secret pass', 'short-bearer',
+        'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }
       expect(assignWire).toContain('API_KEY=none # safe placeholder');
       expect(assignWire).toContain('PASSWORD=<unset>');
+      expect(assignWire).toContain(mediumProfileUrl);
       expect(assignWire).toContain(longGithubUrl);
       const assignBotData = assignCalls[0]!.body.data as { repository: string; items: Array<{ url: string }> };
       expect(assignBotData.repository).toBe(`${longOwner}/${longRepo}`);
       expect(assignBotData.items[0]!.url).toBe(longGithubUrl);
+
+      // Linear-time redaction guard on 64 KiB adversarial runs (no super-linear backtracking in assignment or bare-userinfo patterns).
+      const webhookOnlyHome = tmpWorkspace('rh-notify-linear-');
+      try {
+        const linearEnv: NodeJS.ProcessEnv = { REPO_HARNESS_HOME: webhookOnlyHome };
+        mkdirSync(join(webhookOnlyHome, 'herdr'), { recursive: true, mode: 0o700 });
+        writeFileSync(notifyConfigPath(linearEnv), `WEBHOOK_URL='https://bot.example/routine'\nWEBHOOK_KEY='linear-key'\n`, { mode: 0o600 });
+        const okSend = (async () => new Response('{"ok":true}', { status: 200 })) as unknown as typeof fetch;
+        for (const payload of ['-'.repeat(65536), 'a'.repeat(65536), '_'.repeat(65536)]) {
+          const t0 = performance.now();
+          expect(redactSecretAssignments(payload, { caseInsensitiveKeys: true, allowQuotedKeys: true })).toBe(payload);
+          const linearRes = await postNotifyEventDetailed(linearEnv, {
+            repository: 'repo-harness',
+            kind: 'owner.digest',
+            data: { slot: '2026-12-03@18:00', item_count: 1, text: payload },
+            text: payload,
+          }, okSend);
+          expect(linearRes.status).toBe('sent');
+          expect(performance.now() - t0).toBeLessThan(50);
+        }
+      } finally {
+        rmSync(webhookOnlyHome, { recursive: true, force: true });
+      }
     } finally { f.cleanup(); }
   });
 

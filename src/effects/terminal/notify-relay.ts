@@ -125,7 +125,7 @@ const SAFE_ENTROPY_PRESERVED_PATTERN = new RegExp(
   `${SAFE_GITHUB_PERMALINK_PATTERN.source}|(?<![A-Za-z0-9+/_-])sha256:[0-9a-f]{64}(?![A-Za-z0-9+/_-])`,
   'gu',
 );
-const BARE_USERINFO_URL_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@[^\s<>"']+/gi;
+const BARE_USERINFO_URL_PATTERN = /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@[^\s<>"']+/gi;
 const SHA40_FIELDS: ReadonlySet<string> = new Set(['head_sha', 'subject_sha', 'commit', 'sha']);
 const SHA40_PATTERN = /^[0-9a-f]{40}$/iu;
 const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
