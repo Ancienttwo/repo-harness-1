@@ -134,6 +134,232 @@ export function classifyArchitectureFreshness(
   return now.getTime() - unpublishedSince.getTime() < ARCHITECTURE_LAG_BOUND_MS ? 'lag' : 'stale';
 }
 
+export const DEFAULT_PROJECTION_PUBLISH_TIME = '02:00' as const;
+export const PROJECTION_PUBLISH_TIME_ENV_KEY = 'REPO_HARNESS_PROJECTION_PUBLISH_TIME' as const;
+export const PROJECTION_PUBLISH_INTERVAL_ENV_KEY = 'REPO_HARNESS_PROJECTION_PUBLISH_INTERVAL' as const;
+export const PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL = 1 as const;
+
+export type ProjectionPublishWindowConfig =
+  | { readonly kind: 'daily_time'; readonly times: readonly string[] }
+  | { readonly kind: 'interval'; readonly intervalMs: number; readonly spec: string };
+
+export interface ProjectionPublishWindowStateV1 {
+  readonly protocol: typeof PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL;
+  readonly last_published_slot: string | null;
+  readonly last_published_at: string | null;
+  readonly last_published_sha: string | null;
+}
+
+export type ProjectionPublishWindowDecision =
+  | { readonly due: true; readonly slot: string }
+  | { readonly due: false; readonly reason: 'before_daily_window' | 'already_published_in_window' | 'within_publish_interval'; readonly next_at: string };
+
+const PUBLISH_TIME_PATTERN = /^([01][0-9]|2[0-3]):([0-5][0-9])$/u;
+const PUBLISH_SLOT_PATTERN = /^\d{4}-\d{2}-\d{2}@(?:[01][0-9]|2[0-3]):[0-5][0-9]$/u;
+const PUBLISH_INTERVAL_PATTERN = /^([1-9][0-9]*)\s*([smhd])$/iu;
+const PUBLISH_ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u;
+const PUBLISH_SHA_PATTERN = /^[0-9a-f]{40}$/u;
+const PUBLISH_INTERVAL_UNIT_MS: Readonly<Record<string, number>> = {
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+function publishTimeToMinutes(hhmm: string): number {
+  const match = PUBLISH_TIME_PATTERN.exec(hhmm);
+  if (match === null) throw new Error(`projection publish window time must be HH:MM (24-hour): ${JSON.stringify(hhmm)}`);
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function localPublishDateStamp(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function localTimeOnDate(base: Date, dayOffset: number, hhmm: string): Date {
+  const minutes = publishTimeToMinutes(hhmm);
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, Math.floor(minutes / 60), minutes % 60, 0, 0);
+}
+
+/** Parse one or more distinct 24-hour local HH:MM publish times, sorted ascending. */
+export function parseProjectionPublishTimes(raw: string | readonly string[]): readonly string[] {
+  const parts = typeof raw === 'string'
+    ? raw.split(',').map(part => part.trim()).filter(Boolean)
+    : raw.map(part => (typeof part === 'string' ? part.trim() : ''));
+  if (parts.length === 0) throw new Error(`${PROJECTION_PUBLISH_TIME_ENV_KEY} must name at least one HH:MM local time`);
+  const parsed = parts.map(value => ({ value, minutes: publishTimeToMinutes(value) }));
+  parsed.sort((left, right) => left.minutes - right.minutes);
+  for (let i = 1; i < parsed.length; i += 1) {
+    if (parsed[i]!.minutes === parsed[i - 1]!.minutes) {
+      throw new Error(`${PROJECTION_PUBLISH_TIME_ENV_KEY} requires distinct local times: ${parsed[i]!.value}`);
+    }
+  }
+  return Object.freeze(parsed.map(entry => entry.value));
+}
+
+/** Parse a positive duration (for example `30m`, `6h`, `24h`, `1d`) into milliseconds. */
+export function parseProjectionPublishIntervalMs(raw: string): { readonly intervalMs: number; readonly spec: string } {
+  const trimmed = raw.trim();
+  const match = PUBLISH_INTERVAL_PATTERN.exec(trimmed);
+  if (match === null) {
+    throw new Error(`${PROJECTION_PUBLISH_INTERVAL_ENV_KEY} must be a positive duration like 30m, 6h, 24h, or 1d: ${JSON.stringify(raw)}`);
+  }
+  const amount = Number(match[1]);
+  const unit = match[2]!.toLowerCase();
+  const unitMs = PUBLISH_INTERVAL_UNIT_MS[unit];
+  const intervalMs = unitMs === undefined ? Number.NaN : amount * unitMs;
+  if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(intervalMs) || intervalMs < 1_000) {
+    throw new Error(`${PROJECTION_PUBLISH_INTERVAL_ENV_KEY} is out of range: ${JSON.stringify(raw)}`);
+  }
+  return { intervalMs, spec: `${amount}${unit}` };
+}
+
+/**
+ * Resolve `rh arch projection publish follow`'s window from environment overrides, defaulting to
+ * once per day at fixed local time `02:00`. Setting both time and interval fails closed.
+ */
+export function resolveProjectionPublishWindowConfig(
+  env: Readonly<Record<string, string | undefined>> = {},
+): ProjectionPublishWindowConfig {
+  const rawTime = env[PROJECTION_PUBLISH_TIME_ENV_KEY]?.trim();
+  const rawInterval = env[PROJECTION_PUBLISH_INTERVAL_ENV_KEY]?.trim();
+  const hasTime = rawTime !== undefined && rawTime !== '';
+  const hasInterval = rawInterval !== undefined && rawInterval !== '';
+  if (hasTime && hasInterval) {
+    throw new Error(`Set only one of ${PROJECTION_PUBLISH_TIME_ENV_KEY} and ${PROJECTION_PUBLISH_INTERVAL_ENV_KEY}`);
+  }
+  if (hasInterval) {
+    const { intervalMs, spec } = parseProjectionPublishIntervalMs(rawInterval);
+    return { kind: 'interval', intervalMs, spec };
+  }
+  return {
+    kind: 'daily_time',
+    times: hasTime ? parseProjectionPublishTimes(rawTime) : Object.freeze([DEFAULT_PROJECTION_PUBLISH_TIME]),
+  };
+}
+
+export function defaultProjectionPublishWindowState(): ProjectionPublishWindowStateV1 {
+  return Object.freeze({
+    protocol: PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL,
+    last_published_slot: null,
+    last_published_at: null,
+    last_published_sha: null,
+  });
+}
+
+export function decodeProjectionPublishWindowState(value: unknown): ProjectionPublishWindowStateV1 {
+  const input = record(value, 'projection publish window state');
+  if (input.protocol !== PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL) {
+    throw new Error(`unsupported projection publish window state protocol: ${String(input.protocol)}`);
+  }
+  const actual = Object.keys(input).sort().join(',');
+  const expected = 'last_published_at,last_published_sha,last_published_slot,protocol';
+  if (actual !== expected) {
+    throw new Error(`projection publish window state fields are [${actual}], expected [${expected}]`);
+  }
+  const slot = input.last_published_slot;
+  const at = input.last_published_at;
+  const sha = input.last_published_sha;
+  if (slot !== null && (typeof slot !== 'string' || !PUBLISH_SLOT_PATTERN.test(slot))) {
+    throw new Error('projection publish window state last_published_slot must be YYYY-MM-DD@HH:MM or null');
+  }
+  if (at !== null && (typeof at !== 'string' || !PUBLISH_ISO_UTC_PATTERN.test(at) || !Number.isFinite(Date.parse(at)))) {
+    throw new Error('projection publish window state last_published_at must be a UTC ISO-8601 timestamp or null');
+  }
+  if (sha !== null && (typeof sha !== 'string' || !PUBLISH_SHA_PATTERN.test(sha))) {
+    throw new Error('projection publish window state last_published_sha must be a 40-hex commit SHA or null');
+  }
+  return Object.freeze({
+    protocol: PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL,
+    last_published_slot: slot,
+    last_published_at: at,
+    last_published_sha: sha,
+  });
+}
+
+/** Evaluate whether `publish follow` is due for a scheduled window run at `now`. */
+export function evaluateProjectionPublishWindow(
+  config: ProjectionPublishWindowConfig,
+  state: ProjectionPublishWindowStateV1,
+  now: Date,
+): ProjectionPublishWindowDecision {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new Error('projection publish window requires a valid Date');
+  }
+  if (config.kind === 'interval') {
+    if (state.last_published_at === null) {
+      return { due: true, slot: now.toISOString() };
+    }
+    const lastMs = Date.parse(state.last_published_at);
+    if (!Number.isFinite(lastMs)) throw new Error(`invalid last_published_at: ${JSON.stringify(state.last_published_at)}`);
+    const nextMs = lastMs + config.intervalMs;
+    if (now.getTime() >= nextMs) {
+      return { due: true, slot: now.toISOString() };
+    }
+    return { due: false, reason: 'within_publish_interval', next_at: new Date(nextMs).toISOString() };
+  }
+
+  const times = parseProjectionPublishTimes(config.times);
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  let latest: string | null = null;
+  let nextToday: string | null = null;
+  for (const candidate of times) {
+    if (publishTimeToMinutes(candidate) <= nowMinutes) latest = candidate;
+    else if (nextToday === null) nextToday = candidate;
+  }
+  const nextAt = nextToday !== null
+    ? localTimeOnDate(now, 0, nextToday)
+    : localTimeOnDate(now, 1, times[0]!);
+  if (latest === null) {
+    return { due: false, reason: 'before_daily_window', next_at: nextAt.toISOString() };
+  }
+  const slot = `${localPublishDateStamp(now)}@${latest}`;
+  if (state.last_published_slot !== null && state.last_published_slot >= slot) {
+    return { due: false, reason: 'already_published_in_window', next_at: nextAt.toISOString() };
+  }
+  return { due: true, slot };
+}
+
+/** Record a completed publish run (scheduled window or freshness-gate bypass). */
+export function recordProjectionPublishWindowSuccess(
+  config: ProjectionPublishWindowConfig,
+  previous: ProjectionPublishWindowStateV1,
+  now: Date,
+  publishedSha: string | null,
+): ProjectionPublishWindowStateV1 {
+  const normalizedSha = publishedSha !== null && PUBLISH_SHA_PATTERN.test(publishedSha)
+    ? publishedSha
+    : previous.last_published_sha;
+  let nextSlot = previous.last_published_slot;
+  if (config.kind === 'daily_time') {
+    const times = parseProjectionPublishTimes(config.times);
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    let latest: string | null = null;
+    for (const candidate of times) {
+      if (publishTimeToMinutes(candidate) <= nowMinutes) latest = candidate;
+    }
+    if (latest !== null) {
+      const slot = `${localPublishDateStamp(now)}@${latest}`;
+      if (nextSlot === null || slot > nextSlot) nextSlot = slot;
+    }
+  }
+  return Object.freeze({
+    protocol: PROJECTION_PUBLISH_WINDOW_STATE_PROTOCOL,
+    last_published_slot: nextSlot,
+    last_published_at: now.toISOString(),
+    last_published_sha: normalizedSha,
+  });
+}
+
+/** Bypass the publish window whenever the architecture freshness gate would fail (`stale`, `human-action`, or `incomplete`). */
+export function shouldBypassPublishWindowForFreshness(freshness: ArchitectureFreshness): boolean {
+  return freshness !== 'fresh' && freshness !== 'lag';
+}
+
 /** docs drift has no published JSON schema. Validate the fields this reader consumes. */
 export function decodeArchitectureHandEdits(value: unknown): Array<{ path: string; reasonCode: string }> {
   const report = record(value, 'archctx docs drift');

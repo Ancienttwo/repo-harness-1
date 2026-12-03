@@ -23,7 +23,26 @@ import {
   type ProjectionRequestV1,
   type ProjectionResultV3,
 } from 'archctx-contracts';
-import { ARCHCTX_REQUIRED_VERSION, ArchctxClientError, classifyArchitectureFreshness, decodeNativeContextExport, firstRenderChangeCommit, summarizeArchitectureRender, decodeArchitectureHandEdits, type NativeContextSource } from '../src/core/architecture/projection';
+import {
+  ARCHCTX_REQUIRED_VERSION,
+  ArchctxClientError,
+  DEFAULT_PROJECTION_PUBLISH_TIME,
+  PROJECTION_PUBLISH_INTERVAL_ENV_KEY,
+  PROJECTION_PUBLISH_TIME_ENV_KEY,
+  classifyArchitectureFreshness,
+  decodeArchitectureHandEdits,
+  decodeNativeContextExport,
+  defaultProjectionPublishWindowState,
+  evaluateProjectionPublishWindow,
+  firstRenderChangeCommit,
+  parseProjectionPublishIntervalMs,
+  parseProjectionPublishTimes,
+  recordProjectionPublishWindowSuccess,
+  resolveProjectionPublishWindowConfig,
+  shouldBypassPublishWindowForFreshness,
+  summarizeArchitectureRender,
+  type NativeContextSource,
+} from '../src/core/architecture/projection';
 import type { ArchctxProcessResult, ArchitectureProjectionPolicy, RunArchctxProcess } from '../src/core/architecture/contracts';
 import {
   ArchctxClient,
@@ -52,7 +71,14 @@ import { buildArchitectureProjectionCommand } from '../src/cli/commands/architec
 import { ARCHITECTURE_SETUP_PROVIDER } from '../src/cli/commands/architecture-setup';
 import { architectureProjectionExitCode, humanActionLine } from '../src/cli/commands/architecture-projection-actions';
 import { applyArchitectureProjection } from '../src/effects/architecture/projection-apply';
-import { architectureWriterArgs, followArchitectureWriter, WRITER_RESTART_EXIT_CODE } from '../src/effects/architecture/projection-writer';
+import {
+  WRITER_RESTART_EXIT_CODE,
+  architectureWriterArgs,
+  followArchitectureWriter,
+  projectionPublishWindowStatePath,
+  readProjectionPublishWindowState,
+  runArchitectureWriter,
+} from '../src/effects/architecture/projection-writer';
 import { recordPluginSelection } from './helpers/install-ownership';
 import { compileNativeTestExecutable } from './helpers/native-executable';
 
@@ -2025,6 +2051,209 @@ test('memoizes node --version probes across repeated ArchctxClient calls with ma
   rmSync(countingNode);
   expect(resolveCompatibleNodeRuntime(combinedEnv)).toBe(realpathSync(join(otherBin, 'node')));
   expect(readFileSync(countFile, 'utf8').trim().split('\n')).toHaveLength(beforeEvict + 1);
+});
+
+describe('rolling projection publish window', () => {
+  test('defaults to a fixed daily local time and validates window overrides fail-closed', () => {
+    expect(DEFAULT_PROJECTION_PUBLISH_TIME).toBe('02:00');
+    expect(resolveProjectionPublishWindowConfig({})).toEqual({
+      kind: 'daily_time',
+      times: ['02:00'],
+    });
+    expect(resolveProjectionPublishWindowConfig({
+      [PROJECTION_PUBLISH_TIME_ENV_KEY]: '18:30, 02:00',
+    })).toEqual({
+      kind: 'daily_time',
+      times: ['02:00', '18:30'],
+    });
+    expect(resolveProjectionPublishWindowConfig({
+      [PROJECTION_PUBLISH_INTERVAL_ENV_KEY]: '12h',
+    })).toEqual({
+      kind: 'interval',
+      intervalMs: 12 * 3_600_000,
+      spec: '12h',
+    });
+
+    expect(() => parseProjectionPublishTimes('24:00')).toThrow('HH:MM');
+    expect(() => parseProjectionPublishTimes('02:00,02:00')).toThrow('distinct');
+    expect(() => parseProjectionPublishIntervalMs('0h')).toThrow('positive duration');
+    expect(() => resolveProjectionPublishWindowConfig({
+      [PROJECTION_PUBLISH_TIME_ENV_KEY]: '02:00',
+      [PROJECTION_PUBLISH_INTERVAL_ENV_KEY]: '24h',
+    })).toThrow('Set only one of');
+  });
+
+  test('skips intermediate commits inside the daily window and bypasses only when freshness would fail', () => {
+    const config = resolveProjectionPublishWindowConfig({});
+    let state = defaultProjectionPublishWindowState();
+
+    const beforeWindow = evaluateProjectionPublishWindow(config, state, new Date(2026, 11, 3, 1, 59, 0));
+    expect(beforeWindow.due).toBe(false);
+    if (!beforeWindow.due) expect(beforeWindow.reason).toBe('before_daily_window');
+
+    const atWindow = evaluateProjectionPublishWindow(config, state, new Date(2026, 11, 3, 2, 0, 0));
+    expect(atWindow).toEqual({ due: true, slot: '2026-12-03@02:00' });
+
+    const sha = 'a'.repeat(40);
+    state = recordProjectionPublishWindowSuccess(config, state, new Date(2026, 11, 3, 2, 0, 0), sha);
+
+    for (const hour of [3, 6, 12, 18, 23]) {
+      const skipped = evaluateProjectionPublishWindow(config, state, new Date(2026, 11, 3, hour, 30, 0));
+      expect(skipped.due).toBe(false);
+      if (!skipped.due) expect(skipped.reason).toBe('already_published_in_window');
+    }
+
+    const nextEarly = evaluateProjectionPublishWindow(config, state, new Date(2026, 11, 4, 1, 59, 0));
+    expect(nextEarly.due).toBe(false);
+    if (!nextEarly.due) expect(nextEarly.reason).toBe('before_daily_window');
+
+    const nextDue = evaluateProjectionPublishWindow(config, state, new Date(2026, 11, 4, 2, 0, 0));
+    expect(nextDue).toEqual({ due: true, slot: '2026-12-04@02:00' });
+
+    expect(shouldBypassPublishWindowForFreshness('fresh')).toBe(false);
+    expect(shouldBypassPublishWindowForFreshness('lag')).toBe(false);
+    expect(shouldBypassPublishWindowForFreshness('stale')).toBe(true);
+    expect(shouldBypassPublishWindowForFreshness('human-action')).toBe(true);
+    expect(shouldBypassPublishWindowForFreshness('incomplete')).toBe(true);
+  });
+
+  test('followArchitectureWriter skips intermediate main commits inside one window across restarts and bypasses when freshness fails', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'rh-follow-window-'));
+    roots.push(root);
+    const origin = join(root, 'origin.git');
+    const upstream = join(root, 'upstream');
+    const checkout = join(root, 'checkout');
+    const stateDir = join(root, 'state');
+    const git = (cwd: string | undefined, args: string[]) => execFileSync(
+      'git',
+      cwd ? ['-C', cwd, ...args] : args,
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+
+    git(undefined, ['init', '--bare', origin]);
+    git(undefined, ['clone', '--quiet', origin, upstream]);
+    git(upstream, ['checkout', '-b', 'main']);
+    git(upstream, ['config', 'user.email', 'test@example.com']);
+    git(upstream, ['config', 'user.name', 'Test']);
+    writeFileSync(join(upstream, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(upstream, 'src.ts'), 'export const step = 0;\n');
+    git(upstream, ['add', '.gitignore', 'src.ts']);
+    git(upstream, ['commit', '-m', 'init']);
+    git(upstream, ['push', '-u', 'origin', 'main']);
+    git(origin, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+
+    git(undefined, ['clone', '--quiet', '--branch', 'main', origin, checkout]);
+    git(checkout, ['config', 'user.email', 'test@example.com']);
+    git(checkout, ['config', 'user.name', 'Test']);
+    let head = git(checkout, ['rev-parse', 'HEAD']);
+    mkdirSync(join(checkout, 'node_modules'), { recursive: true });
+    const marker = join(checkout, 'node_modules', '.repo-harness-writer-install');
+    writeFileSync(marker, `${head}\n`);
+
+    const windowStatePath = projectionPublishWindowStatePath(stateDir, checkout);
+    const windowConfig = resolveProjectionPublishWindowConfig({});
+    const outputs: Array<Record<string, unknown>> = [];
+    let publishCount = 0;
+
+    // Commit 1 at 02:05 local time: due -> publishes once and records slot.
+    let now = new Date(2026, 11, 3, 2, 5, 0);
+    const firstExit = await followArchitectureWriter(checkout, head, process.execPath, {
+      windowConfig,
+      windowStatePath,
+      now: () => now,
+      checkFreshness: () => ({ wouldFail: false, freshness: 'fresh', baseSha: head }),
+      publishOnce: async () => { publishCount += 1; return 0; },
+      wait: async () => true,
+      stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
+      stderr: () => {},
+    });
+    expect(firstExit).toBe(0);
+    expect(publishCount).toBe(1);
+
+    // Commits 2..9 across the rest of the same day: checkout stays fast-forwarded cleanly and skips intermediate commits.
+    for (let i = 2; i <= 9; i += 1) {
+      writeFileSync(join(upstream, 'src.ts'), `export const step = ${i};\n`);
+      git(upstream, ['add', 'src.ts']);
+      git(upstream, ['commit', '-m', `step ${i}`]);
+      git(upstream, ['push', '--quiet', 'origin', 'main']);
+      head = git(upstream, ['rev-parse', 'HEAD']);
+      git(checkout, ['fetch', '--quiet', 'origin', 'main']);
+      git(checkout, ['merge', '--ff-only', '--quiet', head]);
+      writeFileSync(marker, `${head}\n`);
+
+      now = new Date(2026, 11, 3, 2 + i, 0, 0);
+      const freshness = i % 2 === 0 ? 'fresh' : 'lag';
+      const exit = await followArchitectureWriter(checkout, head, process.execPath, {
+        windowConfig,
+        windowStatePath,
+        now: () => now,
+        checkFreshness: () => ({ wouldFail: false, freshness, baseSha: head }),
+        publishOnce: async () => { publishCount += 1; return 0; },
+        wait: async () => true,
+        stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
+        stderr: () => {},
+      });
+      expect(exit).toBe(0);
+    }
+    expect(publishCount).toBe(1);
+    expect(outputs.filter((entry) => entry.result === 'skipped')).toHaveLength(8);
+    expect(outputs.find((entry) => entry.result === 'skipped')).toMatchObject({
+      result: 'skipped',
+      reason: 'already_published_in_window',
+    });
+
+    // Commit 10 within the same day when the freshness gate would fail -> bypasses window and publishes immediately.
+    writeFileSync(join(upstream, 'src.ts'), 'export const step = 10;\n');
+    git(upstream, ['add', 'src.ts']);
+    git(upstream, ['commit', '-m', 'step 10']);
+    git(upstream, ['push', '--quiet', 'origin', 'main']);
+    head = git(upstream, ['rev-parse', 'HEAD']);
+    git(checkout, ['fetch', '--quiet', 'origin', 'main']);
+    git(checkout, ['merge', '--ff-only', '--quiet', head]);
+    writeFileSync(marker, `${head}\n`);
+
+    now = new Date(2026, 11, 3, 14, 0, 0);
+    const bypassExit = await followArchitectureWriter(checkout, head, process.execPath, {
+      windowConfig,
+      windowStatePath,
+      now: () => now,
+      checkFreshness: () => ({ wouldFail: true, freshness: 'stale', baseSha: head }),
+      publishOnce: async () => { publishCount += 1; return 0; },
+      wait: async () => true,
+      stdout: (line) => { outputs.push(JSON.parse(line) as Record<string, unknown>); },
+      stderr: () => {},
+    });
+    expect(bypassExit).toBe(0);
+    expect(publishCount).toBe(2);
+    expect(readProjectionPublishWindowState(windowStatePath).last_published_sha).toBe(head);
+  });
+
+  test('publish once executes immediately without publish window gating', async () => {
+    if (process.platform === 'win32') return;
+    const f = fixture({ git: false });
+    const stateDir = join(f.root, 'state');
+    const stubNode = join(f.root, 'fake-node');
+    const invokedLog = join(f.root, 'invoked-args.txt');
+    writeFileSync(stubNode, [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then echo v24.18.0; exit 0; fi',
+      `printf '%s\\n' "$*" > ${JSON.stringify(invokedLog)}`,
+      'exit 0',
+      '',
+    ].join('\n'));
+    chmodSync(stubNode, 0o755);
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ARCHCONTEXT_STATE_DIR: stateDir,
+      REPO_HARNESS_NODE_BIN: stubNode,
+      [PROJECTION_PUBLISH_TIME_ENV_KEY]: 'invalid-window-value',
+    };
+    await expect(runArchitectureWriter(f.repoRoot, 'once', env)).resolves.toBe(0);
+    const logged = readFileSync(invokedLog, 'utf8');
+    expect(logged).toContain('projection publish --remote origin --base main --branch archctx/projection');
+    await expect(runArchitectureWriter(f.repoRoot, 'follow', env)).rejects.toThrow('HH:MM');
+  });
 });
 
 describe('bootstrapWorktreeCodeGraph index seed cutover', () => {

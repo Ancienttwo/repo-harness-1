@@ -97,9 +97,10 @@ wait that ends without the version fails with the package name. Inside step 3,
 the wait follows publishes that exited 0: run the same step again later; do not
 publish again. The settle above is the other case.
 
-`bash scripts/release-owner-steps.sh plan <version>` is a read-only preflight:
-it runs the guard checks for a version and prints the release commit, this
-command list and the host post-release steps. Release prep already records the
+`bash scripts/release-owner-steps.sh plan <version>` runs preflight and guard
+checks for `<version>`, invokes `rh arch projection publish once` when the
+release commit carries `.archcontext/manifest.yaml`, and prints the release
+commit, this command list and the host post-release steps. Release prep already records the
 new version's values from the prepared release commit into
 `assets/released-managed-values.v1.json` (and `scripts/check-released-managed-values.ts`
 checks only `git tag --merged HEAD` plus the prepared release commit reachable

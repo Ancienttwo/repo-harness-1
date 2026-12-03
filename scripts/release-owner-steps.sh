@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The release steps (#2006, #2641, #3821). The life cycle stops at the merged release PR. `plan`, `notes`, `guard`,
-# `wait` and `check` only read git, npm and GitHub; `run` prints the bound plan, asks for one owner confirmation, and
-# executes steps 1-6 in order from the release worktree.
+# The release steps (#2006, #2641, #3821, #3826). The life cycle stops at the merged release PR. `plan` runs preflight,
+# triggers `arch projection publish once` when the release commit carries an ArchContext model, and prints the command list;
+# `notes`, `guard`, `wait` and `check` only read git, npm and GitHub; `run` prints the bound plan, asks for one owner
+# confirmation, and executes steps 1-6 in order from the release worktree.
 
 CALLER_DIR="$(pwd -P)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -269,12 +270,37 @@ preflight() {
   echo "$sha"
 }
 
+publish_release_projection() {
+  local sha="$1" out status=0 result
+  git cat-file -e "$sha:.archcontext/manifest.yaml" 2>/dev/null || return 0
+  if [[ -f "$ROOT/src/cli/index.ts" ]]; then
+    out="$(bun "$ROOT/src/cli/index.ts" arch projection publish once)" || status=$?
+  elif command -v rh >/dev/null 2>&1; then
+    out="$(rh arch projection publish once)" || status=$?
+  else
+    fail "neither $ROOT/src/cli/index.ts nor rh on PATH is available to run arch projection publish once."
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    fail "arch projection publish once failed for release commit $sha (exit $status)."
+  fi
+  result="$(json_field data.result <<<"$out" 2>/dev/null || true)"
+  case "$result" in
+    published|up-to-date|already-processed)
+      echo "[release-owner] OK: projection publish once ($result) for $sha." >&2
+      ;;
+    *)
+      fail "arch projection publish once returned unexpected result ${result:-unknown} for release commit $sha."
+      ;;
+  esac
+}
+
 plan() {
   local version="$1" sha slug repository_id console_name core_name upgrade worktree
   sha="$(preflight "$version")"
   { read -r console_name; read -r core_name; } < <(package_names "$sha")
   slug="$(repository_slug)"
   repository_id="$(gh api "repos/$slug" --jq .id)" || fail "gh api repos/$slug failed."
+  publish_release_projection "$sha"
   upgrade="$(release_notes "$version" "$sha" | awk '/^### Upgrade/ { found = 1; next } /^### / { found = 0 } found { print }')"
   worktree="$(release_worktree "$version")"
   PLAN_SHA="$sha"

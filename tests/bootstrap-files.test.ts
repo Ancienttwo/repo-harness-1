@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { readFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, copyFileSync, writeFileSync, rmSync, realpathSync, openSync, closeSync } from "fs";
+import { readFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, copyFileSync, writeFileSync, rmSync, realpathSync, openSync, closeSync, chmodSync } from "fs";
 import { basename, join } from "path";
 import { tmpdir } from "os";
 import { spawnSync } from "child_process";
@@ -1136,5 +1136,88 @@ print(json.dumps({
     expect(skill).not.toContain(legacyPost);
     expect(plugins).not.toContain(legacyPre);
     expect(plugins).not.toContain(legacyPost);
+  });
+
+  test("release-owner-steps.sh plan runs arch projection publish once when .archcontext exists and fails closed otherwise", () => {
+    if (process.platform === "win32") return;
+    const tempRoot = mkdtempSync(join(tmpdir(), "rh-release-plan-proj-"));
+    try {
+      const remote = join(tempRoot, "remote.git");
+      const repo = join(tempRoot, "repo");
+      const bin = join(tempRoot, "bin");
+      const invoked = join(tempRoot, "rh-args.log");
+      mkdirSync(remote, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      mkdirSync(bin, { recursive: true });
+
+      const gitAt = (cwd: string, ...args: string[]) => {
+        const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+
+      gitAt(tempRoot, "init", "--bare", remote);
+      gitAt(repo, "init", "-b", "main");
+      gitAt(repo, "config", "user.email", "release-test@example.com");
+      gitAt(repo, "config", "user.name", "Release Test");
+      gitAt(repo, "remote", "add", "origin", remote);
+
+      mkdirSync(join(repo, "packages", "operator-web"), { recursive: true });
+      mkdirSync(join(repo, "docs"), { recursive: true });
+      mkdirSync(join(repo, "scripts"), { recursive: true });
+      mkdirSync(join(repo, ".archcontext"), { recursive: true });
+
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "repo-harness", version: "1.4.0" }, null, 2));
+      writeFileSync(join(repo, "packages", "operator-web", "package.json"), JSON.stringify({ name: "repo-harness-operator-web", version: "1.4.0" }, null, 2));
+      writeFileSync(join(repo, "docs", "CHANGELOG.md"), "# Changelog\n");
+      gitAt(repo, "add", ".");
+      gitAt(repo, "commit", "-m", "base 1.4.0");
+
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "repo-harness", version: "1.5.0" }, null, 2));
+      writeFileSync(join(repo, "packages", "operator-web", "package.json"), JSON.stringify({ name: "repo-harness-operator-web", version: "1.5.0" }, null, 2));
+      writeFileSync(join(repo, "docs", "CHANGELOG.md"), "# Changelog\n\n## [1.5.0]\n\n### Upgrade\n- None.\n");
+      copyFileSync(join(ROOT, "scripts", "release-owner-steps.sh"), join(repo, "scripts", "release-owner-steps.sh"));
+      writeFileSync(join(repo, ".archcontext", "manifest.yaml"), "schemaVersion: archcontext.manifest/v1\n");
+      gitAt(repo, "add", ".");
+      gitAt(repo, "commit", "-m", "release 1.5.0");
+      gitAt(repo, "push", "-u", "origin", "main");
+      gitAt(repo, "fetch", "origin");
+
+      const writeStub = (name: string, body: string) => {
+        const target = join(bin, name);
+        writeFileSync(target, `#!/bin/sh\n${body}\n`);
+        chmodSync(target, 0o755);
+      };
+      writeStub("npm", 'echo "npm error code E404" >&2; exit 1');
+      writeStub("gh", 'case "$1" in repo) echo "test/repo";; api) echo "42";; *) exit 1;; esac');
+      writeStub(
+        "rh",
+        `printf '%s\\n' "$*" > ${JSON.stringify(invoked)}\nprintf '%s\\n' "$RH_PUBLISH_JSON"\nexit "\${RH_PUBLISH_EXIT:-0}"`,
+      );
+
+      const runPlan = (extraEnv: Record<string, string>) =>
+        spawnSync("bash", ["scripts/release-owner-steps.sh", "plan", "1.5.0"], {
+          cwd: repo,
+          encoding: "utf-8",
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, ...extraEnv },
+        });
+
+      const ok = runPlan({ RH_PUBLISH_JSON: '{"ok":true,"data":{"result":"published"}}', RH_PUBLISH_EXIT: "0" });
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain("Release GO: repo-harness 1.5.0");
+      expect(ok.stdout).not.toContain('"result":"published"');
+      expect(ok.stderr).toContain("[release-owner] OK: projection publish once (published)");
+      expect(readFileSync(invoked, "utf-8").trim()).toBe("arch projection publish once");
+
+      const blocked = runPlan({ RH_PUBLISH_JSON: '{"ok":true,"data":{"result":"human-action-required"}}', RH_PUBLISH_EXIT: "0" });
+      expect(blocked.status).not.toBe(0);
+      expect(blocked.stderr).toContain("unexpected result human-action-required");
+
+      const failed = runPlan({ RH_PUBLISH_JSON: "", RH_PUBLISH_EXIT: "1" });
+      expect(failed.status).not.toBe(0);
+      expect(failed.stderr).toContain("arch projection publish once failed");
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -1,17 +1,48 @@
 import { spawn } from 'node:child_process';
-import { isAbsolute, join } from 'node:path';
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROJECTION_WRITER_DEFAULT_BRANCH } from 'archctx-contracts';
-import { resolveCompatibleNodeRuntime, resolvePackageLocalArchctx } from './archctx-provider';
+import { PROJECTION_WRITER_DEFAULT_BRANCH, type ProjectionPublishStatusV1 } from 'archctx-contracts';
+import type { ArchitectureProjectionPolicy } from '../../core/architecture/contracts';
+import {
+  ARCHCTX_REQUIRED_VERSION,
+  classifyArchitectureFreshness,
+  decodeProjectionPublishWindowState,
+  defaultProjectionPublishWindowState,
+  evaluateProjectionPublishWindow,
+  recordProjectionPublishWindowSuccess,
+  resolveProjectionPublishWindowConfig,
+  shouldBypassPublishWindowForFreshness,
+  summarizeArchitectureRender,
+  type ArchitectureFreshness,
+  type ProjectionPublishWindowConfig,
+  type ProjectionPublishWindowStateV1,
+} from '../../core/architecture/projection';
+import { publishFileByRename } from '../atomic-append';
 import { gitExecFileSync } from '../git/runner';
 import { runProcess } from '../process-runner';
 import { isRepoHarnessSourceCheckout } from '../source-checkout';
+import {
+  ArchctxClient,
+  architectureProjectionRequest,
+  bootstrapWorktreeCodeGraph,
+  resolveCompatibleNodeRuntime,
+  resolvePackageLocalArchctx,
+  runArchitectureProjection,
+  syncPackageLocalCodeGraph,
+} from './archctx-provider';
+import { readRenderClockStart } from './architecture-read';
 
 const FOLLOW_INTERVAL_MS = 300_000;
 /** EX_TEMPFAIL: the supervisor restarts the writer on a non-zero exit, now with the new code. */
 export const WRITER_RESTART_EXIT_CODE = 75;
 const UPDATE_SCHEMA_VERSION = 'repo-harness.projection-writer-update/v1';
+const PROJECTION_MANIFEST_PATH = 'docs/architecture/.projection-manifest.json';
+const ARCHCONTEXT_MANIFEST_PATH = '.archcontext/manifest.yaml';
+const WRITER_DEFAULT_REMOTE = 'origin';
+const WRITER_DEFAULT_BASE = 'main';
 
 /**
  * Repository policy only. archctx owns locking, rendering, Git writes and PR publication.
@@ -75,6 +106,13 @@ export function syncWriterCheckout(checkoutRoot: string, runningHead: string, bu
   }
 }
 
+export interface FreshnessGateEvaluation {
+  readonly wouldFail: boolean;
+  readonly freshness: ArchitectureFreshness | 'error';
+  readonly reason?: string;
+  readonly baseSha?: string;
+}
+
 export interface FollowWriterPorts {
   /** Runs one publication and returns its exit code. */
   readonly publishOnce: () => Promise<number>;
@@ -82,6 +120,167 @@ export interface FollowWriterPorts {
   readonly wait: () => Promise<boolean>;
   readonly stdout: (line: string) => void;
   readonly stderr: (line: string) => void;
+  readonly now?: () => Date;
+  readonly windowConfig?: ProjectionPublishWindowConfig;
+  readonly windowStatePath?: string;
+  readonly checkFreshness?: (now: Date) => Promise<FreshnessGateEvaluation> | FreshnessGateEvaluation;
+}
+
+function assertSafeWindowStatePath(target: string): void {
+  const dir = dirname(target);
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (dirStat !== undefined && (!dirStat.isDirectory() || dirStat.isSymbolicLink())) {
+    throw new Error(`projection publish window state directory is not a regular directory: ${dir}`);
+  }
+  const fileStat = lstatSync(target, { throwIfNoEntry: false });
+  if (fileStat !== undefined && (!fileStat.isFile() || fileStat.isSymbolicLink())) {
+    throw new Error(`projection publish window state path is not a regular file: ${target}`);
+  }
+}
+
+export function projectionPublishWindowStatePath(stateDir: string, repoRoot: string): string {
+  const canonicalRepo = realpathSync(repoRoot);
+  const key = createHash('sha256')
+    .update(`${canonicalRepo}\0${WRITER_DEFAULT_REMOTE}\0${WRITER_DEFAULT_BASE}`, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return join(stateDir, 'repo-harness', 'publish-window', `${key}.json`);
+}
+
+export function readProjectionPublishWindowState(path: string): ProjectionPublishWindowStateV1 {
+  assertSafeWindowStatePath(path);
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultProjectionPublishWindowState();
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`projection publish window state at ${path} is not valid JSON`);
+  }
+  return decodeProjectionPublishWindowState(parsed);
+}
+
+function writeProjectionPublishWindowState(path: string, state: ProjectionPublishWindowStateV1): void {
+  assertSafeWindowStatePath(path);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  publishFileByRename(path, Buffer.from(`${JSON.stringify(state, null, 2)}\n`, 'utf8'), temporary);
+}
+
+function writerProjectionPolicy(): ArchitectureProjectionPolicy {
+  return {
+    provider: 'archctx',
+    applyMode: 'manual',
+    requiredVersion: ARCHCTX_REQUIRED_VERSION,
+    timeoutMs: 120_000,
+  };
+}
+
+/**
+ * Evaluate the architecture freshness gate on `origin/main` using the same render-check,
+ * clock-start, and `classifyArchitectureFreshness` rules as the daily CI lane.
+ */
+export function evaluateRepositoryFreshnessGate(
+  repoRoot: string,
+  checkoutRoot: string,
+  env: NodeJS.ProcessEnv,
+  now: Date,
+): FreshnessGateEvaluation {
+  const git = (cwd: string, args: string[]) => gitExecFileSync(['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const policy = writerProjectionPolicy();
+  let originMainSha: string | undefined;
+  let tempParent: string | undefined;
+  let tempWorktree: string | undefined;
+  try {
+    if (realpathSync(repoRoot) !== realpathSync(checkoutRoot)) {
+      git(repoRoot, ['fetch', '--quiet', WRITER_DEFAULT_REMOTE, WRITER_DEFAULT_BASE]);
+    }
+    originMainSha = git(repoRoot, ['rev-parse', '--verify', `refs/remotes/${WRITER_DEFAULT_REMOTE}/${WRITER_DEFAULT_BASE}^{commit}`]);
+    const status = new ArchctxClient(repoRoot, ARCHCTX_REQUIRED_VERSION, { env, policy }).data(
+      ['projection', 'publish-status', '--remote', WRITER_DEFAULT_REMOTE, '--base', WRITER_DEFAULT_BASE, '--json'],
+      policy.timeoutMs,
+    ) as ProjectionPublishStatusV1;
+    if (
+      status.lastSuccessfulSha === originMainSha
+      || (status.lastRun?.baseSha === originMainSha && status.lastRun?.result === 'human-action-required')
+    ) {
+      return { wouldFail: false, freshness: 'fresh', reason: 'already_evaluated', baseSha: originMainSha };
+    }
+
+    const headSha = git(repoRoot, ['rev-parse', 'HEAD']);
+    const clean = git(repoRoot, ['status', '--porcelain']) === '';
+    const hasRepoCodegraph = existsSync(join(repoRoot, '.codegraph', 'codegraph.db'));
+    const writerHasCodegraph = typeof status.worktreePath === 'string' && existsSync(join(status.worktreePath, '.codegraph', 'codegraph.db'));
+    let checkRoot = repoRoot;
+    if (headSha !== originMainSha || !clean || (!hasRepoCodegraph && writerHasCodegraph)) {
+      tempParent = mkdtempSync(join(tmpdir(), 'rh-writer-freshness-'));
+      tempWorktree = join(tempParent, 'wt');
+      git(repoRoot, ['worktree', 'add', '--detach', '--quiet', tempWorktree, originMainSha]);
+      checkRoot = tempWorktree;
+    }
+
+    if (!existsSync(join(checkRoot, PROJECTION_MANIFEST_PATH)) || !existsSync(join(checkRoot, ARCHCONTEXT_MANIFEST_PATH))) {
+      return { wouldFail: true, freshness: 'incomplete', reason: 'manifest_missing', baseSha: originMainSha };
+    }
+
+    if (checkRoot === repoRoot) {
+      if (hasRepoCodegraph) syncPackageLocalCodeGraph(checkRoot, { env, policy });
+    } else if (hasRepoCodegraph || writerHasCodegraph) {
+      bootstrapWorktreeCodeGraph(hasRepoCodegraph ? repoRoot : status.worktreePath, checkRoot, { env, policy });
+    }
+
+    const summary = summarizeArchitectureRender(
+      runArchitectureProjection(architectureProjectionRequest('check', checkRoot, { policy }), checkRoot, { env, policy }),
+    );
+    if (summary.renderEquivalent === true) {
+      return { wouldFail: false, freshness: 'fresh', baseSha: originMainSha };
+    }
+    if (summary.renderEquivalent === null) {
+      const freshness = classifyArchitectureFreshness(summary, now, now);
+      return {
+        wouldFail: true,
+        freshness,
+        reason: summary.humanActions.map(action => action.reasonCode).join(',') || freshness,
+        baseSha: originMainSha,
+      };
+    }
+
+    const manifestCommit = git(checkRoot, ['log', '--first-parent', '-1', '--format=%H', '--', PROJECTION_MANIFEST_PATH]);
+    if (!manifestCommit) {
+      return { wouldFail: true, freshness: 'incomplete', reason: 'no_manifest_commit', baseSha: originMainSha };
+    }
+    const afterRaw = git(checkRoot, ['rev-list', '--first-parent', '--reverse', `${manifestCommit}..HEAD`]);
+    const after = afterRaw === '' ? [] : afterRaw.split('\n').filter(Boolean);
+    const startSha = readRenderClockStart(checkRoot, summary.differingTargets, manifestCommit, after);
+    const sinceIso = git(checkRoot, ['show', '-s', '--format=%cI', startSha]);
+    const since = new Date(sinceIso);
+    if (Number.isNaN(since.getTime())) throw new Error(`invalid commit time ${sinceIso}`);
+    const freshness = classifyArchitectureFreshness(summary, since, now);
+    return {
+      wouldFail: shouldBypassPublishWindowForFreshness(freshness),
+      freshness,
+      baseSha: originMainSha,
+    };
+  } catch (error) {
+    return {
+      wouldFail: true,
+      freshness: 'error',
+      reason: error instanceof Error ? error.message : String(error),
+      ...(originMainSha !== undefined ? { baseSha: originMainSha } : {}),
+    };
+  } finally {
+    if (tempWorktree !== undefined) {
+      try { git(repoRoot, ['worktree', 'remove', '--force', tempWorktree]); } catch { /* best-effort worktree cleanup */ }
+    }
+    if (tempParent !== undefined) {
+      rmSync(tempParent, { recursive: true, force: true });
+    }
+  }
 }
 
 /**
@@ -90,6 +289,9 @@ export interface FollowWriterPorts {
  * the running code may be older than the archctx that main pins.
  */
 export async function followArchitectureWriter(checkoutRoot: string, runningHead: string, bun: string, ports: FollowWriterPorts): Promise<number> {
+  const windowConfig = ports.windowConfig ?? resolveProjectionPublishWindowConfig();
+  const readNow = ports.now ?? (() => new Date());
+  let inMemoryState = ports.windowStatePath ? null : defaultProjectionPublishWindowState();
   let noticed: string | null = null;
   for (;;) {
     let sync: WriterCheckoutSync | null = null;
@@ -98,16 +300,54 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
       noticed = null;
     } catch (error) {
       if (!(error instanceof WriterUpdateFailure)) throw error;
-      const line = JSON.stringify({ schemaVersion: UPDATE_SCHEMA_VERSION, result: 'update-failed', code: 'writer_update_failed', checkout: checkoutRoot, runningHead, head: error.head, target: error.target, error: error.message, at: new Date().toISOString() });
+      const line = JSON.stringify({ schemaVersion: UPDATE_SCHEMA_VERSION, result: 'update-failed', code: 'writer_update_failed', checkout: checkoutRoot, runningHead, head: error.head, target: error.target, error: error.message, at: readNow().toISOString() });
       ports.stdout(line);
       if (noticed !== error.message) ports.stderr(line);
       noticed = error.message;
     }
     if (sync?.state === 'updated') {
-      ports.stdout(JSON.stringify({ schemaVersion: UPDATE_SCHEMA_VERSION, result: 'updated', from: sync.from, to: sync.to, at: new Date().toISOString() }));
+      ports.stdout(JSON.stringify({ schemaVersion: UPDATE_SCHEMA_VERSION, result: 'updated', from: sync.from, to: sync.to, at: readNow().toISOString() }));
       return WRITER_RESTART_EXIT_CODE;
     }
-    if (sync?.state === 'current') await ports.publishOnce();
+    if (sync?.state === 'current') {
+      const now = readNow();
+      const windowState = ports.windowStatePath
+        ? readProjectionPublishWindowState(ports.windowStatePath)
+        : inMemoryState!;
+      const decision = evaluateProjectionPublishWindow(windowConfig, windowState, now);
+      let shouldPublish = decision.due;
+      let publishedSha: string | null = null;
+      if (!decision.due) {
+        const freshnessEval = ports.checkFreshness
+          ? await ports.checkFreshness(now)
+          : evaluateRepositoryFreshnessGate(checkoutRoot, checkoutRoot, process.env, now);
+        if (freshnessEval.wouldFail) {
+          shouldPublish = true;
+          publishedSha = freshnessEval.baseSha ?? null;
+        } else {
+          ports.stdout(JSON.stringify({
+            schemaVersion: UPDATE_SCHEMA_VERSION,
+            result: 'skipped',
+            reason: freshnessEval.reason === 'already_evaluated' ? 'already_evaluated' : decision.reason,
+            freshness: freshnessEval.freshness,
+            nextAt: decision.next_at,
+            ...(freshnessEval.baseSha !== undefined ? { baseSha: freshnessEval.baseSha } : {}),
+            at: now.toISOString(),
+          }));
+        }
+      }
+      if (shouldPublish) {
+        const exitCode = await ports.publishOnce();
+        if (exitCode === 0) {
+          const nextState = recordProjectionPublishWindowSuccess(windowConfig, windowState, now, publishedSha);
+          if (ports.windowStatePath) {
+            writeProjectionPublishWindowState(ports.windowStatePath, nextState);
+          } else {
+            inMemoryState = nextState;
+          }
+        }
+      }
+    }
     if (await ports.wait()) return 0;
   }
 }
@@ -119,6 +359,8 @@ export async function followArchitectureWriter(checkoutRoot: string, runningHead
 export async function runArchitectureWriter(repoRoot: string, mode: string, env: NodeJS.ProcessEnv): Promise<number> {
   const args = architectureWriterArgs(mode, env.ARCHCONTEXT_STATE_DIR);
   if (mode !== 'follow') return runArchctx(repoRoot, args, env);
+  const windowConfig = resolveProjectionPublishWindowConfig(env);
+  const windowStatePath = projectionPublishWindowStatePath(env.ARCHCONTEXT_STATE_DIR!, repoRoot);
   const checkoutRoot = realpathSync(fileURLToPath(new URL('../../..', import.meta.url)));
   const git = (args: string[]) => gitExecFileSync(['-C', checkoutRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   const topLevel = (() => { try { return realpathSync(git(['rev-parse', '--show-toplevel'])); } catch { return null; } })();
@@ -135,6 +377,9 @@ export async function runArchitectureWriter(repoRoot: string, mode: string, env:
       wait: () => (stopped ? Promise.resolve(true) : waitOrStop()),
       stdout: (line) => process.stdout.write(`${line}\n`),
       stderr: (line) => process.stderr.write(`${line}\n`),
+      windowConfig,
+      windowStatePath,
+      checkFreshness: (at) => evaluateRepositoryFreshnessGate(repoRoot, checkoutRoot, env, at),
     });
   } finally {
     process.off('SIGINT', stop);
