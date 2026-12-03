@@ -869,20 +869,220 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(redactReviewInputText('machine example.invalid\nlogin alice\npassword "part1\npart2"')).toBe(
       'machine example.invalid\nlogin alice\npassword [REDACTED]',
     );
-    expect(redactReviewInputText('machine example.invalid\nlogin alice\npassword "unclosed\n```\nprose stays intact')).toBe(
-      'machine example.invalid\nlogin alice\npassword [REDACTED]\n```\nprose stays intact',
+    expect(redactReviewInputText('```netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n```\nprose stays intact')).toBe(
+      '```netrc\nmachine example.invalid\nlogin alice\npassword [REDACTED]\n```\nprose stays intact',
     );
 
-    const repeatedUnclosedFenced = 'machine example.invalid\nlogin alice\npassword "unclosed\n```\n'.repeat(500);
+    const repeatedUnclosedFenced = '```netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n```\n'.repeat(500);
     const tQuote0 = performance.now();
     const repeatedUnclosedFencedOut = redactReviewInputText(repeatedUnclosedFenced);
     expect(performance.now() - tQuote0).toBeLessThan(100);
     expect(repeatedUnclosedFencedOut).not.toContain('unclosed');
 
-    const longUnclosed = `machine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without quotes\n'.repeat(500)}\`\`\`\nlater "quote" stays intact`;
+    const longUnclosed = `\`\`\`netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without quotes\n'.repeat(500)}\`\`\`\nlater "quote" stays intact`;
+    const tLong0 = performance.now();
     const longUnclosedOut = redactReviewInputText(longUnclosed);
+    expect(performance.now() - tLong0).toBeLessThan(100);
     expect(longUnclosedOut).not.toContain('unclosed');
     expect(longUnclosedOut).toContain('later "quote" stays intact');
+
+    const unfencedLongUnclosed = `machine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without double quotes\n'.repeat(500)}`;
+    const tUnfenced0 = performance.now();
+    const unfencedLongUnclosedOut = redactReviewInputText(unfencedLongUnclosed);
+    expect(performance.now() - tUnfenced0).toBeLessThan(100);
+    expect(unfencedLongUnclosedOut).toBe(`machine example.invalid\nlogin alice\npassword [REDACTED]\n${'prose line without double quotes\n'.repeat(500)}`);
+
+    // All 6 sibling `.netrc` redaction classes across fenced/unfenced, inline backticks, escaped newlines, fences inside multiline quotes, adjacent quoted values, and blockquotes (#3869 R1 P1).
+    const siblingCases: readonly (readonly [string, string, string])[] = [
+      [
+        'fenced unquoted #secret',
+        '```netrc\nmachine ex.test\nlogin alice\npassword #hash-sec-1\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'indented next-line #secret',
+        'machine ex.test\nlogin alice\npassword\n  #indented-hash-sec',
+        'machine ex.test\nlogin alice\npassword\n  [REDACTED]',
+      ],
+      [
+        'col-0 next-line #secret',
+        'machine ex.test\nlogin alice\npassword\n#col0-hash-sec',
+        'machine ex.test\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'default #secret',
+        'default\npassword #default-hash-sec',
+        'default\npassword [REDACTED]',
+      ],
+      [
+        'post-blank #secret',
+        'machine ex.test\nlogin alice\n\npassword #blank-hash-sec',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]',
+      ],
+      [
+        'lone # password',
+        'machine ex.test\nlogin alice\npassword #',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'leading backtick password (unfenced)',
+        'machine ex.test\nlogin alice\npassword `bt-secret',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'embedded backtick password (fenced)',
+        '```netrc\nmachine ex.test\nlogin alice\npassword `abc`def\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'inline single-backtick span',
+        '`machine ex.test login alice password inline-sec-1`',
+        '`machine ex.test login alice password [REDACTED]`',
+      ],
+      [
+        'inline double-backtick span with literal backtick',
+        '``machine ex.test login alice password `inline-bt-sec``',
+        '``machine ex.test login alice password [REDACTED]``',
+      ],
+      [
+        'escaped LF in unquoted password',
+        'machine ex.test\nlogin alice\npassword abc\\\ndef-lf-sec',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'escaped CRLF in unquoted password',
+        'machine ex.test\nlogin alice\npassword abc\\\r\ndef-crlf-sec',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'escaped LF inside double-quoted password',
+        'machine ex.test\nlogin alice\npassword "abc\\\ndef-q-sec"',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        '4-backtick fence containing ``` inside multiline double-quoted password',
+        '````markdown\nmachine ex.test\nlogin alice\npassword "a\n```\nb-fence4-sec"\n````',
+        '````markdown\nmachine ex.test\nlogin alice\npassword [REDACTED]\n````',
+      ],
+      [
+        'tilde fence containing ``` inside multiline double-quoted password',
+        '~~~netrc\nmachine ex.test\nlogin alice\npassword "a\n```\nb-tilde-sec"\n~~~',
+        '~~~netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n~~~',
+      ],
+      [
+        '3-backtick fence containing ```tag inside multiline double-quoted password',
+        '```netrc\nmachine ex.test\nlogin alice\npassword "a\n```tag\nb-tag-sec"\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'unfenced multiline double-quoted password across bare unclosed ```',
+        'machine ex.test\nlogin alice\npassword "a\n```\nb-unfenced-sec"',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by login',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-1"login bob\npassword adj-sec-2',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]login bob\npassword [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by password',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-a"password "adj-sec-b"',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]password [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by #comment',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-c"#comment',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]#comment',
+      ],
+      [
+        'post-blank quoted password prose stays unredacted',
+        'machine ex.test\nlogin alice\n\npassword "sec" is required',
+        'machine ex.test\nlogin alice\n\npassword "sec" is required',
+      ],
+      [
+        'block-quoted stanza with #secret',
+        '> machine ex.test\n> login alice\n> password #bq-hash-sec',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+      [
+        'block-quoted fenced stanza',
+        '> ```netrc\n> machine ex.test\n> login alice\n> password bq-fenced-sec\n> ```',
+        '> ```netrc\n> machine ex.test\n> login alice\n> password [REDACTED]\n> ```',
+      ],
+      [
+        'nested block-quoted stanza',
+        '> > machine ex.test\n> > login alice\n> > password nested-bq-sec',
+        '> > machine ex.test\n> > login alice\n> > password [REDACTED]',
+      ],
+      [
+        'block-quoted blank line before wrapped password',
+        '> machine ex.test\n> login alice\n>\n> password\n>   bq-blank-sec',
+        '> machine ex.test\n> login alice\n>\n> password\n>   [REDACTED]',
+      ],
+      [
+        'block-quoted multiline double-quoted password',
+        '> machine ex.test\n> login alice\n> password "bq-line1\n> bq-line2"',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+      [
+        'block-quoted escaped newline password',
+        '> machine ex.test\n> login alice\n> password bq-esc1\\\n> bq-esc2',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+    ];
+    for (const [label, input, expected] of siblingCases) {
+      expect(redactReviewInputText(input), label).toBe(expected);
+    }
+
+    const packetDoc = renderReviewInputDocument({
+      pr: 44,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [104],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 104,
+          title: 'Sibling packet redaction',
+          body: [
+            '## Goal',
+            '> ```netrc',
+            '> machine issue.test',
+            '> login ci',
+            '> password #issue-hash-secret',
+            '> ```',
+            '> machine issue-esc.test',
+            '> login ci',
+            '> password issue-esc-part1\\',
+            '> issue-esc-part2',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '````markdown',
+          'machine pr.test',
+          'login bot',
+          'password "pr-part1',
+          '```',
+          'pr-part2"',
+          '````',
+          '',
+          'machine pr-adj.test',
+          'login alice',
+          '',
+          'password "pr-adj-secret"login bob',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const secret of ['issue-hash-secret', 'issue-esc-part1', 'issue-esc-part2', 'pr-part1', 'pr-part2', 'pr-adj-secret']) {
+      expect(packetDoc).not.toContain(secret);
+    }
+    expect(packetDoc).toContain('> password [REDACTED]\n> ```');
+    expect(packetDoc).toContain('password [REDACTED]login bob');
 
     const adversarialBody = [
       `## ${'*a **b *c **d '.repeat(4400)}`,

@@ -609,7 +609,7 @@ export function mediumCarriedPasses(
   return confinedCarriedPasses(read, fixDeltaFiles, { ...options, differentFamilyOnly: true });
 }
 
-/** Carried PASS rows allowed by `rule`: R1->R2 on `high` preserves legacy carry; `medium`, `dual`, and round-3 `high` require confined hop deltas. */
+/** Carried PASS rows allowed by `rule`: `medium`, `high`, and `dual` all require confined hop deltas. */
 export function resolveCarriedPassesForRule(
   read: Pick<BoardPullRequestReadV1, 'head_sha' | 'comments'>,
   rule: ReviewRule,
@@ -618,11 +618,7 @@ export function resolveCarriedPassesForRule(
 ): readonly AcceptanceRowV1[] {
   if (rule === 'medium') return mediumCarriedPasses(read, fixDeltaFiles, options);
   if (rule === 'dual') return confinedCarriedPasses(read, fixDeltaFiles, { ...options, forbidI1I2: true });
-  if (rule === 'high') {
-    const ctx = carriedPassContext(read);
-    if (ctx.target_round === 3) return confinedCarriedPasses(read, fixDeltaFiles, options);
-    return ctx.rows;
-  }
+  if (rule === 'high') return confinedCarriedPasses(read, fixDeltaFiles, options);
   return [];
 }
 

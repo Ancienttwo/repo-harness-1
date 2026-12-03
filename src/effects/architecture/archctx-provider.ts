@@ -45,6 +45,7 @@ const DEFAULT_RUNNER = (binary: string, args: readonly string[], options: { cwd:
 };
 
 const CODEGRAPH_INIT_ARGS = ['init', '-y', '.'] as const;
+const CODEGRAPH_REVIEW_INIT_ARGS = ['init', '-y', '--local-only', '.'] as const;
 /** Bound for linked worktree `archctx index seed` waiting on an active base refresh or staged sync. */
 const CODEGRAPH_INDEX_SEED_LINKED_TIMEOUT_MS = 5_000;
 
@@ -1725,7 +1726,7 @@ export function syncPackageLocalCodeGraph(
     }
     const binaryPath = resolvePackageLocalCodeGraph(resolvePackageLocalArchctx(options.consumerRoot, policy.requiredVersion));
     const indexDirectory = join(realRoot, CODEGRAPH_DEFAULT_DIR);
-    const args: readonly string[] = hasPrivateCodeGraphIndex(indexDirectory) ? ['sync', '.'] : CODEGRAPH_INIT_ARGS;
+    const args: readonly string[] = hasPrivateCodeGraphIndex(indexDirectory) ? ['sync', '.'] : CODEGRAPH_REVIEW_INIT_ARGS;
     const timeoutMs = Math.min(policy.timeoutMs, options.timeoutMs ?? 30_000);
     const result = options.run
       ? options.run(binaryPath, args, { cwd: realRoot, timeoutMs, env })

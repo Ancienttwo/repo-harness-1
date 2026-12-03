@@ -141,7 +141,7 @@ function projectBoardPullRequest(
   const second = secondReview(read, tier, autopilot, fixDelta, carryOptions);
   const carriedFixConfined = read.state === 'open'
     && carryCtx.hops.length > 0
-    && (rule === 'medium' || rule === 'dual' || (rule === 'high' && carryCtx.target_round === 3))
+    && (rule === 'medium' || rule === 'dual' || rule === 'high')
     ? confinedCarriedPasses(read, fixDelta, {
       ...carryOptions,
       forbidI1I2: rule === 'dual',

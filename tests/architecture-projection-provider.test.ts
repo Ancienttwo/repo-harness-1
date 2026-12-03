@@ -2305,7 +2305,7 @@ describe('bootstrapWorktreeCodeGraph index seed cutover', () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]!.binary).toContain('codegraph');
     expect(seen[0]!.binary).not.toContain('ensure-codegraph.sh');
-    expect(seen[0]!.args).toEqual(['init', '-y', '.']);
+    expect(seen[0]!.args).toEqual(['init', '-y', '--local-only', '.']);
 
     const syncRun: RunArchctxProcess = (binary, args) => {
       seen.push({ binary, args });
