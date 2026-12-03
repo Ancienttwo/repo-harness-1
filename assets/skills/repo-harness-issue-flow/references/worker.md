@@ -171,11 +171,20 @@ judgment. The PR then contains a decision that nobody approved.
 ## 5. Verify
 
 Run the commands that the issue's acceptance section names, once, on the
-code that you will push. Typically this is the typecheck plus the affected
-tests. Record the commit SHA, the commands, the pass counts and the
-platform. When an issue names no command, use the repository's documented
-typecheck and the affected test files, and say so. This record and CI on
-the head are the review evidence. Reviewers read them and do not rerun a
+code that you will push. Before each push on a **Medium** or **High** draft PR
+(when targeting the default branch `main` in a repository whose CI provides the
+four draft fast checks: `Select test coverage`, `State boundaries`, `Typecheck`,
+`LedgerEnforcement`, plus `ready_for_review`), also run the packet's fast test
+command (`Test:`): draft pushes run only those fast CI checks, so local fast
+tests provide the behavioral check until full `Required / CI` runs (after Round
+1 `PASS` marks the PR ready, or on the Round-1 `FAIL` fix head once marked
+ready before Round 2 starts; `orchestrator.md` §8). In downstream repositories
+without those draft fast checks and `ready_for_review`, or on non-stacked PRs
+targeting a non-default branch, open ready so full `Required / CI` runs before
+review. Record the commit SHA, the commands, the pass
+counts and the platform. When an issue names no command, use the repository's
+documented typecheck and the affected test files, and say so. This record and
+CI on the head are the review evidence. Reviewers read them and do not rerun a
 passing check (`acceptor.md` §2.1).
 
 A High-tier change that can delete or overwrite a user file (I2) needs one
@@ -192,15 +201,34 @@ recorded at write time does.
 - Body: use the PR template. One `Closes #<issue>` line for each bundle
   issue that this PR finishes. Otherwise use `Refs #<issue>`. A PR stacked on a producer PR has
   the producer's branch as its base.
-- Open as draft while a dependency is unmerged, otherwise ready.
-- Commit, push the branch and open the PR yourself as soon as your checks
-  pass (§5). Do not wait for a push or PR go from the coordinator. (`pi`
+- Open **Medium** and **High** PRs as **draft** (`gh pr create --draft`) when
+  targeting the repository's default branch (`main`) and the repository's CI
+  provides the four draft fast checks (`Select test coverage`, `State boundaries`,
+  `Typecheck`, `LedgerEnforcement`) plus `ready_for_review` handling. Keep the
+  **ready-first** workflow (`gh pr create` without `--draft`, running full
+  `Required / CI` before review) for: (1) downstream repositories without those
+  four draft fast-check jobs and `ready_for_review` trigger, and (2) non-stacked
+  PRs targeting a non-default maintenance/release branch (because `reviewGateSkip`
+  treats non-default bases as stacked drafts). Keep **Low** PRs **ready** as
+  before (unless a dependency is unmerged), so Low PRs run full `Required / CI`
+  once without waiting on draft review. Keep a stacked consumer PR (or any PR
+  with an unmerged dependency) draft until its producer merges (`board.md`,
+  Topology).
+- Commit, push the branch and open the PR yourself as soon as your fast checks
+  pass (§5). Do not call `gh pr ready` before Round 1 review on a draft-first
+  Medium/High PR: Round 1 reviews the draft head once fast checks pass. If
+  Round 1 returns `PASS`, the coordinator marks the PR ready (`gh pr ready <pr>`)
+  so full `Required / CI` runs once on that reviewed head (`orchestrator.md`
+  §8); if Round 1 returns `FAIL`, mark the PR ready on the Round-1 fix head
+  (unless waiting on an unmerged stacked producer) so full `Required / CI` runs
+  before Round 2 starts. (`pi`
   workers on `magpie/codex/*` commit and push directly too.) A native
   `codex` worker in a linked contract worktree does not push: the coordinator
   pushes for it (`board.md`, One pusher per PR).
 - Post `issue claim status` with `Status: ready for review; claim remains
-  active`, the PR URL, the head SHA and the CI state, in the shape of
-  `templates.md` § issue claim status: not wrapped in a fence, header first.
+  active`, the PR URL, the head SHA and the fast-check / verification state, in
+  the shape of `templates.md` § issue claim status: not wrapped in a fence,
+  header first.
 
 Add the optional `## Rule opportunity` section (`templates.md`) when CI or
 a review corrected the work, when you copied an old path, or when one
@@ -231,7 +259,17 @@ You are the head owner. Only you push to this branch.
   retarget is an `edited` event, and a push to a PR whose base conflicts
   starts no CI run. A late retarget leaves the head with no run at all.
 
-- **CI red.** Read the failing job log. Fix the cause, not the symptom.
+- **CI red.** Read the failing job log. Fix the cause, not the symptom. On a
+  draft-first PR targeting the default branch before Round 1 `FAIL`, run the
+  packet's fast test command again before pushing so draft fast checks turn
+  green before review. When Round 1 returns `FAIL` on a Medium or High draft, push the Round-1 fix once and mark
+  the PR ready (`gh pr ready <pr>`, unless waiting on an unmerged stacked
+  producer) so full `Required / CI` runs before Round 2 starts and Round 2
+  covers any affected-test issues alongside the R1 fixes inside the 2-round
+  cap. When full `Required / CI` fails after Round 1 `PASS` promoted the PR
+  ready (or on ready-first PRs without draft fast checks or targeting non-default
+  branches), push the fix onto the ready branch once; existing R2/delta-check rules
+  apply (`acceptor.md` §2.2) without resetting to Round 1.
   Rerun a job once only for a failure that the log shows is unrelated to
   your diff (a network timeout, a runner fault), and say so on the board.
   After three failed fix rounds, post `Status: blocked` with the evidence
