@@ -45,6 +45,7 @@ import {
   classifyBlockedTurnFromBoard,
   collectOwnerInbox,
   createScheduledOwnerDigestRunner,
+  isOwnerNotifyConfigured,
   ownerDigestStatePath,
   readOwnerDigestState,
   runOwnerInboxDigest,
@@ -930,11 +931,15 @@ describe('owner digest scheduling and empty suppression', () => {
       parents: [3800],
       items: [],
     });
+    const noSendNotify: OwnerDigestNotify = async () => {
+      throw new Error('unexpected notify send on empty inbox');
+    };
     // Default 09:00,18:00: 08:35 is not due, 09:05 is due.
     const defaultRunner = buildAdvisorTimerOwnerDigestRunner({
       repo_root: repoRoot,
       host: unusedHost,
       env: {},
+      notify: noSendNotify,
       collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 9, 5, 0)),
     });
     expect(await defaultRunner(new Date(2026, 11, 3, 8, 35, 0))).toBeNull();
@@ -946,6 +951,7 @@ describe('owner digest scheduling and empty suppression', () => {
       repo_root: repoRoot,
       host: unusedHost,
       env: { [OWNER_DIGEST_TIMES_ENV_KEY]: '08:30,20:15' },
+      notify: noSendNotify,
       collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 8, 35, 0)),
     });
     expect(await envRunner(new Date(2026, 11, 3, 8, 25, 0))).toBeNull();
@@ -958,6 +964,7 @@ describe('owner digest scheduling and empty suppression', () => {
       host: unusedHost,
       env: { [OWNER_DIGEST_TIMES_ENV_KEY]: '08:30,20:15' },
       times: '07:45,19:30',
+      notify: noSendNotify,
       collect_inbox: () => makeEmptyInbox(new Date(2026, 11, 3, 7, 50, 0)),
     });
     expect(await flagRunner(new Date(2026, 11, 3, 7, 40, 0))).toBeNull();
@@ -1142,6 +1149,136 @@ describe('owner digest scheduling and empty suppression', () => {
     expect(inboxReads).toBe(2);
     expect(sentSlots).toEqual(['2026-12-03@18:00']);
     expect(readOwnerDigestState(repoRoot).state.last_sent_slot).toBe('2026-12-03@18:00');
+  });
+
+  test('owner digest skips GitHub inbox reads when notify is unconfigured, settles not_configured per slot, and backs off on thrown collection errors', async () => {
+    const repoRoot = createTempGitRepo('rh-digest-unconfigured-');
+    const emptyHome = createTempGitRepo('rh-notify-home-');
+    const unconfiguredEnv: NodeJS.ProcessEnv = { REPO_HARNESS_HOME: emptyHome };
+    expect(isOwnerNotifyConfigured(unconfiguredEnv)).toBe(false);
+    mkdirSync(dirname(notifyConfigPath(unconfiguredEnv)), { recursive: true, mode: 0o700 });
+    writeFileSync(notifyConfigPath(unconfiguredEnv), `WEBHOOK_URL='https://bot.example/hook'\nWEBHOOK_KEY='demo-key'\n`, { mode: 0o600 });
+    expect(isOwnerNotifyConfigured(unconfiguredEnv)).toBe(true);
+    // Malformed notify.env still reports configured so delivery surfaces `failed` rather than hiding as `not_configured`.
+    writeFileSync(notifyConfigPath(unconfiguredEnv), `WEBHOOK_URL='http://insecure.example/hook'\n`, { mode: 0o600 });
+    expect(isOwnerNotifyConfigured(unconfiguredEnv)).toBe(true);
+
+    // 1. Live run with `notify: undefined` or `is_notify_configured: () => false` performs zero `collect_inbox` reads.
+    let unconfiguredReads = 0;
+    const morning = new Date(2026, 11, 3, 9, 0, 0);
+    const noNotifyRes = await runOwnerInboxDigest({
+      repo_root: repoRoot,
+      host: unusedHost,
+      at: morning,
+      real_now: () => morning,
+      collect_inbox: () => {
+        unconfiguredReads += 1;
+        throw new Error('collect_inbox must not run when notify is omitted');
+      },
+    });
+    expect(noNotifyRes).toMatchObject({ outcome: 'not_configured', slot: '2026-12-03@09:00', item_count: 0, text: null, inbox: null });
+    expect(unconfiguredReads).toBe(0);
+
+    let precheckReads = 0;
+    const precheckFalseRes = await runOwnerInboxDigest({
+      repo_root: repoRoot,
+      host: unusedHost,
+      at: morning,
+      real_now: () => morning,
+      notify: async () => { throw new Error('notify must not run when precheck is false'); },
+      is_notify_configured: () => false,
+      collect_inbox: () => {
+        precheckReads += 1;
+        throw new Error('collect_inbox must not run when precheck is false');
+      },
+    });
+    expect(precheckFalseRes).toMatchObject({ outcome: 'not_configured', slot: '2026-12-03@09:00', item_count: 0, text: null, inbox: null });
+    expect(precheckReads).toBe(0);
+
+    // 2. Scheduled runner settles `not_configured` for the entire slot (no 5-minute retry), then re-checks the next slot.
+    let scheduledChecks = 0;
+    let configured = false;
+    const settledRunner = createScheduledOwnerDigestRunner({
+      repo_root: repoRoot,
+      host: unusedHost,
+      retry_backoff_ms: 5 * 60_000,
+      is_notify_configured: () => {
+        scheduledChecks += 1;
+        return configured;
+      },
+      notify: async () => ({ status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] }),
+      collect_inbox: () => ({
+        protocol: OWNER_INBOX_PROTOCOL,
+        kind: OWNER_INBOX_KIND,
+        observed_at: '2026-12-03T10:00:00.000Z',
+        repository: REPO,
+        parents: [3800],
+        items: [{
+          parent: 3800,
+          target_kind: 'parent',
+          target_number: 3800,
+          category: 'release_set_go',
+          question: 'Approve release set.',
+          recommendation: null,
+          default_action: null,
+          deadline: null,
+          url: `https://github.com/${REPO}/issues/3800#issuecomment-5002`,
+          created_at: '2026-12-03T09:00:00.000Z',
+        }],
+      }),
+    });
+    expect(await settledRunner(new Date(2026, 11, 3, 9, 0, 0))).toMatchObject({ outcome: 'not_configured', slot: '2026-12-03@09:00' });
+    // Even past retry_backoff_ms (09:10), the same 09:00 slot stays settled with zero extra checks.
+    expect(await settledRunner(new Date(2026, 11, 3, 9, 10, 0))).toBeNull();
+    expect(scheduledChecks).toBe(1);
+    // Next slot (18:00) re-checks and sends once configured.
+    configured = true;
+    expect(await settledRunner(new Date(2026, 11, 3, 18, 0, 0))).toMatchObject({ outcome: 'sent', slot: '2026-12-03@18:00' });
+    expect(scheduledChecks).toBeGreaterThanOrEqual(2);
+
+    // 3. Thrown collection errors obey `retry_backoff_ms` instead of retrying on every 30s tick.
+    const errRepo = createTempGitRepo('rh-digest-err-backoff-');
+    let errAttempts = 0;
+    let shouldThrow = true;
+    const backoffRunner = createScheduledOwnerDigestRunner({
+      repo_root: errRepo,
+      host: unusedHost,
+      retry_backoff_ms: 5 * 60_000,
+      notify: async () => ({ status: 'sent', succeeded_channels: ['webhook'], failed_channels: [] }),
+      collect_inbox: () => {
+        errAttempts += 1;
+        if (shouldThrow) throw new OwnerInboxError('owner_inbox_read_failed', 'transient gh error');
+        return {
+          protocol: OWNER_INBOX_PROTOCOL,
+          kind: OWNER_INBOX_KIND,
+          observed_at: '2026-12-03T09:05:00.000Z',
+          repository: REPO,
+          parents: [3800],
+          items: [{
+            parent: 3800,
+            target_kind: 'parent',
+            target_number: 3800,
+            category: 'release_set_go',
+            question: 'Approve after transient error.',
+            recommendation: null,
+            default_action: null,
+            deadline: null,
+            url: `https://github.com/${REPO}/issues/3800#issuecomment-5003`,
+            created_at: '2026-12-03T09:00:00.000Z',
+          }],
+        };
+      },
+    });
+    await expect(backoffRunner(new Date(2026, 11, 3, 9, 0, 0))).rejects.toThrow('transient gh error');
+    expect(errAttempts).toBe(1);
+    // 30s and 4m59s later: skipped during backoff with zero extra collect_inbox attempts.
+    expect(await backoffRunner(new Date(2026, 11, 3, 9, 0, 30))).toBeNull();
+    expect(await backoffRunner(new Date(2026, 11, 3, 9, 4, 59))).toBeNull();
+    expect(errAttempts).toBe(1);
+    // At 09:05:00 (backoff elapsed): retries and succeeds.
+    shouldThrow = false;
+    expect(await backoffRunner(new Date(2026, 11, 3, 9, 5, 0))).toMatchObject({ outcome: 'sent', slot: '2026-12-03@09:00' });
+    expect(errAttempts).toBe(2);
   });
 
   test('collectOwnerInbox reads release-set GO records on open child issues and open PRs without a merge hold', () => {

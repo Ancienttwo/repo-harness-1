@@ -8,6 +8,7 @@ import { assertBotEvent } from '../../assets/herdr/github-events/bot-event.mjs';
 import { askMasked } from '../../src/cli/commands/herdr-actions';
 import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/terminal/herdr-core';
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
+import { OWNER_INBOX_KIND, OWNER_INBOX_PROTOCOL, formatOwnerInboxDigest } from '../../src/core/board/owner-inbox';
 import { containsSecret, hasUnredactedSecret, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
@@ -360,6 +361,47 @@ describe('notify relay', () => {
       await secretRelay.settled();
       expect(relayCalls).toHaveLength(4);
       expect(JSON.stringify(relayCalls.map(call => call.body))).not.toContain(ghToken);
+
+      // Relay top-level identity fields (`name`, `request_id`, `task`, `terminal`, `host`, `agent`) preserve
+      // benign high-entropy/task-prefixed IDs while still redacting real secrets in those same fields.
+      const idName = 'task-0123456789abcdef0123';
+      const idRequest = '550e8400-e29b-41d4-a716-446655440000';
+      const idTask = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const beforeIdentity = relayCalls.length;
+      secretRelay.handle(snapshot({
+        ...terminal('t-id-1', { ...labels, 'repo-harness.task': idTask, 'repo-harness.request': idRequest }, { state: 'blocked', app: 'codex', kind: 'permission' }),
+        name: idName,
+      }));
+      secretRelay.handle(turn('t-id-1', 'blocked'));
+      await secretRelay.settled();
+      const identityWebhook = relayCalls.slice(beforeIdentity).find(call => call.url === 'https://bot.example/routine');
+      expect(identityWebhook?.body.data).toMatchObject({
+        host: 'mac',
+        terminal: 't-id-1',
+        name: idName,
+        agent: 'codex',
+        task: idTask,
+        request_id: idRequest,
+      });
+
+      const syntheticOpenAi = `${'sk'}-${'A'.repeat(24)}`;
+      const syntheticPat = `${'ghp'}_${'B'.repeat(24)}`;
+      const beforeBadIdentity = relayCalls.length;
+      secretRelay.handle(snapshot({
+        ...terminal('t-id-2', { ...labels, 'repo-harness.task': syntheticPat, 'repo-harness.request': `password:demo_secret_req` }, { state: 'blocked', app: 'codex', kind: 'permission' }),
+        name: syntheticOpenAi,
+      }));
+      secretRelay.handle(turn('t-id-2', 'blocked'));
+      secretRelay.handle(snapshot({
+        ...terminal('t-id-3', { ...labels, 'repo-harness.task': KEY }, { state: 'blocked', app: 'codex', kind: 'permission' }),
+        name: ghToken,
+      }));
+      secretRelay.handle(turn('t-id-3', 'blocked'));
+      await secretRelay.settled();
+      const badIdentityWire = JSON.stringify(relayCalls.slice(beforeBadIdentity).map(call => call.body));
+      for (const leaked of [syntheticOpenAi, syntheticPat, 'demo_secret_req', KEY, ghToken]) {
+        expect(badIdentityWire).not.toContain(leaked);
+      }
 
       // Complete credential assignment redaction: literal `#` in values (`none#S3cret!`, `#secret`),
       // quoted passwords with spaces / `#`, and unquoted multi-word secrets must never leak while
@@ -792,6 +834,68 @@ describe('notify relay', () => {
       expect(edgeWire).toContain('visible_after_prop_block: ok');
       expect(edgeWire).toContain('visible_after_prop_line: ok');
 
+      // Backslash-newline shell/assignment continuations and nested/multiline quoted credentials (Round 1 P1-1 / P1-2).
+      const curlCont = 'curl --user alice:\\\ndemo_cont_secret https://svc.example/';
+      expect(containsSecret(curlCont)).toBe(true);
+      expect(replaceSecrets(curlCont)).toBe('curl --user [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --user "alice:\\\ndemo_cont_qsecret" https://svc.example/')).toBe('curl --user [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --user=alice:\\\ndemo_cont_inline https://svc.example/')).toBe('curl --user=[REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --us\\\ner alice:demo_cont_flag https://svc.example/')).toBe('curl --us\\\ner [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --user alice:\\\n   Recommendation: approve')).toBe('curl --user [REDACTED]\n   Recommendation: approve');
+      expect(redactSecretAssignments('PASSWORD=part1\\\ndemo_cont_val', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments('PASSWORD=part1\\\n   Recommendation: approve', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\n   Recommendation: approve');
+      expect(redactSecretAssignments('PASSWORD="\nTOKEN="line1\ndemo_leak6_val"\n   Recommendation: approve', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\n   Recommendation: approve');
+      expect(redactSecretAssignments('PASSWORD="first\n  "middle"\n  demo_multi_val"\n   Recommendation: approve', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\n   Recommendation: approve');
+      expect(redactSecretAssignments('PASSWORD="first" extra\n  demo_indent_val"\nother: safe', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\nother: safe');
+      expect(redactSecretAssignments('PASSWORD="first" "line1\n  demo_second_val"\nother: safe', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\nother: safe');
+      expect(redactSecretAssignments('PASSWORD="line1\n  line2"\nother: safe', { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+        .toBe('PASSWORD=[REDACTED]\nother: safe');
+
+      // End-to-end formatted owner digest through postNotifyEventDetailed for backslash-newline curl and multiline quotes.
+      const beforeContDigest = f.calls.length;
+      const contDigestText = formatOwnerInboxDigest({
+        protocol: OWNER_INBOX_PROTOCOL,
+        kind: OWNER_INBOX_KIND,
+        observed_at: '2026-12-03T10:00:00.000Z',
+        repository: 'aimpact-inc/repo-harness',
+        parents: [3800],
+        items: [
+          {
+            parent: 3800,
+            target_kind: 'issue',
+            target_number: 3819,
+            category: 'high_security_uncertain',
+            question: 'Run:\ncurl --user alice:\\\ndemo_cont_secret https://svc.example/\nPASSWORD="\nTOKEN="line1\ndemo_leak6_val"',
+            recommendation: 'approve',
+            default_action: null,
+            deadline: null,
+            url: 'https://github.com/aimpact-inc/repo-harness/issues/3819#issuecomment-7001',
+            created_at: '2026-12-03T09:00:00.000Z',
+          },
+        ],
+      })!;
+      const contDigest = await postNotifyEventDetailed(f.env, {
+        repository: 'repo-harness',
+        kind: 'owner.digest',
+        data: {
+          slot: '2026-12-03@18:00',
+          item_count: 1,
+          text: contDigestText,
+        },
+        text: contDigestText,
+      }, send);
+      expect(contDigest.status).toBe('sent');
+      const contWire = JSON.stringify(f.calls.slice(beforeContDigest).map(call => call.body));
+      expect(contWire).not.toContain('demo_cont_secret');
+      expect(contWire).not.toContain('demo_leak6_val');
+      expect(contWire).toContain('Recommendation: approve');
+
       // Linear-time redaction guard on 64 KiB adversarial runs (no super-linear backtracking in assignment or bare-userinfo patterns).
       const webhookOnlyHome = tmpWorkspace('rh-notify-linear-');
       try {
@@ -834,11 +938,16 @@ describe('notify relay', () => {
           expect(linearRes.status).toBe('sent');
           expect(performance.now() - t0).toBeLessThan(300);
         }
-        const pairedMultilineQuotes = 'PASSWORD="a\n'.repeat(10000);
+        const pairedMultilineQuotes = 'PASSWORD="a\nb"\n'.repeat(5000);
         const tPaired = performance.now();
         expect(redactSecretAssignments(pairedMultilineQuotes, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
           .toBe('PASSWORD=[REDACTED]\n'.repeat(5000));
         expect(performance.now() - tPaired).toBeLessThan(300);
+        const interleavedMultilineQuotes = 'PASSWORD="a\n'.repeat(10000);
+        const tInterleaved = performance.now();
+        expect(redactSecretAssignments(interleavedMultilineQuotes, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+          .toBe('PASSWORD=[REDACTED]\n');
+        expect(performance.now() - tInterleaved).toBeLessThan(300);
         const unclosedQuote = 'PASSWORD="unclosed\n' + 'visible=ok\n'.repeat(5000);
         const tUnclosed = performance.now();
         expect(redactSecretAssignments(unclosedQuote, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
@@ -851,11 +960,18 @@ describe('notify relay', () => {
           'password: ' + '!'.repeat(65536),
           'password: &a !!str |-\n'.repeat(3200),
           'password: &a\n'.repeat(5200),
+          'PASSWORD=' + 'a\\\n'.repeat(16384),
+          'PASSWORD="a" "b\n' + 'visible=ok\n'.repeat(5000),
+          'PASSWORD="a" x; '.repeat(4096),
         ]) {
           const tLarge = performance.now();
           redactSecretAssignments(largeProse, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true });
           expect(performance.now() - tLarge).toBeLessThan(300);
         }
+        const curlBackslashStress = 'curl --user ' + 'a\\\n'.repeat(16384) + 'end https://svc.example/';
+        const tCurlCont = performance.now();
+        expect(replaceSecrets(curlBackslashStress)).toBe('curl --user [REDACTED] https://svc.example/');
+        expect(performance.now() - tCurlCont).toBeLessThan(300);
       } finally {
         rmSync(webhookOnlyHome, { recursive: true, force: true });
       }

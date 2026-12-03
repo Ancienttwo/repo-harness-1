@@ -18,7 +18,7 @@ import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../core/decision/notify-secret-ke
 import { redactSecretValue } from '../../core/evidence/redaction';
 import { sha256Hex } from '../../core/evidence/sha256';
 import type { JsonValue } from '../../core/evidence/types';
-import { ABSENT_ASSIGNMENT_VALUE, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../core/security/secret-patterns';
+import { ABSENT_ASSIGNMENT_VALUE, containsSecret, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../core/security/secret-patterns';
 import { NAME_PATTERN, botEvent } from '../../../assets/herdr/github-events/bot-event.mjs';
 import { NOTIFY_INSTALL_COMMAND } from '../../core/decision/notify-relay-record';
 import {
@@ -141,6 +141,17 @@ const STRUCTURED_ID_FIELDS: ReadonlySet<string> = new Set([
   'status',
 ]);
 const SAFE_REPOSITORY_PATTERN = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}|[A-Za-z0-9._-]{1,100})$/u;
+const RELAY_IDENTITY_ID_FIELDS: ReadonlySet<string> = new Set(['task', 'request_id', 'terminal', 'host', 'agent']);
+const RELAY_IDENTITY_NAME_FIELDS: ReadonlySet<string> = new Set(['name']);
+
+function isRelayIdentityLeaf(path: readonly string[], value: string): boolean {
+  if (path.length !== 1) return false;
+  const key = path[0];
+  if (key === undefined) return false;
+  if (RELAY_IDENTITY_ID_FIELDS.has(key) && ID_PATTERN.test(value)) return true;
+  if (RELAY_IDENTITY_NAME_FIELDS.has(key) && NAME_PATTERN.test(value)) return true;
+  return false;
+}
 
 function isTypedNotifyEntropyExemptLeaf(key: string | undefined, value: string): boolean {
   if (key === undefined) return false;
@@ -228,6 +239,16 @@ function redactNotifyData(
         const trimmed = value.trim();
         if (trimmed === '' || ABSENT_ASSIGNMENT_VALUE.test(trimmed)) return value;
         return '[REDACTED]';
+      }
+      if (isRelayIdentityLeaf(path, value)) {
+        const withoutKnown = redactSecretValue(value, knownSecrets, { entropyExempt: true });
+        const assignmentAndUrlScrubbed = redactSecretAssignments(
+          withoutKnown.replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]'),
+          { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true },
+        );
+        return containsSecret(assignmentAndUrlScrubbed)
+          ? scrubResidualSecrets(assignmentAndUrlScrubbed)
+          : assignmentAndUrlScrubbed;
       }
       if (isTypedNotifyEntropyExemptLeaf(key, value)) {
         return scrubResidualSecrets(redactSecretValue(value, knownSecrets, { entropyExempt: true }));

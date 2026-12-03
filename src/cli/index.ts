@@ -39,6 +39,7 @@ import { buildBoardCommand } from './commands/board';
 import { ADVISOR_TIMER_START_TIMEOUT_MS, advisorTimerDoctorCheck } from '../effects/board/advisor-timer';
 import { attentionWatchDoctorCheck } from '../effects/board/attention-watch';
 import { readLocalRepositoryId } from '../effects/board/collect';
+import { isOwnerNotifyConfigured } from '../effects/board/owner-inbox';
 import { githubRemoteRepository } from '../core/board/source';
 import { advisorTimerHostPorts, attentionHostPorts, boardHostPorts } from '../effects/terminal/herdr-core';
 import { buildFleetCommand } from './commands/fleet';
@@ -590,6 +591,7 @@ export function buildProgram(): Command {
   program.addCommand(buildOwnerCommand({
     host: boardHostPorts(),
     notify: peerRuntimeNotify,
+    isNotifyConfigured: peerRuntimeNotify === undefined ? undefined : isOwnerNotifyConfigured,
   }));
   program.addCommand(buildBoardCommand(
     boardHostPorts(),

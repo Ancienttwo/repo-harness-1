@@ -186,6 +186,7 @@ export interface OwnerCommandPorts {
   readonly env?: () => NodeJS.ProcessEnv;
   readonly host?: BoardHostPortsV1;
   readonly notify?: OwnerDigestNotify;
+  readonly isNotifyConfigured?: (env: NodeJS.ProcessEnv) => boolean;
   readonly collectInbox?: (repoRoot: string, now: Date) => OwnerInboxV1;
   readonly runDigest?: (input: {
     readonly repo_root: string;
@@ -258,6 +259,7 @@ export function buildOwnerCommand(ports: OwnerCommandPorts = {}): Command {
               real_now: () => currentNow,
               dry_run,
               notify: ports.notify,
+              is_notify_configured: ports.isNotifyConfigured,
               collect_inbox: ports.collectInbox ? () => ports.collectInbox!(repoRoot, at) : undefined,
             });
         process.stdout.write(options.json === true ? `${JSON.stringify(result)}\n` : `${formatOwnerDigestResultText(result)}\n`);

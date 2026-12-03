@@ -65,6 +65,7 @@ import {
 } from '../../core/board/owner-inbox';
 import {
   createScheduledOwnerDigestRunner,
+  isOwnerNotifyConfigured,
   type OwnerDigestNotify,
   type OwnerDigestResultV1,
   type ScheduledOwnerDigestRunnerInput,
@@ -1366,6 +1367,7 @@ async function watchAdvisorTimer(
       host,
       env: process.env,
       notify,
+      is_notify_configured: isOwnerNotifyConfigured,
       times: digestTimes,
     });
     for (;;) {

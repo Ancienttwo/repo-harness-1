@@ -38,6 +38,7 @@ import { publishFileByRename } from '../atomic-append';
 import { resolveGitCommonDirectory } from '../git/common-directory';
 import { acquireExclusiveDirectoryLock } from '../locking/exclusive-directory-lock';
 import { readRegisteredRepoHarnessRepos } from '../repo-registry';
+import { readNotifyConfig } from '../terminal/notify-read';
 import {
   BoardCollectError,
   collectBoard,
@@ -109,8 +110,19 @@ export interface OwnerDigestRunInput extends OwnerInboxCollectInput {
   readonly real_now?: () => Date;
   readonly dry_run?: boolean;
   readonly notify?: OwnerDigestNotify;
+  /** Optional cheap notify-config precheck before `readInbox()` on live sends; returning `false` yields `not_configured` with zero GitHub reads. */
+  readonly is_notify_configured?: (env: NodeJS.ProcessEnv) => boolean;
   /** Effect seam for tests: provide an already-collected inbox directly. */
   readonly collect_inbox?: () => OwnerInboxV1;
+}
+
+/** True when a local notify config file exists (malformed configs return true so delivery surfaces `failed`). */
+export function isOwnerNotifyConfigured(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return readNotifyConfig(env) !== null;
+  } catch {
+    return true;
+  }
 }
 
 export type OwnerDigestOutcome =
@@ -322,18 +334,21 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
     const current = readOwnerDigestStateAtPath(statePath);
     const slot = dueDigestSlot(effectiveNow, times, current.state.last_sent_slot);
     if (slot === null) return makeResult('skipped_not_due', null, null, null, current.state.last_sent_slot);
+    if (input.dry_run !== true && (input.notify === undefined || input.is_notify_configured?.(effectiveEnv) === false)) {
+      return makeResult('not_configured', slot, null, null, current.state.last_sent_slot);
+    }
     const inbox = readInbox();
     const text = formatOwnerInboxDigest(inbox);
     if (text === null) return makeResult('skipped_empty', slot, inbox, null, current.state.last_sent_slot);
     if (input.dry_run === true) return makeResult('dry_run', slot, inbox, text, current.state.last_sent_slot);
-    if (input.notify === undefined) return makeResult('not_configured', slot, inbox, text, current.state.last_sent_slot);
+    const notify = input.notify!;
     const contentSha256 = notifyContentSha256(text);
     const pendingForSlot = current.state.pending_slot?.slot === slot ? current.state.pending_slot : null;
     const alreadySent = pendingForSlot?.sent_channels ?? [];
     const alreadyChunks = reusableSentChunks(pendingForSlot?.sent_chunks, pendingForSlot?.content_sha256, contentSha256);
     const alreadyTargets = pendingForSlot?.channel_targets;
     const alreadyChunksSha = alreadyChunks === undefined ? undefined : pendingForSlot?.chunk_sequence_sha256;
-    const delivery = await input.notify(effectiveEnv, {
+    const delivery = await notify(effectiveEnv, {
       repository: notifyEventRepositoryName(inbox.repository),
       kind: OWNER_DIGEST_EVENT_KIND,
       data: buildOwnerDigestWebhookData(slot, inbox, text),
@@ -400,8 +415,12 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
     return evaluate(null);
   }
   const precheck = readOwnerDigestStateAtPath(statePath);
-  if (dueDigestSlot(effectiveNow, times, precheck.state.last_sent_slot) === null) {
+  const precheckSlot = dueDigestSlot(effectiveNow, times, precheck.state.last_sent_slot);
+  if (precheckSlot === null) {
     return makeResult('skipped_not_due', null, null, null, precheck.state.last_sent_slot);
+  }
+  if (input.notify === undefined || input.is_notify_configured?.(effectiveEnv) === false) {
+    return makeResult('not_configured', precheckSlot, null, null, precheck.state.last_sent_slot);
   }
   const lock = acquireExclusiveDirectoryLock(commonDir, OWNER_DIGEST_LOCK_RELATIVE_PATH);
   try {
@@ -413,7 +432,7 @@ export async function runOwnerInboxDigest(input: OwnerDigestRunInput): Promise<O
 }
 
 export interface ScheduledOwnerDigestRunnerInput extends Omit<OwnerDigestRunInput, 'at' | 'real_now' | 'dry_run'> {
-  /** Backoff (ms) before retrying a failed or unconfigured slot inside the resident loop (default 5 min). */
+  /** Backoff (ms) before retrying a failed delivery or collection error inside the resident loop (default 5 min). */
   readonly retry_backoff_ms?: number;
   /** Optional observer for tests or logging. */
   readonly on_result?: (result: OwnerDigestResultV1) => void;
@@ -422,39 +441,47 @@ export interface ScheduledOwnerDigestRunnerInput extends Omit<OwnerDigestRunInpu
 /**
  * Resident-loop owner digest runner for `rh board advisor-timer --watch` (#3819).
  * Checks due local digest slots (`09:00`, `18:00` by default) on every cycle with zero GitHub calls
- * outside due windows, records empty slots in memory only (keeping `owner-digest-state.json` untouched),
- * and retries failed/partial deliveries on a bounded backoff without repeating succeeded channels.
+ * outside due windows or when notify is unconfigured, settles empty and unconfigured slots in memory
+ * for the current slot without touching `owner-digest-state.json`, and retries failed deliveries or
+ * thrown collection errors on a bounded backoff without repeating succeeded channels.
  */
 export function createScheduledOwnerDigestRunner(
   input: ScheduledOwnerDigestRunnerInput,
 ): (at: Date) => Promise<OwnerDigestResultV1 | null> {
   const times = resolveConfiguredOwnerDigestTimes(input.times, input.env ?? process.env);
   const retryBackoffMs = Math.max(0, input.retry_backoff_ms ?? OWNER_DIGEST_RETRY_BACKOFF_MS);
-  let emptyCheckedSlot: string | null = null;
+  let settledSlot: string | null = null;
   let retrySlot: string | null = null;
   let retryAfterMs = 0;
 
   return async (at: Date): Promise<OwnerDigestResultV1 | null> => {
     const candidateSlot = dueDigestSlot(at, times, null);
     if (candidateSlot === null) return null;
-    if (candidateSlot === emptyCheckedSlot) return null;
+    if (candidateSlot === settledSlot) return null;
     if (candidateSlot === retrySlot && at.getTime() < retryAfterMs) return null;
-    const result = await runOwnerInboxDigest({
-      ...input,
-      times,
-      at,
-      real_now: () => at,
-      dry_run: false,
-    });
+    let result: OwnerDigestResultV1;
+    try {
+      result = await runOwnerInboxDigest({
+        ...input,
+        times,
+        at,
+        real_now: () => at,
+        dry_run: false,
+      });
+    } catch (error) {
+      retrySlot = candidateSlot;
+      retryAfterMs = at.getTime() + retryBackoffMs;
+      throw error;
+    }
     if (result.outcome === 'sent') {
-      emptyCheckedSlot = null;
+      settledSlot = null;
       retrySlot = null;
       retryAfterMs = 0;
-    } else if (result.outcome === 'skipped_empty') {
-      emptyCheckedSlot = result.slot;
+    } else if (result.outcome === 'skipped_empty' || result.outcome === 'not_configured') {
+      settledSlot = result.slot;
       retrySlot = null;
       retryAfterMs = 0;
-    } else if (result.outcome === 'failed' || result.outcome === 'not_configured') {
+    } else if (result.outcome === 'failed') {
       retrySlot = result.slot;
       retryAfterMs = at.getTime() + retryBackoffMs;
     }
