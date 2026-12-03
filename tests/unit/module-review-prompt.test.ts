@@ -830,4 +830,49 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(adversarialOut).toBe(adversarial);
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  test('redacts escaped quotes and blank-line wrapped .netrc passwords and avoids catastrophic emphasis parsing (#3861 R2-1/R2-2)', () => {
+    const escapedDq = redactReviewInputText('machine example.invalid login alice password "abc\\"secret"');
+    expect(escapedDq).toBe('machine example.invalid login alice password [REDACTED]');
+    expect(escapedDq).not.toContain('secret');
+
+    const escapedSq = redactReviewInputText("machine example.invalid login alice password 'abc\\'secret'");
+    expect(escapedSq).toBe('machine example.invalid login alice password [REDACTED]');
+    expect(escapedSq).not.toContain('secret');
+
+    const escapedBs = redactReviewInputText('machine example.invalid login alice password "abc\\\\" next');
+    expect(escapedBs).toBe('machine example.invalid login alice password [REDACTED] next');
+
+    const blankLineWrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n\n  blank-line-secret');
+    expect(blankLineWrapped).toBe('machine example.invalid\nlogin example-user\npassword\n\n  [REDACTED]');
+    expect(blankLineWrapped).not.toContain('blank-line-secret');
+
+    const commentAndBlankWrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n\n# netrc comment\n  comment-blank-secret');
+    expect(commentAndBlankWrapped).toBe('machine example.invalid\nlogin example-user\npassword\n\n# netrc comment\n  [REDACTED]');
+    expect(commentAndBlankWrapped).not.toContain('comment-blank-secret');
+
+    expect(redactReviewInputText('machine example.invalid\nlogin example-user\n\npassword field is required')).toBe(
+      'machine example.invalid\nlogin example-user\n\npassword field is required',
+    );
+
+    const adversarialBody = [
+      `## ${'*a **b *c **d '.repeat(4400)}`,
+      '',
+      '## **Goal**',
+      'Formatted goal body.',
+      '',
+      '## [Do](https://example.test)',
+      '- Do item.',
+      '',
+      '## Acceptance ##',
+      '- Fast extraction item.',
+    ].join('\n');
+    const t0 = performance.now();
+    const sections = extractIssueReviewSections(adversarialBody);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+    expect(sections.Goal).toBe('Formatted goal body.');
+    expect(sections.Do).toBe('- Do item.');
+    expect(sections.Acceptance).toBe('- Fast extraction item.');
+  });
 });

@@ -368,10 +368,29 @@ function matchIssueReviewSection(title: string): (typeof ISSUE_REVIEW_SECTIONS)[
   }) ?? null;
 }
 
+const ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS = [
+  { disable: { null: ['attention', 'labelStartLink', 'labelStartImage', 'labelEnd'] } },
+];
+const CANDIDATE_INLINE_HEADING_MARKERS = /[*_\[\]]/u;
+const MAX_CANDIDATE_HEADING_CHARS = 160;
+const MAX_CANDIDATE_HEADING_BYTES = 256;
+
+function resolveCandidateHeadingTitle(normalized: string, node: Nodes, start: number, end: number): (typeof ISSUE_REVIEW_SECTIONS)[number] | null {
+  const rawTitle = headingPlainText(node);
+  const direct = matchIssueReviewSection(rawTitle);
+  if (direct !== null) return direct;
+  if (rawTitle.length > MAX_CANDIDATE_HEADING_CHARS || (end - start) > MAX_CANDIDATE_HEADING_BYTES || !CANDIDATE_INLINE_HEADING_MARKERS.test(rawTitle)) {
+    return null;
+  }
+  const reparsed = fromMarkdown(normalized.slice(start, end)).children[0];
+  return reparsed?.type === 'heading' ? matchIssueReviewSection(headingPlainText(reparsed)) : null;
+}
+
 /** Extract only Goal, Do, Acceptance, and Out of scope markdown sections from top-level AST headings (ATX, closing-hash, Setext). */
 export function extractIssueReviewSections(body: string): Readonly<Record<(typeof ISSUE_REVIEW_SECTIONS)[number], string | null>> {
   const normalized = body.replace(/\r\n/gu, '\n');
-  const tree = fromMarkdown(normalized);
+  // Disable document-wide inline emphasis/link matching so adversarial repeated markers stay linear, then re-parse only short candidate headings.
+  const tree = fromMarkdown(normalized, { extensions: ISSUE_SECTION_BLOCK_ONLY_EXTENSIONS });
   const headings = new Map<string, string>();
   let active: (typeof ISSUE_REVIEW_SECTIONS)[number] | null = null;
   let contentStart = 0;
@@ -388,7 +407,7 @@ export function extractIssueReviewSections(body: string): Readonly<Record<(typeo
     const end = node.position?.end.offset;
     if (start === undefined || end === undefined) continue;
     flush(start);
-    active = matchIssueReviewSection(headingPlainText(node));
+    active = resolveCandidateHeadingTitle(normalized, node, start, end);
     contentStart = end;
   }
   flush(normalized.length);
@@ -415,7 +434,13 @@ function isLineBreak(ch: string): boolean {
 function scanQuotedNetrcToken(text: string, start: number): { readonly end: number; readonly token: string } {
   const quote = text[start]!;
   let j = start + 1;
-  while (j < text.length && text[j] !== quote && !isLineBreak(text[j]!)) j++;
+  while (j < text.length && text[j] !== quote && !isLineBreak(text[j]!)) {
+    if (text[j] === '\\' && j + 1 < text.length && !isLineBreak(text[j + 1]!)) {
+      j += 2;
+      continue;
+    }
+    j++;
+  }
   if (j < text.length && text[j] === quote) j++;
   return { end: j, token: text.slice(start, j) };
 }
@@ -491,7 +516,7 @@ function redactNetrcPasswordFields(text: string): string {
     const ch = text[i]!;
     if (isLineBreak(ch)) {
       i += ch === '\r' && text[i + 1] === '\n' ? 2 : 1;
-      if (!lineHasContent || stanzaEndsAtEol) resetAll();
+      if ((!lineHasContent && expectValue === 'none' && !pendingEntryKeyword) || stanzaEndsAtEol) resetAll();
       atLineStart = true;
       atBacktickStart = false;
       afterColon = false;
