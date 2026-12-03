@@ -3459,29 +3459,30 @@ test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos
   startAutopilot({ repo_root: repo, source: AUTOPILOT_LOCAL_AUTHORITY, cadence_minutes: 60, now: new Date(clock) });
 
   let parentUpdatedAt = '2026-12-03T09:00:00.000Z';
-  let parentBodySha = sha256Hex('Parent #3799 spec v1');
+  let parentBody = 'Parent #3799 spec v1';
+  const parentBodyShaV1 = sha256Hex(parentBody);
   let parentLabels: readonly string[] = ['parent'];
   let parentComments = [
     { url: 'u1', created_at: '2026-12-03T09:00:00.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@a` },
   ];
 
   expect(isTimerSelfPostEcho({
-    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodySha, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
-    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodySha, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:25.000Z', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
     thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
     since_ms: clock,
   })).toBe(true);
 
   expect(isTimerSelfPostEcho({
     issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:26.000Z', body_sha256: sha256Hex('Parent #3799 spec v2'), labels: ['parent'], sub_issues: { total: 4, completed: 1 } },
-    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodySha, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
     thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
     since_ms: clock,
   })).toBe(false);
 
   expect(isTimerSelfPostEcho({
-    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:26.000Z', body_sha256: parentBodySha, labels: ['P0', 'parent'], sub_issues: { total: 4, completed: 1 } },
-    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodySha, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
+    issue: { number: 3799, title: 'Parent #3799', updated_at: '2026-12-03T10:00:26.000Z', body_sha256: parentBodyShaV1, labels: ['P0', 'parent'], sub_issues: { total: 4, completed: 1 } },
+    prior: { created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-03T09:00:00.000Z', title: 'Parent #3799', body_sha256: parentBodyShaV1, labels: ['parent'], sub_issues_total: 4, sub_issues_completed: 1 },
     thread: { truncated: false, comments: [{ url: 'u2', created_at: '2026-12-03T10:00:25.000Z', author_association: 'OWNER', body: `${ADVISOR_PLAN_HEADER}\nBaseline: main@b` }] },
     since_ms: clock,
   })).toBe(false);
@@ -3501,7 +3502,7 @@ test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos
           url: 'https://github.com/aimpact-inc/repo-harness/issues/3799',
           created_at: '2026-12-01T00:00:00.000Z',
           updated_at: parentUpdatedAt,
-          body_sha256: parentBodySha,
+          body: parentBody,
           labels: parentLabels,
           sub_issues: { total: 4, completed: 1 },
         }],
@@ -3536,7 +3537,7 @@ test('isTimerSelfPostEcho and advisorTimerTicker suppress internal comment echos
 
   // Body edit arriving 1s after internal decision post (inside 2s window) must NEVER be swallowed as a self-echo.
   parentUpdatedAt = '2026-12-03T10:00:36.000Z';
-  parentBodySha = sha256Hex('Parent #3799 spec v2');
+  parentBody = 'Parent #3799 spec v2';
   clock += 15 * 60_000;
   expect(await tick(new Date(clock))).toMatchObject({ outcome: 'sent', terminal: 't10' });
   expect(sent).toHaveLength(2);

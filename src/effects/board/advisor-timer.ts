@@ -58,6 +58,7 @@ import {
   type BoardStandaloneIssueCandidateV1,
 } from '../../core/board/source';
 import type { BoardParentsReadWithRepositoryV1 } from './parents';
+import { sha256Hex } from '../../core/evidence/sha256';
 import { appendLineDurably } from '../atomic-append';
 import { resolveGitCommonDirectory } from '../git/common-directory';
 import {
@@ -581,7 +582,14 @@ export function advisorTimerTicker(input: {
     ? (repository: string, issue: number) => readIssueComments({ repo_root: input.repo_root }, repository, issue)
     : undefined);
 
-  const snapshotStampOf = (issue: BoardOpenIssueSummaryV1): OpenIssueStampV1 => ({
+  type StampedOpenIssueSummary = BoardOpenIssueSummaryV1 & { readonly body_sha256?: string };
+  const withBodyDigest = (issue: BoardOpenIssueSummaryV1): StampedOpenIssueSummary => (
+    issue.body === undefined
+      ? issue
+      : { ...issue, body_sha256: sha256Hex(issue.body) }
+  );
+
+  const snapshotStampOf = (issue: StampedOpenIssueSummary): OpenIssueStampV1 => ({
     created_at: issue.created_at,
     updated_at: issue.updated_at,
     title: issue.title,
@@ -594,7 +602,7 @@ export function advisorTimerTicker(input: {
   const recordDeliveredIssueStamps = (openIssues: readonly BoardOpenIssueSummaryV1[]): void => {
     deliveredIssueStamps.clear();
     for (const issue of openIssues) {
-      deliveredIssueStamps.set(issue.number, snapshotStampOf(issue));
+      deliveredIssueStamps.set(issue.number, snapshotStampOf(withBodyDigest(issue)));
     }
     pendingEventIssueRefs.clear();
   };
@@ -603,12 +611,13 @@ export function advisorTimerTicker(input: {
     observedParents: Extract<AdvisorTimerParentsAuthorityV1, { readonly status: 'observed' }>,
     sinceMs: number | null,
   ): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } => {
-    const raw = diffOpenIssuesSinceTick(observedParents.open_issues, sinceMs, {
+    const stampedIssues = observedParents.open_issues.map(withBodyDigest);
+    const raw = diffOpenIssuesSinceTick(stampedIssues, sinceMs, {
       seen: deliveredIssueStamps,
       event_issue_refs: pendingEventIssueRefs,
     });
     if (readIssueThread === undefined || sinceMs === null || raw.changed_issues.length === 0) return raw;
-    const byNumber = new Map(observedParents.open_issues.map(issue => [issue.number, issue] as const));
+    const byNumber = new Map(stampedIssues.map(issue => [issue.number, issue] as const));
     const keptChanged: number[] = [];
     for (const issueNumber of raw.changed_issues) {
       if (pendingEventIssueRefs.has(issueNumber)) {

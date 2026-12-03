@@ -23,7 +23,6 @@ import { createKeyedSources, KEYED_SOURCE_MAX_AGE_MS } from '../src/effects/boar
 import { runBoardMerge } from '../src/effects/board/merge';
 import { autopilotParkRequirement, autopilotParkRequirements, boardMergeDecisions, isAutopilotParkReleased, mergeHoldNeedsFullThread, prMergeNotes, readMergeHold, renderMergeHoldComment, renderMergeHoldReleaseComment } from '../src/core/board/merge';
 import { AUTOPILOT_LOCAL_AUTHORITY } from '../src/core/board/autopilot';
-import { sha256Hex } from '../src/core/evidence/sha256';
 import { startAutopilot } from '../src/effects/board/autopilot-store';
 import { runBoardCloseout, stopCodegraphServers } from '../src/effects/board/closeout';
 import type { RunArchctxProcess } from '../src/core/architecture/contracts';
@@ -2157,7 +2156,7 @@ test('parent list: one paginated issue read and one hc list give the open parent
     sub_issues: { total: 9, completed: 2 },
   });
   expect(withRepoCalls).toHaveLength(1);
-  // Present body and labels in OPEN_ISSUES_QUERY decode to body_sha256 and sorted unique labels.
+  // Present body and labels in OPEN_ISSUES_QUERY decode to body and sorted unique labels.
   const enrichedPages = JSON.parse(fixture('open-issues.graphql.json'));
   const enrichedNode = enrichedPages[0].data.repository.issues.nodes[0];
   enrichedNode.body = 'Issue specification v2';
@@ -2170,7 +2169,7 @@ test('parent list: one paginated issue read and one hc list give the open parent
   });
   expect(withRichRepo.open_issues?.find(issue => issue.number === enrichedNode.number)).toMatchObject({
     number: enrichedNode.number,
-    body_sha256: sha256Hex('Issue specification v2'),
+    body: 'Issue specification v2',
     labels: ['P1', 'bug'],
   });
   expect('repository_id' in list).toBe(false);

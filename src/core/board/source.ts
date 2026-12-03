@@ -10,7 +10,6 @@
 
 import type { Nodes } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import { sha256Hex } from '../evidence/sha256';
 import { GITHUB_NAME_PATTERN, GITHUB_OWNER_PATTERN } from './github-repository';
 import { commentId, field, type BoardCommentPageV1, type BoardCommentV1 } from './protocol-comments';
 import {
@@ -285,14 +284,14 @@ export function decodePullRequestsRead(data: unknown, numbers: readonly number[]
   });
 }
 
-/** One open issue of the parent list read, with its creation/update times, content digests/labels, and sub-issue counts. */
+/** One open issue of the parent list read, with its creation/update times, body/labels, and sub-issue counts. */
 export interface BoardOpenIssueSummaryV1 {
   readonly number: number;
   readonly title: string;
   readonly url: string;
   readonly created_at: string;
   readonly updated_at: string;
-  readonly body_sha256?: string;
+  readonly body?: string;
   readonly labels?: readonly string[];
   readonly sub_issues: { readonly total: number; readonly completed: number };
 }
@@ -329,7 +328,7 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
       const label = `page ${at} issues[${index}]`;
       const node = obj(entry, label);
       const summary = obj(node.subIssuesSummary, `${label}.subIssuesSummary`);
-      const bodySha256 = node.body === undefined ? undefined : sha256Hex(str(node.body, `${label}.body`));
+      const body = node.body === undefined ? undefined : str(node.body, `${label}.body`);
       const labels = normalizeOpenIssueLabels(node.labels, label);
       return Object.freeze({
         number: int(node.number, `${label}.number`),
@@ -337,7 +336,7 @@ export function decodeOpenIssuesRead(pages: unknown): BoardOpenIssuesReadV1 {
         url: str(node.url, `${label}.url`),
         created_at: time(node.createdAt, `${label}.createdAt`),
         updated_at: time(node.updatedAt, `${label}.updatedAt`),
-        ...(bodySha256 === undefined ? {} : { body_sha256: bodySha256 }),
+        ...(body === undefined ? {} : { body }),
         ...(labels === undefined ? {} : { labels }),
         sub_issues: Object.freeze({ total: count(summary.total, `${label}.subIssuesSummary.total`), completed: count(summary.completed, `${label}.subIssuesSummary.completed`) }),
       });

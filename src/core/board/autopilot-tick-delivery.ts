@@ -114,8 +114,12 @@ function sameIssueLabels(left: readonly string[], right: readonly string[]): boo
     && normalizedLeft.every((label, index) => label === normalizedRight[index]);
 }
 
+type StampedOpenIssueFields = Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'labels' | 'sub_issues'>> & {
+  readonly body_sha256?: string;
+};
+
 function hasIssueStampContentChanged(
-  issue: Pick<BoardOpenIssueSummaryV1, 'number'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'body_sha256' | 'labels' | 'sub_issues'>>,
+  issue: Pick<BoardOpenIssueSummaryV1, 'number'> & StampedOpenIssueFields,
   prior: OpenIssueStampV1,
 ): boolean {
   return (
@@ -134,7 +138,7 @@ function hasIssueStampContentChanged(
  * `labels`, `sub_issues`), and live bot-event issue refs.
  */
 export function diffOpenIssuesSinceTick(
-  issues: readonly (Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'> & Partial<Pick<BoardOpenIssueSummaryV1, 'title' | 'body_sha256' | 'labels' | 'sub_issues'>>)[],
+  issues: readonly (Pick<BoardOpenIssueSummaryV1, 'number' | 'created_at' | 'updated_at'> & StampedOpenIssueFields)[],
   sinceMs: number | null,
   options?: DiffOpenIssuesOptions,
 ): { readonly new_issues: readonly number[]; readonly changed_issues: readonly number[] } {
@@ -172,7 +176,7 @@ export function diffOpenIssuesSinceTick(
  * title, body digest, labels, and sub-issue counts and no external edits or non-timer comments since `since_ms`.
  */
 export function isTimerSelfPostEcho(input: {
-  readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'> & Partial<Pick<BoardOpenIssueSummaryV1, 'body_sha256' | 'labels'>>;
+  readonly issue: Pick<BoardOpenIssueSummaryV1, 'number' | 'title' | 'updated_at' | 'sub_issues'> & StampedOpenIssueFields;
   readonly prior?: OpenIssueStampV1;
   readonly thread: BoardCommentPageV1;
   readonly since_ms: number | null;
