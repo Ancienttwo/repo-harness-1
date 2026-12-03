@@ -539,6 +539,10 @@ export function acceptance(
     // An older comment outside the read can hold a FAIL on the head.
     if (read.comments.truncated) return { status: 'unknown', reason: 'comments_truncated', evidence_url: null };
     const carried = resolveCarriedPassesForRule(read, rule, fixDeltaFiles, carryOptions);
+    const claimedHead = claimedRows(read, head);
+    if (rule !== 'none' && (claimedHead.some(row => row.round > 3) || (claimedHead.some(row => row.round === 3) && carried.length === 0))) {
+      return { status: 'not_accepted' };
+    }
     const rows = [...head, ...carried];
     if (rule === 'none' || (rule === 'medium' ? mediumRuleMet(read, rows) : highRuleMet(read, rows))) {
       const newest = passes.reduce((latest, record) => (record.created_at >= latest.created_at ? record : latest));

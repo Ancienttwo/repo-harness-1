@@ -586,6 +586,9 @@ export function planReview(input: ReviewInputV1): readonly ReviewDecisionV1[] {
         : (rule === 'dual' || (rule === 'high' && carryCtx.target_round === 3)) && pr.carried_fix_confined === true
           ? carryCtx.rows
           : [];
+    if (round === 3 && (carryCtx.target_round !== 3 || pr.carried_fix_confined !== true || carried.length === 0)) {
+      return skip('review_round_cap', 'round 3 only runs as a confined single-seat fix check (no unconfined, missing-delta, dual-fail, or I1/I2 carry bypass); close/narrow and redispatch');
+    }
     const carriedFamilies = carried.map(row => (row.model === null ? null : modelFamily(row.model))).filter((family): family is string => family !== null);
     // When a High head carries an unattributed legacy carried PASS (`pr.gatekeeper_review === 'none'` and `pr.second_review === 'pending'`),
     // match its model family against the configured seats so only the seat that failed re-runs.

@@ -432,8 +432,8 @@ test('High acceptance: PASS rows of the head from two distinct claims, one recor
   const cases: readonly (readonly [readonly Row[], string, string])[] = [
     [[gatekeeper, ['claude', claimUrl(2), 'same-family']], 'accepted', 'recorded'],
     [[gatekeeper, ['codex', claimUrl(2)]], 'accepted', 'not_required'],
-    // A High head that converges in round 4 publishes two claimed rows of that round.
-    [[['pi', claimUrl(7), 'different-family', 'PASS', undefined, 4], ['claude', claimUrl(8), 'same-family', 'PASS', undefined, 4]], 'accepted', 'recorded'],
+    // A High head past round 3 never accepts (#3862 caps acceptance at round 3).
+    [[['pi', claimUrl(7), 'different-family', 'PASS', undefined, 4], ['claude', claimUrl(8), 'same-family', 'PASS', undefined, 4]], 'not_accepted', 'recorded'],
     // The Claude writer's gatekeeper alone waits for the Claude reviewer.
     [[gatekeeper], 'not_accepted', 'pending'],
     // One claim cited by its pull and its issues URL is one review.
@@ -1363,23 +1363,20 @@ test('collectBoard collects per-hop fix deltas for multi-hop R1->R2->R3 carry un
   });
   expect(boardMergeDecisions(passed).find(entry => entry.pr === 1491)).toEqual({ pr: 1491, eligible: true });
 
-  // Unconfined hop 1 or I1/I2 hop 2 fails closed: carried_fix_confined false, not_accepted, and both seats needed if before R3.
+  // Unconfined hop 1, missing fix_delta_files, or I1/I2 hop 2 fails closed at R3: carried_fix_confined false, not_accepted, and planReview skips with review_round_cap for close/narrow and redispatch.
   const badHop1 = (base: string, head: string) => base === SHA1
     ? compareAnswer([{ filename: 'src/a.ts', status: 'modified' }, { filename: 'src/outside.ts', status: 'modified' }])
     : compareAnswer([{ filename: 'src/b.ts', status: 'modified' }]);
   const badPending = planBoard(multiHop({ includeR3Pass: false }), badHop1);
   expect(badPending.collected.pull_requests.find(pr => pr.number === 1491)?.carried_fix_confined).toBe(false);
-  expect(badPending.decision).toMatchObject({
-    action: 'start',
-    round: 3,
-    seats: [
-      { seat: 'gatekeeper', reviewer_family: 'openai' },
-      { seat: 'reviewer', reviewer_family: 'anthropic' },
-    ],
-  });
+  expect(badPending.decision).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+  const missingDeltaPending = planBoard(multiHop({ includeR3Pass: false }), () => ({ status: 1, stdout: '', stderr: 'compare failed' }));
+  expect(missingDeltaPending.collected.pull_requests.find(pr => pr.number === 1491)?.carried_fix_confined).toBe(false);
+  expect(missingDeltaPending.decision).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
   const i1Hop2 = (base: string) => base === SHA1
     ? compareAnswer([{ filename: 'src/a.ts', status: 'modified' }])
     : compareAnswer([{ filename: 'src/core/security/secret-patterns.ts', status: 'modified' }]);
+  expect(planBoard(multiHop({ includeR3Pass: false }), i1Hop2).decision).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
   expect(mergeReason(multiHop({ includeR3Pass: true }), { ...AUTOPILOT_ON, compare: i1Hop2 })).toBe('not_accepted');
 
   // Round 4 head after Round 3 never carries and skips with review_round_cap.

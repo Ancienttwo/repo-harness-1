@@ -464,8 +464,9 @@ test('the packet names the round, tier, head, harness and the RECEIPT-JSON hand-
   expect(parseReviewPacket(text.replace('as the gatekeeper of', 'as the reviewer of'))?.seat).toBe('reviewer');
   expect(parseReviewPacket(text.replace('as the gatekeeper of', 'as the gatekeeper-deep of'))).toBeNull();
   expect(parseReviewPacket(text.replace('as the gatekeeper of', 'as the worker of'))).toBeNull();
-  // A claim that a publish left without its record still counts for the round.
-  expect(start(page(comment(`repo-harness acceptance claim\nRound: 2\nSubject: ${OLD}`))).round).toBe(3);
+  // A claim that a publish left without its record still counts for the round; a bare round-2 claim without confined carry caps at round 3.
+  expect(start(page(comment(`repo-harness acceptance claim\nRound: 1\nSubject: ${OLD}`))).round).toBe(2);
+  expect(plan([pr(1)], page(comment(`repo-harness acceptance claim\nRound: 2\nSubject: ${OLD}`)))[0]).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
 });
 
 test('review packet gives each seat the writer claim models and the planned families', () => {
@@ -1617,6 +1618,27 @@ test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confi
   expect(carriedPassContext(bothFailR2).rows).toEqual([]);
   expect(acceptance(bothFailR2, check, ['high'], 'high', false, ['src/a.ts']).status).toBe('not_accepted');
   expect(acceptance(bothFailR2, check, ['high'], 'dual', false, ['src/a.ts']).status).toBe('not_accepted');
+  // Manually posting both seats PASS at round 3 still fails closed when carry is absent (both-fail, unconfined, missing delta, or I1/I2 under dual).
+  const manualBothR3Pass = {
+    state: 'open',
+    head_sha: SHA3,
+    comments: page(
+      ...directR2Pending.comments,
+      ...mkPair('gatekeeper', 'codex', models.codex, SHA3, 3, 'PASS', 'different-family', [], 35),
+      ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'PASS', 'same-family', [], 36),
+    ),
+  } as unknown as BoardPullRequestReadV1;
+  for (const rule of ['high', 'dual'] as const) {
+    expect(acceptance(manualBothR3Pass, check, ['high'], rule, false, ['src/b.ts', 'src/outside.ts']).status).toBe('not_accepted');
+    expect(acceptance(manualBothR3Pass, check, ['high'], rule, false, null).status).toBe('not_accepted');
+  }
+  const [unconfinedR3Skip] = planReview({
+    board: { ...board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', gatekeeper_review: 'none', second_review: 'pending', carried_fix_confined: false })]), autopilot: { low_tier_skip: true } },
+    comments: new Map([[1, directR2Pending]]),
+    gatekeeper: gkConfig,
+    reviewer: claudeReviewer,
+  });
+  expect(unconfinedR3Skip).toMatchObject({ pr: 1, action: 'skip', reason: 'review_round_cap' });
 
   // 5) Negative: no round-3 row ever carries to a later head (SHA4), and round 4 skips as review_round_cap.
   const afterR3Read = { state: 'open', head_sha: SHA4, comments: directR3Pass.comments } as unknown as BoardPullRequestReadV1;
