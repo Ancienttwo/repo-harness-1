@@ -375,6 +375,9 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD=foo\\\\ #inline')).toBe('PASSWORD=[REDACTED] #inline');
       expect(redactSecretAssignments('PASSWORD="my secret pass" before release')).toBe('PASSWORD=[REDACTED] before release');
       expect(redactSecretAssignments("PASSWORD='my #secret pass' # note")).toBe('PASSWORD=[REDACTED] # note');
+      expect(containsSecret("PASSWORD='parents\\' house password'")).toBe(true);
+      expect(redactSecretAssignments("PASSWORD='parents\\' house password'")).toBe('PASSWORD=[REDACTED]');
+      expect(redactSecretAssignments("PASSWORD='parents\\' house password' # note")).toBe('PASSWORD=[REDACTED] # note');
       expect(redactSecretAssignments('PASSWORD="my \\"escaped\\" secret" API_KEY=none#Tok2')).toBe('PASSWORD=[REDACTED] API_KEY=[REDACTED]');
       expect(redactSecretAssignments('PASSWORD=my unquoted secret # inline note')).toBe('PASSWORD=[REDACTED] # inline note');
       expect(redactSecretAssignments('PASSWORD=none # inline note')).toBe('PASSWORD=none # inline note');
@@ -433,6 +436,7 @@ describe('notify relay', () => {
       const digestBody = [
         'Owner inbox: rotate PASSWORD=none#S3cret! and PASSWORD=foo\\ #bar',
         'Use PASSWORD="my secret pass" and TOKEN=\'my #secret pass\'',
+        "Escaped PASSWORD='parents\\' house password'",
         `DB ${longPgCredUrl} and ${longPgBareUrl} and ${longHostTokenUrl}`,
         '{"password": "json secret", "authorization": "Basic dXNlcjpzZWNyZXQ="}',
         "password: yaml secret pass\n'Authorization': 'Bearer short-bearer'",
@@ -470,6 +474,7 @@ describe('notify relay', () => {
         'none#S3cret!', 'S3cret!', 'foo\\ #bar', '#bar', 'my secret pass', 'secret pass', 'my #secret pass', '#secret',
         longPgUser, 'shortDbPass', 'db.internal.example', 'shortTok9', 'json secret', 'dXNlcjpzZWNyZXQ=', 'yaml secret pass', 'short-bearer',
         'moss!river7', 'moss!river8', 'moss!river9', 'md-bearer-7', 'hunterNpm1',
+        "parents\\'", 'house password',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }
@@ -488,9 +493,17 @@ describe('notify relay', () => {
         mkdirSync(join(webhookOnlyHome, 'herdr'), { recursive: true, mode: 0o700 });
         writeFileSync(notifyConfigPath(linearEnv), `WEBHOOK_URL='https://bot.example/routine'\nWEBHOOK_KEY='linear-key'\n`, { mode: 0o600 });
         const okSend = (async () => new Response('{"ok":true}', { status: 200 })) as unknown as typeof fetch;
-        for (const payload of ['-'.repeat(65536), 'a'.repeat(65536), '_'.repeat(65536), 'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536)]) {
+        for (const payload of [
+          '-'.repeat(65536),
+          'a'.repeat(65536),
+          '_'.repeat(65536),
+          'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536),
+          'PASSWORD="";'.repeat(10000),
+          'PASSWORD="";'.repeat(20000),
+        ]) {
           const t0 = performance.now();
           expect(containsSecret(payload)).toBe(false);
+          expect(redactSecretAssignments(payload)).toBe(payload);
           expect(redactSecretAssignments(payload, { caseInsensitiveKeys: true, allowQuotedKeys: true })).toBe(payload);
           const linearRes = await postNotifyEventDetailed(linearEnv, {
             repository: 'repo-harness',

@@ -165,7 +165,7 @@ function scanAssignmentValue(text: string, start: number, lineEnd: number): { re
   if (first === '"' || first === "'") {
     let closeIndex = -1;
     for (let i = start + 1; i < lineEnd; i += 1) {
-      if (first === '"' && text[i] === '\\' && i + 1 < lineEnd) {
+      if (text[i] === '\\' && i + 1 < lineEnd) {
         i += 1;
         continue;
       }
@@ -198,6 +198,23 @@ function lineEndAt(text: string, from: number): number {
   return text.length;
 }
 
+function visitSecretAssignments(
+  text: string,
+  header: RegExp,
+  onSecret: (valueStart: number, valueEnd: number) => boolean | void,
+): void {
+  let lineEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = header.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    if (valueStart > lineEnd) lineEnd = lineEndAt(text, valueStart);
+    const scanned = scanAssignmentValue(text, valueStart, lineEnd);
+    header.lastIndex = Math.max(scanned.end, valueStart);
+    if (scanned.value.length === 0 || ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) continue;
+    if (onSecret(valueStart, scanned.end) === false) return;
+  }
+}
+
 /**
  * Redact complete credential assignment values (`KEY=value`, `KEY: "my secret pass"`,
  * `PASSWORD=none#S3cret!`, `PASSWORD=foo\ #bar`, `PASSWORD='my #secret pass'`, and optionally
@@ -206,20 +223,13 @@ function lineEndAt(text: string, from: number): number {
  * unescaped whitespace-preceded inline `#` comments.
  */
 export function redactSecretAssignments(text: string, options: RedactSecretAssignmentsOptions = {}): string {
-  const header = buildAssignmentHeaderRegex(options);
   let out = '';
   let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = header.exec(text)) !== null) {
-    const valueStart = match.index + match[0].length;
-    const lineEnd = lineEndAt(text, valueStart);
-    const scanned = scanAssignmentValue(text, valueStart, lineEnd);
-    header.lastIndex = Math.max(scanned.end, valueStart);
-    if (scanned.value.length === 0 || ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) continue;
+  visitSecretAssignments(text, buildAssignmentHeaderRegex(options), (valueStart, valueEnd) => {
     out += text.slice(cursor, valueStart);
     out += '[REDACTED]';
-    cursor = scanned.end;
-  }
+    cursor = valueEnd;
+  });
   if (cursor === 0) return text;
   return out + text.slice(cursor);
 }
@@ -234,16 +244,12 @@ export function containsSecret(text: string): boolean {
       return true;
     }
   }
-  const header = new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g');
-  let match: RegExpExecArray | null;
-  while ((match = header.exec(text)) !== null) {
-    const valueStart = match.index + match[0].length;
-    const lineEnd = lineEndAt(text, valueStart);
-    const scanned = scanAssignmentValue(text, valueStart, lineEnd);
-    header.lastIndex = Math.max(scanned.end, valueStart);
-    if (scanned.value.length > 0 && !ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) return true;
-  }
-  return false;
+  let found = false;
+  visitSecretAssignments(text, new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g'), () => {
+    found = true;
+    return false;
+  });
+  return found;
 }
 
 /** Replace each token rule match with the rule's replacement. */
