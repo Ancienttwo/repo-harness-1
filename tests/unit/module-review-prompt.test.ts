@@ -259,12 +259,18 @@ test('narrowed secret rules preserve absent values', () => {
   expect(containsSecret('PASSWORD=""\nPASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}')).toBe(false);
   expect(containsSecret('API_KEY=sample-secret')).toBe(true);
   expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
+  expect(containsSecret('const PASSWORD\n  = "correct horse battery staple";')).toBe(true);
+  expect(containsSecret('const PASSWORD = "" /* note */ + "secret";')).toBe(true);
   expect(containsSecret("PASSWORD = '' ?? \"secret\"")).toBe(true);
   expect(containsSecret('PASSWORD = "" || "secret"')).toBe(true);
   expect(containsSecret('PASSWORD = "" && "secret"')).toBe(true);
   expect(containsSecret('PASSWORD = "" . "secret"')).toBe(true);
   expect(containsSecret('PASSWORD = "" "secret"')).toBe(true);
   expect(containsSecret('123456789:'+'a'.repeat(35))).toBe(true);
+  const wsRun = 'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536);
+  const wsStart = performance.now();
+  expect(containsSecret(wsRun)).toBe(false);
+  expect(performance.now() - wsStart).toBeLessThan(50);
 });
 
 test('OpenAI prompt detection uses a token boundary without shrinking MCP redaction', () => {

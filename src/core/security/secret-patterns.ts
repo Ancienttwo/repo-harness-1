@@ -53,7 +53,7 @@ export const SECRET_TOKEN_PATTERNS = [
 
 const SECRET_ASSIGNMENT_CORE = '(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL)';
 const SECRET_ASSIGNMENT_EXTENDED_CORE = '(?:API_KEY|API-KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|DATABASE_URL|POSTGRES_URL|MONGODB_URI|REDIS_URL|AUTHORIZATION)';
-const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?:^|[^\\w])((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)[ \\t]*[:=][ \\t]*`, 'g');
+const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?<!\\w)((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)\\s*[:=][ \\t]*`, 'g');
 const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+$`, 'i');
 export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
 
@@ -80,14 +80,14 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
   // `'a'.repeat(65536)`, or `'_'.repeat(65536)`) while allowing bare keys right after punctuation/backticks
   // (for example `.npmrc` `//registry.npmjs.org/:_authToken=...` or inline `` `_authToken=...` ``).
   const keyBoundary = caseInsensitive ? '(?<![A-Za-z0-9_-])' : '(?<!\\w)';
-  const bareAssign = `${keyBoundary}${bare}[ \\t]*[:=]`;
+  const bareAssign = `${keyBoundary}${bare}\\s*[:=]`;
   if (!allowQuoted) {
     return new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   }
-  const quotedKey = `(["'])${bare}\\1[ \\t]*[:=]`;
-  const backtickKey = `\`${bare}(?:\`[ \\t]*[:=]|[:=]\`)`;
-  const boldStarKey = `\\*\\*\`?${bare}\`?(?:\\*\\*[ \\t]*[:=]|[:=]\\*\\*)`;
-  const boldUnderKey = `${keyBoundary}__\`?${bare}\`?(?:__[ \\t]*[:=]|[:=]__)`;
+  const quotedKey = `(["'])${bare}\\1\\s*[:=]`;
+  const backtickKey = `\`${bare}(?:\`\\s*[:=]|[:=]\`)`;
+  const boldStarKey = `\\*\\*\`?${bare}\`?(?:\\*\\*\\s*[:=]|[:=]\\*\\*)`;
+  const boldUnderKey = `${keyBoundary}__\`?${bare}\`?(?:__\\s*[:=]|[:=]__)`;
   return new RegExp(`(?:${quotedKey}|${backtickKey}|${boldStarKey}|${boldUnderKey}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
 }
 
@@ -143,6 +143,7 @@ function hasQuotedExpressionContinuation(text: string, afterQuote: number, lineE
   const ch = text[next]!;
   if (ch === '+' || ch === '&' || ch === '"' || ch === "'" || ch === '`') return true;
   if (ch === '.' && next + 1 < lineEnd) return true;
+  if (ch === '/' && text[next + 1] === '*') return true;
   if (ch === '|' && text[next + 1] === '|') return true;
   if (ch === '?' && (text[next + 1] === '?' || text[next + 1] === ' ' || text[next + 1] === '\t')) return true;
   return false;

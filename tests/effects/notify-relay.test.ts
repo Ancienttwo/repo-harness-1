@@ -383,7 +383,11 @@ describe('notify relay', () => {
       expect(redactSecretAssignments('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
         .toBe('PASSWORD="" # comment\nPASSWORD="" ;\n{"password": ""}');
       expect(containsSecret('const PASSWORD = "" + "correct horse battery staple";')).toBe(true);
+      expect(containsSecret('const PASSWORD\n  = "correct horse battery staple";')).toBe(true);
       expect(redactSecretAssignments('const PASSWORD = "" + "correct horse battery staple";')).toBe('const PASSWORD = [REDACTED]');
+      expect(redactSecretAssignments('const PASSWORD\n  = "correct horse battery staple";')).toBe('const PASSWORD\n  = [REDACTED];');
+      expect(redactSecretAssignments('const password\n  = "moss!river7";', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
+        .toBe('const password\n  = [REDACTED];');
       expect(redactSecretAssignments("PASSWORD = '' ?? \"secret\" # note")).toBe('PASSWORD = [REDACTED] # note');
       expect(redactSecretAssignments('PASSWORD = "" + "my #secret" # note')).toBe('PASSWORD = [REDACTED] # note');
       expect(redactSecretAssignments('{"password": "json pass", "authorization": "Basic dXNlcjpzZWNyZXQ="}', { caseInsensitiveKeys: true, allowQuotedKeys: true }))
@@ -484,8 +488,9 @@ describe('notify relay', () => {
         mkdirSync(join(webhookOnlyHome, 'herdr'), { recursive: true, mode: 0o700 });
         writeFileSync(notifyConfigPath(linearEnv), `WEBHOOK_URL='https://bot.example/routine'\nWEBHOOK_KEY='linear-key'\n`, { mode: 0o600 });
         const okSend = (async () => new Response('{"ok":true}', { status: 200 })) as unknown as typeof fetch;
-        for (const payload of ['-'.repeat(65536), 'a'.repeat(65536), '_'.repeat(65536)]) {
+        for (const payload of ['-'.repeat(65536), 'a'.repeat(65536), '_'.repeat(65536), 'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536)]) {
           const t0 = performance.now();
+          expect(containsSecret(payload)).toBe(false);
           expect(redactSecretAssignments(payload, { caseInsensitiveKeys: true, allowQuotedKeys: true })).toBe(payload);
           const linearRes = await postNotifyEventDetailed(linearEnv, {
             repository: 'repo-harness',
