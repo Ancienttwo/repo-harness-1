@@ -243,6 +243,7 @@ The event does not name the branch.
 On `done`, the Bot assesses the worker's checks with `repo-harness-check`.
 When the branch changed source files, the Bot also reads the architecture evidence in that skill.
 On `blocked`, the Bot reads the terminal with `hc read` and resolves the blocker.
+On `source: github` events whose `kind` is `issue.opened`, `issue.ci_repair`, `issue.edited`, or `issue.labeled`, after checking the webhook key and validating the envelope with `assertBotEvent`, pipe the verified JSON payload on stdin to `rh board advisor-timer event --repo <checkout-path>` (or run `rh board advisor-timer event` from that repository checkout) on the host running `rh board advisor-timer --watch` so the advisor timer wakes immediately instead of waiting for its 15-minute fallback poll.
 
 ## Slack incoming webhook
 

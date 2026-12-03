@@ -1,11 +1,11 @@
 import { ISSUE_FLOW_LIVE_WORKER_LIMIT, parentWorkerCounts } from './desk';
 import { readParkedItem } from './merge';
-import { PlanBlockError, decodePlanBlock, planOrderUnits, type PlanBlockV3 } from './plan-block';
+import { PlanBlockError, canonicalSubjectKey, decodePlanBlock, parsePlanEntrySubject, planOrderUnits, type PlanBlockV3 } from './plan-block';
 import { tierOf } from './review-rules';
 import type { SeatOverridesV1 } from './seat-overrides';
 import { selectSeatRoute, type SeatAccountQuotas, type SeatModelCheck } from './seat-routing';
 import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from './seats-settings';
-import { closedClaimUrls, commentId, field, issueClaim, newestProtocolComment, protocolComments, type BoardCommentPageV1, type BoardCommentV1, type BoardParentReadV1, type BoardSubIssueReadV1, type IssueClaimV1 } from './source';
+import { ADVISOR_PLAN_HEADER, closedClaimUrls, commentId, field, issueClaim, newestProtocolComment, parseAdvisorPlanComment, protocolComments, type AdvisorPlanCommentV1, type BoardCommentPageV1, type BoardCommentV1, type BoardParentReadV1, type BoardSubIssueReadV1, type IssueClaimV1 } from './source';
 
 /** Dispatch (#2004): which sub-issues are ready and which seat each one gets. Planning writes nothing. */
 const PLAN_HEADER = 'repo-harness plan';
@@ -64,15 +64,98 @@ export interface DispatchPlanV1 {
   readonly decisions: readonly DispatchDecisionV1[];
 }
 
-function planOf(parent: BoardParentReadV1): PlanBlockV3 {
+function planCommentOf(parent: BoardParentReadV1): { readonly comment: BoardCommentV1; readonly plan: PlanBlockV3 } {
   const comment = newestProtocolComment(parent.parent.comments, PLAN_HEADER);
   if (comment === null) throw new DispatchError(`#${parent.parent.number} has no plan comment${parent.parent.comments.truncated ? ' in the comments that were read' : ''}`);
   try {
-    return decodePlanBlock(comment.body);
+    return { comment, plan: decodePlanBlock(comment.body) };
   } catch (error) {
     if (error instanceof PlanBlockError) throw new DispatchError(error.message);
     throw error;
   }
+}
+
+interface PlannedUnitKeyV1 {
+  readonly index: number;
+  readonly unit: readonly number[];
+  readonly fullKey: string;
+  readonly openKey: string | null;
+}
+
+function buildPlannedUnitKeys(
+  planned: readonly (readonly number[])[],
+  issues: ReadonlyMap<number, BoardSubIssueReadV1>,
+): readonly PlannedUnitKeyV1[] {
+  return planned.map((unit, index) => {
+    const openMembers = unit.filter(number => issues.get(number)?.state === 'open');
+    return {
+      index,
+      unit,
+      fullKey: canonicalSubjectKey(unit),
+      openKey: openMembers.length > 0 ? canonicalSubjectKey(openMembers) : null,
+    };
+  });
+}
+
+function sameCommentRef(comment: BoardCommentV1, ref: string): boolean {
+  const refId = commentId(ref);
+  const ownId = commentId(comment.url);
+  return refId !== null && ownId !== null ? refId === ownId : comment.url === ref;
+}
+
+/**
+ * True when `planComment` explicitly names `advisorComment` in its `Adopts:` header.
+ */
+export function isAdvisorPlanActiveForPlan(
+  planComment: BoardCommentV1,
+  advisorComment: BoardCommentV1,
+): boolean {
+  const adopts = field(planComment.body, 'Adopts');
+  return adopts !== null && sameCommentRef(advisorComment, adopts);
+}
+
+/**
+ * Resolve the governing `advisor-plan` for `planComment`:
+ * only a write-access `advisor-plan` explicitly named in `planComment`'s `Adopts:` header governs;
+ * without `Adopts:` (or when the named comment is absent/unparseable), `plan.merge_order` governs.
+ */
+export function selectActiveAdvisorPlan(
+  comments: BoardCommentPageV1,
+  planComment: BoardCommentV1,
+): AdvisorPlanCommentV1 | null {
+  const adopts = field(planComment.body, 'Adopts');
+  if (adopts === null) return null;
+  const adopted = protocolComments(comments, ADVISOR_PLAN_HEADER)
+    .find(candidate => sameCommentRef(candidate, adopts));
+  return adopted === undefined ? null : parseAdvisorPlanComment(adopted);
+}
+
+/**
+ * Reorder planned units so units named in an advisor-plan's `ready_to_dispatch` list run first in listed order,
+ * matching each unit by its exact member set or exact open-member set and preserving `merge_order` for remaining units.
+ */
+function orderPlannedByAdvisorPlan(
+  planned: readonly (readonly number[])[],
+  readyToDispatch: readonly string[],
+  issues: ReadonlyMap<number, BoardSubIssueReadV1>,
+): readonly (readonly number[])[] {
+  const unitMeta = buildPlannedUnitKeys(planned, issues);
+  const picked = new Set<number>();
+  const ordered: (readonly number[])[] = [];
+  for (const entry of readyToDispatch) {
+    const { subjects } = parsePlanEntrySubject(entry);
+    if (subjects.length === 0 || new Set(subjects).size !== subjects.length) continue;
+    const key = canonicalSubjectKey(subjects);
+    const match = unitMeta.find(candidate => !picked.has(candidate.index)
+      && (candidate.fullKey === key || candidate.openKey === key));
+    if (match === undefined) continue;
+    picked.add(match.index);
+    ordered.push(match.unit);
+  }
+  for (const candidate of unitMeta) {
+    if (!picked.has(candidate.index)) ordered.push(candidate.unit);
+  }
+  return ordered;
 }
 
 function claimOrder(a: BoardCommentV1, b: BoardCommentV1): number {
@@ -158,7 +241,7 @@ export function planDispatch(input: DispatchInputV1): DispatchPlanV1 {
   const { parent, seats, quota } = input;
   const bundle = input.bundle ?? null;
   const earlyStart = input.earlyStart === true && bundle !== null;
-  const plan = planOf(parent);
+  const { comment: planComment, plan } = planCommentOf(parent);
   const comments = parent.parent.comments;
   const closed = closedClaimUrls(comments);
   const claims = protocolComments(comments, CLAIM_HEADER)
@@ -184,9 +267,16 @@ export function planDispatch(input: DispatchInputV1): DispatchPlanV1 {
   let selected = planned;
   if (bundle !== null) {
     const wanted = new Set(bundle);
-    const unit = planned.find(entry => entry.length === wanted.size && entry.every(number => wanted.has(number)));
-    if (unit === undefined || wanted.size !== bundle.length) throw new DispatchError(NOT_A_PLAN_UNIT);
-    selected = [unit];
+    if (wanted.size !== bundle.length) throw new DispatchError(NOT_A_PLAN_UNIT);
+    const wantedKey = canonicalSubjectKey(bundle);
+    const match = buildPlannedUnitKeys(planned, issues).find(
+      candidate => candidate.fullKey === wantedKey || candidate.openKey === wantedKey,
+    );
+    if (match === undefined) throw new DispatchError(NOT_A_PLAN_UNIT);
+    selected = [match.unit];
+  } else {
+    const advisorPlan = selectActiveAdvisorPlan(comments, planComment);
+    if (advisorPlan !== null) selected = orderPlannedByAdvisorPlan(planned, advisorPlan.block.ready_to_dispatch, issues);
   }
   let busy = counts.busy;
   let live = counts.live;

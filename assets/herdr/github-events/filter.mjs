@@ -32,10 +32,14 @@ export function classify(name, payload, orchestratorLogin) {
       const header = action === 'created' && !byOrchestrator ? protocolHeader(payload.comment.body) : null;
       return header && { kind: 'issue.comment', data: { number: payload.issue.number, url: payload.comment.html_url, header } };
     }
-    case 'issues':
-      if (action !== 'opened' || byOrchestrator) return null;
-      return { kind: payload.issue.title.startsWith('[CI repair]') ? 'issue.ci_repair' : 'issue.opened',
-        data: { number: payload.issue.number, url: payload.issue.html_url } };
+    case 'issues': {
+      if (byOrchestrator) return null;
+      const data = { number: payload.issue.number, url: payload.issue.html_url };
+      if (action === 'opened') return { kind: payload.issue.title.startsWith('[CI repair]') ? 'issue.ci_repair' : 'issue.opened', data };
+      if (action === 'edited') return { kind: 'issue.edited', data };
+      if (action === 'labeled') return { kind: 'issue.labeled', data };
+      return null;
+    }
     case 'pull_request_review': {
       const review = payload.review;
       // GitHub wraps each single review comment and thread reply in an empty `commented` review; those arrive as review comments.

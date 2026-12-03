@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { installEvents } from '../src/cli/commands/events-actions';
 import type { AppHookConfig } from '../src/core/publication/publication-writes';
 import * as appHookPublication from '../src/effects/publication/app-hook-config';
+import { validateBotEventEnvelope } from '../src/core/board/autopilot-tick-delivery';
 
 const ROOT = join(import.meta.dir, '..');
 const { default: worker } = await import(join(ROOT, 'assets/herdr/github-events/worker.mjs'));
@@ -81,6 +82,20 @@ describe('GitHub events Worker', () => {
     expect(run.sent).toEqual([]);
     await run.post('issue_comment', 'd-2', comment('worker-a', 'repo-harness decision\nDecision: x'));
     expect(run.sent.map((event) => [event.kind, event.data.header])).toEqual([['issue.comment', 'repo-harness decision']]);
+  });
+
+  test('issues edited and labeled classify as issue.edited and issue.labeled while dropping orchestrator login', async () => {
+    const run = workerFixture();
+    expect((await run.post('issues', 'd-ed-orch', { action: 'edited', sender: { login: 'Coord-Bot' }, issue: { number: 21, title: 'T', html_url: 'https://github.com/o/r/issues/21' } })).status).toBe(204);
+    expect((await run.post('issues', 'd-lb-orch', { action: 'labeled', sender: { login: 'coord-bot' }, issue: { number: 21, title: 'T', html_url: 'https://github.com/o/r/issues/21' }, label: { name: 'ready' } })).status).toBe(204);
+    expect(run.sent).toEqual([]);
+    expect((await run.post('issues', 'd-ed-user', { action: 'edited', sender: { login: 'alice' }, issue: { number: 21, title: 'Edited issue', html_url: 'https://github.com/o/r/issues/21', labels: [{ name: 'tier:low' }] } })).status).toBe(200);
+    expect((await run.post('issues', 'd-lb-user', { action: 'labeled', sender: { login: 'alice' }, issue: { number: 22, title: 'Labeled issue', html_url: 'https://github.com/o/r/issues/22', labels: [{ name: 'ready' }] }, label: { name: 'ready' } })).status).toBe(200);
+    expect(run.sent.map((event) => [event.kind, event.data.number])).toEqual([['issue.edited', 21], ['issue.labeled', 22]]);
+    for (const event of run.sent) {
+      assertBotEvent(event);
+      expect(await validateBotEventEnvelope(event)).toMatchObject({ ok: true });
+    }
   });
 
   test('one Required / CI run sends one event with its final conclusion and head SHA', async () => {
@@ -276,6 +291,7 @@ describe('rh events install', () => {
       expect(issuedAt(hooks[0].authorization).iss).toBe(123);
       expect(issuedAt(hooks[0].authorization).iat).toBeGreaterThan(issuedAt(fixture.api[0].authorization).exp);
       expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('Installations: Ancienttwo.');
+      expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('rh board advisor-timer event --repo');
     } finally { publication.mockRestore(); stdout.mockRestore(); stderr.mockRestore(); fixture.cleanup(); }
   });
 

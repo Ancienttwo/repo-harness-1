@@ -382,6 +382,7 @@ Bundle audit: <verified [[#a, #b]] units or reason singletons stay separate>
 Merge strategy: <batch/* consolidation vs per-PR merge plan>
 Source verified: <checked source paths and symbols>
 Supersedes: <previous advisor-plan URL>   # omit when absent
+Unavailable scopes: <comma-separated scopes>   # auto-emitted when context reads degrade; omit when absent
 ```
 
 ```json
@@ -401,13 +402,14 @@ note non-I1/I2 workflow levers routed into `orch-adv` dual-signoff intake.
 ### plan
 
 Post it with `rh board post plan`. The fields are `coordinator`, `baseline`,
-`supersedes` and `block`; the block comes below.
+`supersedes`, optional `adopts`, and `block`; the block comes below.
 
 ```text
 repo-harness plan
 Coordinator: <coordinator claim URL>
 Baseline: main@<sha>
 Supersedes: <previous plan URL>   # omit on the first plan
+Adopts: <advisor-plan URL>        # optional; without Adopts:, plan.merge_order governs
 ```
 
 After the fields comes exactly one fenced `json` block: the plan block.
@@ -429,7 +431,11 @@ membership or tier: those are GitHub fields (Plan data, above).
 
 The coordinator posts a `plan` on a parent with more than two children
 before dispatch. A plan change is a new comment with `Supersedes:`. Never
-edit the old plan.
+edit the old plan. `rh board dispatch --parent <n>` honors an `advisor-plan`'s
+`ready_to_dispatch` order only when the active coordinator `plan` carries
+`Adopts: <advisor-plan URL>` (`"adopts": "<advisor-plan URL>"` in the
+`rh board triage-apply` manifest or `rh board post plan` across initial `plan v1`
+or superseding `plan v2`); without `Adopts:`, `plan.merge_order` governs.
 
 ### handoff
 

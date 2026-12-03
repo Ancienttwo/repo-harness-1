@@ -1,42 +1,54 @@
 import { Command } from 'commander';
-import { readFileSync } from 'fs';
-import { devNull } from 'os';
-import { basename } from 'path';
+import { readFileSync, realpathSync } from 'fs';
+import { devNull, tmpdir } from 'os';
+import { basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { AdvisorSeatError, advisorSeatSendFailure, readAdvisorSeat, sendToAdvisorSeat } from '../../core/board/advisor-seat';
-import { AutopilotError, formatBoardWorkerCapacity } from '../../core/board/autopilot';
-import { autopilotStatePath, isAdvisorSeatInReset, readAutopilotStateAtPath, recordAutopilotAdvisorTick } from '../../effects/board/autopilot-store';
+import { AutopilotError, DEFAULT_AUTOPILOT_TARGET_PARALLEL_WORKERS, formatBoardWorkerCapacity, type AutopilotStateV1 } from '../../core/board/autopilot';
+import { autopilotStatePath, isAdvisorSeatInReset, readAutopilotStateAtPath, readAutopilotStateIfGitRepo, recordAutopilotAdvisorTick } from '../../effects/board/autopilot-store';
 import {
   ADVISOR_TIMER_START_TIMEOUT_MS,
   AdvisorTimerError,
   advisorTimerLogPath,
   advisorTimerTerminalRepository,
   advisorTimerTicker,
+  createAdvisorTimerEventSpoolSubscriber,
+  ingestAdvisorTimerBotEvent,
   runAdvisorTimerCycle,
+  scanStandaloneIntakeCandidates,
   startAdvisorTimer,
+  type AdvisorTimerIssueEventSubscriber,
 } from '../../effects/board/advisor-timer';
+import { extractTriageManifestPaths, filterReadyStandaloneCandidates, type StandaloneEvaluatedCandidateV1, type StandaloneIntakeScanResultV1 } from '../../core/board/autopilot-tick-delivery';
+import { readAutopilotQuotaAuthority } from '../../effects/board/attention-autopilot';
 import { readQuotaReport } from '../../effects/board/quota';
+import type { QuotaReport } from '../../core/board/quota';
 import { readSeatsConfiguration } from '../../effects/board/seats-configuration';
+import { seatAccountQuotas, type SeatAccountQuotas } from '../../core/board/seat-routing';
+import type { SeatOverridesV1 } from '../../core/board/seat-overrides';
+import type { SeatsConfigV1 } from '../../core/board/seats-settings';
+import { busyRepositoryWorkerCount } from '../../core/board/desk';
 import { AttentionWatchError, attentionLogPath, attentionQuotaWatcher, attentionReviewCollector, runAttentionWindow, serviceTerminalRepository, startAttentionWatch } from '../../effects/board/attention-watch';
 import { evaluateBoardAttention, renderAttentionText } from '../../core/board/attention';
 import type { AdvisorTimerHostPortsV1, AttentionHostPortsV1, AttentionSentV1 } from '../../core/board/attention-delivery';
-import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardV1 } from '../../core/board/board';
-import { BoardSourceError } from '../../core/board/source';
-import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readParent, readPullRequests, readRepositoryId } from '../../effects/board/collect';
+import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardSeatTerminalReadV1, BoardV1 } from '../../core/board/board';
+import { BoardSourceError, newestProtocolComment, type AdvisorPlanCommentFieldsV1, type BoardCommentPageV1, type BoardOpenIssueSummaryV1, type BoardParentReadV1 } from '../../core/board/source';
+import { decodePlanBlock, PLAN_COMMENT_HEADER, PlanBlockError, planOrderUnits } from '../../core/board/plan-block';
+import { BoardCollectError, collectBoard, collectBoardThrough, readGhJson, readIssueComments, readParent, readPullRequests, readRepositoryId, type GhCallResult } from '../../effects/board/collect';
 import { createKeyedSources } from '../../effects/board/keyed-sources';
 import { renderDependencyMigrationPlan } from '../../core/board/dependency-migration';
 import { DependencyMigrationError, runDependencyMigration, type DependencyMigrationResultV1 } from '../../effects/board/dependency-migration';
-import { BoardParentsError, collectBoardParents, collectBoardParentsWithRepository } from '../../effects/board/parents';
+import { BoardParentsError, collectBoardParents, collectBoardParentsWithRepository, type BoardParentsReadWithRepositoryV1 } from '../../effects/board/parents';
 import { DEFAULT_CLUSTER_MAX_SIZE } from '../../core/board/cluster';
 import { collectBoardCluster } from '../../effects/board/cluster';
 import { BoardSeatsError, collectBoardSeats } from '../../effects/board/seats';
 import { SEAT_ENV } from '../../core/board/seat-reset';
 import { SEAT_TOOLS_ENV } from '../../core/board/seat-launch-runtimes';
-import { gitHubPostPorts, runBoardPost, type BoardPostPorts } from '../../effects/board/post';
-import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS } from '../../core/board/post';
-import { TriageApplyValidationError } from '../../core/board/triage-apply';
-import { gitHubTriageApplyPorts, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
-import { DispatchError, type DispatchPlanV1 } from '../../core/board/dispatch';
+import { gitHubPostPorts, runBoardPost, type AdvisorPlanPostContextV1, type BoardPostPorts } from '../../effects/board/post';
+import { BoardPostFieldsError, BoardPostRoundtripError, BoardPostSupersedesError, BOARD_POST_KINDS, decodePostFields } from '../../core/board/post';
+import { decodeTriageManifest, TriageApplyValidationError, type TriageManifestV1 } from '../../core/board/triage-apply';
+import { gitHubTriageApplyPorts, readDefaultGitHubRepository, readTriageManifestFile, runTriageApply, type TriageApplyPorts, type TriageApplyResultV1 } from '../../effects/board/triage-apply';
+import { DispatchError, planDispatch, type DispatchPlanV1 } from '../../core/board/dispatch';
 import { runDispatch } from '../../effects/board/dispatch';
 import { runReview, type ReviewObserver, type ReviewResultV1 } from '../../effects/board/review';
 import { publishSeatReceipt, readSeatReceipt } from '../../effects/review/review-collect';
@@ -137,11 +149,11 @@ function parentNumber(options: BoardOptions): number {
   return Number(options.parent);
 }
 
-/** `--issues a,b,c`: two or more distinct issue numbers. */
+/** `--issues n[,m,...]`: one or more distinct issue numbers. */
 function bundleIssues(value: string): readonly number[] {
   const entries = value.split(',');
-  if (entries.length < 2 || entries.some(entry => !/^[1-9][0-9]*$/u.test(entry)) || new Set(entries).size !== entries.length) {
-    throw new BoardCollectError('--issues takes two or more distinct issue numbers separated by commas, such as 12,13');
+  if (entries.length < 1 || entries.some(entry => !/^[1-9][0-9]*$/u.test(entry)) || new Set(entries).size !== entries.length) {
+    throw new BoardCollectError('--issues takes one or more distinct issue numbers separated by commas, such as 12 or 12,13');
   }
   return entries.map(Number);
 }
@@ -445,7 +457,13 @@ function runTriageCommand(
 
 export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: AttentionHostPortsV1, advisorTimerHost: AdvisorTimerHostPortsV1,
   postPorts: (repo_root: string) => BoardPostPorts = gitHubPostPorts,
-  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot)): Command {
+  triagePorts: (repo_root: string) => TriageApplyPorts = repoRoot => gitHubTriageApplyPorts(repoRoot),
+  advisorPlanContext: (args: {
+    readonly repo_root: string;
+    readonly target: number;
+    readonly host: BoardHostPortsV1;
+    readonly advisor_plan_fields?: AdvisorPlanCommentFieldsV1;
+  }) => Promise<AdvisorPlanPostContextV1> = buildAdvisorPlanPostContext): Command {
   const board = new Command('board')
     .description('Read a parent issue board, or list the parents and seats of this repository')
     .option('--parent <number>', 'Parent issue number')
@@ -528,6 +546,24 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
       });
       process.stdout.write(`${result.started ? 'Started' : 'Already live:'} the advisor timer of repository ${repositoryId} in hc terminal ${result.address}.\n`);
     })({}));
+  advisorTimer.command('event')
+    .description('Validate and append one pushed repo-harness.bot-event/v1 GitHub issue event to the advisor-timer spool (takes --payload, --repo, and --json)')
+    .option('--payload <json>', 'JSON repo-harness.bot-event/v1 payload (defaults to reading stdin)')
+    .option('--repo <path>', 'Target git repository checkout path (defaults to current working directory)')
+    .action(async (_options: { payload?: string; repo?: string }, command: Command) => {
+      const options = command.optsWithGlobals<BoardOptions & { payload?: string; repo?: string }>();
+      try {
+        const rawPayload = options.payload ?? readFileSync(0, 'utf8');
+        const repoRoot = options.repo === undefined ? process.cwd() : resolve(options.repo);
+        const result = await ingestAdvisorTimerBotEvent({ repo_root: repoRoot, payload: rawPayload });
+        if (options.json === true) process.stdout.write(`${JSON.stringify(result)}\n`);
+        else process.stdout.write(result.accepted ? `Accepted ${result.kind} for #${result.issue}.\n` : `Ignored event (${result.reason}).\n`);
+      } catch (error) {
+        if (!(error instanceof AdvisorTimerError || error instanceof AutopilotError)) throw error;
+        process.stderr.write(`${JSON.stringify({ ok: false, error: error.name, message: error.message })}\n`);
+        process.exitCode = 1;
+      }
+    });
   board.command('parents')
     .description('List the open parent issues of this repository: open issues with sub-issues, their progress and live hc seat count (takes --json)')
     .action((_options: BoardOptions, command: Command) => {
@@ -574,7 +610,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .description('Start a seat for each ready unit of the plan (takes --parent): worktree, claim comment on each open issue of the unit and worker tab, on the seat that the quota route names')
     .requiredOption('--space <id>', 'Herdr space that receives the worker tabs')
     .option('--dry-run', 'Print the decision for each plan issue and start nothing')
-    .option('--issues <a,b,c>', 'Start only the plan unit with exactly these issues; each claim names the bundle, and nothing starts unless every open issue of the unit is ready')
+    .option('--issues <n[,m,...]>', 'Start only the plan unit with exactly these issues (one singleton issue or a comma-separated bundle); each claim names the bundle when >1 issue, and nothing starts unless every open issue of the unit is ready')
     .option('--early-start', 'Allow the plan unit selected by --issues to start before its blockers close')
     .action(async (options: { space: string; dryRun?: boolean; issues?: string; earlyStart?: boolean }, command: Command) => {
       if (options.earlyStart && options.issues === undefined) command.error('--early-start requires --issues');
@@ -748,7 +784,7 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
     .option('--park <category>', 'Park one issue or pull request with a hold comment')
     .option('--reason <text>', 'The one-line decision needed on a parked item')
     .option('--dry-run', 'Print the checked comment and post nothing')
-    .action((kind: string, _options: PostOptions, command: Command) => {
+    .action(async (kind: string, _options: PostOptions, command: Command) => {
       const options = command.optsWithGlobals<PostOptions>();
       try {
         assertBoardPostSeat(kind, process.env);
@@ -763,19 +799,47 @@ export function buildBoardCommand(host: BoardReapHostPortsV1, attentionHost: Att
           if (options.fieldsFile === undefined) throw new BoardPostFieldsError('fields-file', 'required');
           fields = readFieldsFile(options.fieldsFile);
         }
-        const result = runBoardPost({ target: Number(options.target), kind, fields, dry_run: options.dryRun === true }, postPorts(process.cwd()));
-        if (options.json === true) process.stdout.write(`${JSON.stringify({ ok: true, kind: result.kind, url: result.url })}\n`);
-        else process.stdout.write(result.url === null ? `${result.body}\n` : `${result.url}\n`);
+        const target = Number(options.target);
+        const repoRoot = process.cwd();
+        const basePorts = postPorts(repoRoot);
+        const decodedAdvisorPlan = kind === 'advisor-plan' ? decodePostFields(kind, fields) : null;
+        const ports: BoardPostPorts = decodedAdvisorPlan !== null && decodedAdvisorPlan.kind === 'advisor-plan'
+          && basePorts.advisor_plan_context === undefined
+          && postPorts === gitHubPostPorts
+          ? await advisorPlanContext({
+            repo_root: repoRoot,
+            target,
+            host,
+            advisor_plan_fields: decodedAdvisorPlan.fields,
+          }).then(context => ({
+            ...basePorts,
+            advisor_plan_context: () => context,
+          }))
+          : basePorts;
+        const result = runBoardPost({ target, kind, fields, dry_run: options.dryRun === true }, ports);
+        if (options.json === true) {
+          process.stdout.write(`${JSON.stringify({
+            ok: true,
+            kind: result.kind,
+            url: result.url,
+            ...(result.unavailable_scopes === undefined ? {} : { unavailable_scopes: result.unavailable_scopes }),
+          })}\n`);
+        } else {
+          process.stdout.write(result.url === null ? `${result.body}\n` : `${result.url}\n`);
+        }
       } catch (error) {
         if (error instanceof BoardWriteSeatError) {
           writeBoardWriteSeatRefusal(error);
           return;
         }
         if (!(error instanceof BoardPostFieldsError || error instanceof BoardPostRoundtripError || error instanceof BoardPostSupersedesError
-          || error instanceof BoardCollectError || error instanceof BoardSourceError)) throw error;
+          || error instanceof BoardCollectError || error instanceof BoardParentsError || error instanceof BoardSourceError
+          || error instanceof AutopilotError || error instanceof DispatchError)) throw error;
         // Refused fields and a plan without supersedes are refused input (exit 2); a parser that refuses the rendered text, or a failed
         // GitHub read or write, is a failure (exit 1). Neither case posted a comment.
-        const code = error instanceof BoardCollectError || error instanceof BoardSourceError ? null : error.code;
+        const code = error instanceof BoardCollectError || error instanceof BoardParentsError || error instanceof BoardSourceError || error instanceof DispatchError
+          ? null
+          : error.code;
         process.stderr.write(`${JSON.stringify({ ok: false, error: code ?? error.name, message: code === null ? error.message : `${code}: ${error.message}` })}\n`);
         process.exitCode = error instanceof BoardPostFieldsError || error instanceof BoardPostSupersedesError ? 2 : 1;
       }
@@ -845,31 +909,324 @@ async function watchAttention(options: AttentionOptions, host: BoardHostPortsV1,
   }
 }
 
+/**
+ * Build observed ready/blocked/capacity context for `rh board post advisor-plan` (#3833)
+ * from the repository's live parents, sub-issues, standalone open issues, seats, quota, and terminals.
+ */
+export async function buildAdvisorPlanPostContext(input: {
+  readonly repo_root: string;
+  readonly target: number;
+  readonly host: BoardHostPortsV1;
+  readonly advisor_plan_fields?: AdvisorPlanCommentFieldsV1;
+  readonly read_triage_manifest?: (manifestPath: string) => unknown;
+  readonly read_parents?: () => BoardParentsReadWithRepositoryV1;
+  readonly read_parent_board?: (args: {
+    readonly repo_root: string;
+    readonly repository: string;
+    readonly parent: number;
+  }) => { readonly parent: BoardParentReadV1 };
+  readonly read_issue_comments?: (repository: string, issue: number) => BoardCommentPageV1;
+  readonly read_seats?: () => { readonly seats: SeatsConfigV1; readonly overrides: SeatOverridesV1 };
+  readonly read_quota?: () => Promise<QuotaReport>;
+  readonly read_state?: () => AutopilotStateV1 | null;
+  readonly scan_standalone_intake?: (args: {
+    readonly repo_root: string;
+    readonly repository: string;
+    readonly open_issues: readonly BoardOpenIssueSummaryV1[];
+    readonly terminals: readonly BoardSeatTerminalReadV1[];
+  }) => StandaloneIntakeScanResultV1;
+}): Promise<AdvisorPlanPostContextV1> {
+  const parentsWithRepo = input.read_parents?.() ?? collectBoardParentsWithRepository({ repo_root: input.repo_root, host: input.host });
+  const { seats, overrides } = input.read_seats?.() ?? readSeatsConfiguration(process.env);
+  const quotaAuthority = await readAutopilotQuotaAuthority(
+    input.read_quota ?? (() => readQuotaReport(process.env, seats.routing.exhausted_at_or_above_used)),
+  );
+  const state = input.read_state?.() ?? readAutopilotStateIfGitRepo(input.repo_root)?.state ?? null;
+  const terminalsRead = input.host.seatTerminals(String(parentsWithRepo.repository_id));
+  const capacityObserved = terminalsRead.status === 'observed';
+  const terminals = capacityObserved ? terminalsRead.terminals : [];
+  const busy = capacityObserved ? busyRepositoryWorkerCount(terminals) : 0;
+  const target = state?.target_parallel_workers ?? DEFAULT_AUTOPILOT_TARGET_PARALLEL_WORKERS;
+  const openIssuesRaw = parentsWithRepo.open_issues;
+  const openIssueNumbers = openIssuesRaw?.map(issue => issue.number);
+  const openIssueList = openIssuesRaw ?? [];
+  const parentNumbers = new Set(parentsWithRepo.parents.parents.map(parent => parent.number));
+
+  const unavailableScopes: string[] = [];
+  if (!capacityObserved) unavailableScopes.push('terminals');
+  if (quotaAuthority.status !== 'observed') unavailableScopes.push('quota');
+
+  const readParentBoard = input.read_parent_board ?? (args => readParent(args));
+  const readThread = input.read_issue_comments ?? ((repository, issue) => readIssueComments({ repo_root: input.repo_root }, repository, issue));
+  const parentBoards: BoardParentReadV1[] = [];
+  const failedParentNumbers = new Set<number>();
+  const parentSubIssueNumbers = new Set<number>();
+  const approvedUnitsByParent = new Map<number, (readonly number[])[]>();
+  for (const parent of parentsWithRepo.parents.parents) {
+    if (parent.sub_issues.completed >= parent.sub_issues.total) continue;
+    try {
+      const boardParent = readParentBoard({
+        repo_root: input.repo_root,
+        repository: parentsWithRepo.parents.repository,
+        parent: parent.number,
+      }).parent;
+      parentBoards.push(boardParent);
+      const openSubIssues = new Set<number>();
+      for (const sub of boardParent.sub_issues) {
+        parentSubIssueNumbers.add(sub.number);
+        if (sub.state === 'open') openSubIssues.add(sub.number);
+      }
+      const planComment = newestProtocolComment(boardParent.parent.comments, PLAN_COMMENT_HEADER);
+      if (planComment !== null) {
+        try {
+          const plan = decodePlanBlock(planComment.body);
+          const currentUnits: (readonly number[])[] = [];
+          for (const unit of planOrderUnits(plan)) {
+            if (unit.some(member => openSubIssues.has(member))) {
+              currentUnits.push(Object.freeze([...unit]));
+            }
+          }
+          approvedUnitsByParent.set(boardParent.parent.number, currentUnits);
+        } catch (error) {
+          if (!(error instanceof PlanBlockError)) throw error;
+        }
+      }
+    } catch (error) {
+      if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
+        failedParentNumbers.add(parent.number);
+        unavailableScopes.push(`parent #${parent.number}`);
+        continue;
+      }
+      throw error;
+    }
+  }
+  const unavailableParentSubIssueNumbers = openIssueList
+    .filter(issue => typeof issue.parent_number === 'number' && failedParentNumbers.has(issue.parent_number))
+    .map(issue => issue.number)
+    .sort((left, right) => left - right);
+
+  const safeRealpath = (filePath: string): string => {
+    try {
+      return realpathSync(filePath);
+    } catch {
+      return filePath;
+    }
+  };
+  const proposedParentSubIssueNumbers = new Set<number>();
+  if (input.advisor_plan_fields !== undefined) {
+    const tempRoots = [safeRealpath(tmpdir()), tmpdir(), '/tmp', '/private/tmp'];
+    const manifestPaths = extractTriageManifestPaths(input.advisor_plan_fields, tempRoots);
+    const resolvedRoots = [...new Set(tempRoots.map(root => safeRealpath(root)))];
+    const readManifest = input.read_triage_manifest ?? ((manifestPath: string) => {
+      let realManifestPath: string | null = null;
+      try {
+        realManifestPath = realpathSync(manifestPath);
+      } catch {
+        // Missing/unreadable manifest still fails closed in readTriageManifestFile.
+      }
+      if (realManifestPath !== null
+        && extractTriageManifestPaths({ summary: realManifestPath, bundle_audit: '' }, resolvedRoots).length !== 1) {
+        throw new BoardPostFieldsError('block', `triage manifest ${manifestPath} resolves outside allowed temp roots`);
+      }
+      return readTriageManifestFile(manifestPath);
+    });
+    const seenManifestParents = new Set<number>();
+    for (const manifestPath of manifestPaths) {
+      let manifest: TriageManifestV1;
+      try {
+        manifest = decodeTriageManifest(readManifest(manifestPath));
+      } catch (error) {
+        if (error instanceof BoardPostFieldsError) throw error;
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new BoardPostFieldsError('block', `triage manifest ${manifestPath} is invalid or unreadable: ${detail}`);
+      }
+      if (manifest.repository !== parentsWithRepo.parents.repository) {
+        throw new BoardPostFieldsError(
+          'block',
+          `triage manifest ${manifestPath} targets repository ${manifest.repository}, expected ${parentsWithRepo.parents.repository}`,
+        );
+      }
+      if (seenManifestParents.has(manifest.parent)) {
+        throw new BoardPostFieldsError(
+          'block',
+          `multiple referenced triage manifests target parent #${manifest.parent}`,
+        );
+      }
+      seenManifestParents.add(manifest.parent);
+      parentNumbers.add(manifest.parent);
+      const manifestUnits = manifest.merge_order.map(entry =>
+        Object.freeze(typeof entry === 'number' ? [entry] : [...entry]));
+      approvedUnitsByParent.set(manifest.parent, manifestUnits);
+      for (const num of [
+        ...manifest.issues.map(issue => issue.number),
+        ...manifestUnits.flat(),
+        ...(manifest.duplicates ?? []).map(dup => dup.number),
+      ]) {
+        if (!parentSubIssueNumbers.has(num)) proposedParentSubIssueNumbers.add(num);
+      }
+    }
+  }
+  const parentIssueNumbers = [...parentNumbers].sort((left, right) => left - right);
+  const openIssues = openIssueList
+    .filter(issue => issue.sub_issues.total === 0 && !parentNumbers.has(issue.number))
+    .map(issue => issue.number);
+  const approvedUnits = [...approvedUnitsByParent.values()].flat();
+
+  let evaluatedStandalone: readonly StandaloneEvaluatedCandidateV1[] | undefined;
+  let standaloneIntakeCandidates: readonly {
+    readonly number: number;
+    readonly open_local_blockers: readonly number[];
+    readonly has_external_open_blocker: boolean;
+  }[] | undefined;
+  let unavailableStandaloneIssueNumbers: readonly number[] = [];
+  if (capacityObserved) {
+    const scanStandaloneIntake = input.scan_standalone_intake ?? (args => scanStandaloneIntakeCandidates(args));
+    try {
+      const scanResult = scanStandaloneIntake({
+        repo_root: input.repo_root,
+        repository: parentsWithRepo.parents.repository,
+        open_issues: openIssueList,
+        terminals,
+      });
+      evaluatedStandalone = scanResult.candidates;
+      standaloneIntakeCandidates = evaluatedStandalone.map(({ number, open_local_blockers, has_external_open_blocker }) => Object.freeze({
+        number,
+        open_local_blockers: Object.freeze([...open_local_blockers]),
+        has_external_open_blocker,
+      }));
+      unavailableStandaloneIssueNumbers = [...new Set(scanResult.unavailable_issue_numbers)].sort((left, right) => left - right);
+      for (const num of unavailableStandaloneIssueNumbers) {
+        unavailableScopes.push(`standalone #${num}`);
+      }
+    } catch (error) {
+      if (!(error instanceof BoardSourceError || error instanceof BoardCollectError)) throw error;
+      unavailableScopes.push('standalone');
+    }
+  }
+
+  let dispatchableIssues: readonly number[] | undefined;
+  if (capacityObserved && quotaAuthority.status === 'observed') {
+    const accountQuotas = seatAccountQuotas(quotaAuthority.report.accounts, seats.routing);
+    const dispatchable = new Set<number>();
+    for (const boardParent of parentBoards) {
+      try {
+        const plan = planDispatch({
+          parent: boardParent,
+          terminals: terminals.map(({ state: termState, status, labels }) => ({ state: termState, status, labels })),
+          seats,
+          quota: accountQuotas,
+          readIssueThread: readThread,
+        });
+        for (const unit of plan.units) {
+          for (const issueNumber of unit) dispatchable.add(issueNumber);
+        }
+      } catch (error) {
+        if (error instanceof DispatchError) continue;
+        if (error instanceof BoardSourceError || error instanceof BoardCollectError) {
+          unavailableScopes.push(`parent #${boardParent.parent.number}`);
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (evaluatedStandalone !== undefined) {
+      for (const issueNumber of filterReadyStandaloneCandidates(evaluatedStandalone, seats, accountQuotas, overrides)) {
+        dispatchable.add(issueNumber);
+      }
+    }
+    dispatchableIssues = [...dispatchable].sort((left, right) => left - right);
+  }
+
+  const proposedParentSubIssues = [...proposedParentSubIssueNumbers]
+    .filter(num => !parentSubIssueNumbers.has(num))
+    .sort((left, right) => left - right);
+
+  return {
+    open_issues: openIssues,
+    ...(openIssueNumbers === undefined ? {} : { open_issue_numbers: openIssueNumbers }),
+    parent_issue_numbers: parentIssueNumbers,
+    parent_sub_issue_numbers: [...parentSubIssueNumbers].sort((left, right) => left - right),
+    ...(proposedParentSubIssues.length === 0 ? {} : { proposed_parent_sub_issue_numbers: proposedParentSubIssues }),
+    ...(unavailableParentSubIssueNumbers.length === 0 ? {} : { unavailable_parent_sub_issue_numbers: unavailableParentSubIssueNumbers }),
+    approved_units: approvedUnits,
+    ...(standaloneIntakeCandidates === undefined ? {} : { standalone_intake_candidates: standaloneIntakeCandidates }),
+    ...(unavailableStandaloneIssueNumbers.length === 0 ? {} : { unavailable_standalone_issue_numbers: unavailableStandaloneIssueNumbers }),
+    ...(dispatchableIssues === undefined ? {} : { dispatchable_issues: dispatchableIssues }),
+    ...(unavailableScopes.length === 0 ? {} : { unavailable_scopes: [...new Set(unavailableScopes)] }),
+    capacity_observed: capacityObserved,
+    busy,
+    target,
+  };
+}
+
+/** Wire one resident `advisor-timer --watch` configuration, including the pushed issue-event spool subscriber (#3833). */
+export function createAdvisorTimerWatchConfig(input: {
+  readonly repository_id: number;
+  readonly repo_root: string;
+  readonly host: BoardHostPortsV1;
+  readonly advisor_timer_host: AdvisorTimerHostPortsV1;
+  readonly repository?: string;
+  readonly gh_bin?: string;
+  readonly gh_runner?: (args: readonly string[]) => GhCallResult;
+}): {
+  readonly repository_id: number;
+  readonly repository?: string;
+  readonly log_path: string;
+  readonly tick: ReturnType<typeof advisorTimerTicker>;
+  readonly subscribe_issue_events: AdvisorTimerIssueEventSubscriber;
+} {
+  const readSeats = () => readSeatsConfiguration(process.env);
+  const readQuota = () => readQuotaReport(process.env, readSeats().seats.routing.exhausted_at_or_above_used);
+  let cachedAutopilotPath: string | null = null;
+  const tick = advisorTimerTicker({
+    repository_id: input.repository_id,
+    repo_root: input.repo_root,
+    host: input.advisor_timer_host,
+    ports: {
+      readState: () => readAutopilotStateAtPath(cachedAutopilotPath ??= autopilotStatePath(input.repo_root)),
+      recordTick: now => recordAutopilotAdvisorTick({ repo_root: input.repo_root, now }),
+      readParents: () => collectBoardParentsWithRepository({ repo_root: input.repo_root, host: input.host }),
+      readQuota,
+      readSeats,
+      seatTerminals: repoId => input.host.seatTerminals(repoId),
+      isAdvisorInReset: isAdvisorSeatInReset,
+    },
+  });
+  const repository = input.repository ?? readDefaultGitHubRepository({
+    repo_root: input.repo_root,
+    ...(input.gh_bin === undefined ? {} : { gh_bin: input.gh_bin }),
+    ...(input.gh_runner === undefined ? {} : { gh_runner: input.gh_runner }),
+  }) ?? undefined;
+  return {
+    repository_id: input.repository_id,
+    ...(repository === undefined ? {} : { repository }),
+    log_path: advisorTimerLogPath(input.repository_id),
+    tick,
+    subscribe_issue_events: createAdvisorTimerEventSpoolSubscriber({
+      repo_root: input.repo_root,
+      ...(repository === undefined ? {} : { repository }),
+    }),
+  };
+}
+
 /** Resident per-repository advisor dispatch-plan timer loop (#3762). Handles transient board, quota and state errors and continues. */
 async function watchAdvisorTimer(host: BoardHostPortsV1, advisorTimerHost: AdvisorTimerHostPortsV1): Promise<void> {
   try {
     const repositoryId = advisorTimerTerminalRepository(advisorTimerHost);
-    const repoRoot = process.cwd();
-    const readSeats = () => readSeatsConfiguration(process.env);
-    const readQuota = () => readQuotaReport(process.env, readSeats().seats.routing.exhausted_at_or_above_used);
-    let cachedAutopilotPath: string | null = null;
-    const tick = advisorTimerTicker({
+    const config = createAdvisorTimerWatchConfig({
       repository_id: repositoryId,
-      repo_root: repoRoot,
-      host: advisorTimerHost,
-      ports: {
-        readState: () => readAutopilotStateAtPath(cachedAutopilotPath ??= autopilotStatePath(repoRoot)),
-        recordTick: now => recordAutopilotAdvisorTick({ repo_root: repoRoot, now }),
-        readParents: () => collectBoardParentsWithRepository({ repo_root: repoRoot, host }),
-        readQuota,
-        readSeats,
-        seatTerminals: repoId => host.seatTerminals(repoId),
-        isAdvisorInReset: isAdvisorSeatInReset,
-      },
+      repo_root: process.cwd(),
+      host,
+      advisor_timer_host: advisorTimerHost,
     });
-    const logPath = advisorTimerLogPath(repositoryId);
     for (;;) {
-      await runAdvisorTimerCycle({ repository_id: repositoryId, tick, log_path: logPath });
+      await runAdvisorTimerCycle({
+        repository_id: config.repository_id,
+        ...(config.repository === undefined ? {} : { repository: config.repository }),
+        tick: config.tick,
+        log_path: config.log_path,
+        subscribeIssueEvents: config.subscribe_issue_events,
+      });
     }
   } catch (error) {
     if (!(error instanceof AdvisorTimerError || error instanceof BoardCollectError || error instanceof BoardSourceError || error instanceof AutopilotError)) throw error;

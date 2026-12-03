@@ -361,8 +361,8 @@ module is in the title so that a list view shows the write scopes.
   each issue, never mixes `tier:high` with a lower tier, and never mixes
   `route:frontend` with another route; its route is the join of the
   member routes (one `important_*` makes it important, one `*_deep` makes
-  it deep). `--issues <a>,<b>,<c>` selects one declared unit by its exact
-  issue set; any other set is refused with `not a plan unit; post the
+  it deep). `--issues <n>` or `--issues <a>,<b>,<c>` selects one declared unit (singleton issue or bundle) by its exact
+  member set or, when some members are closed, its exact open-member set; any other set is refused with `not a plan unit; post the
   plan again with rh board post plan`. The claim is the worker's identity
   on the board, and the worker never posts one. Dispatch only after the
   claim is on each issue of the bundle.
@@ -764,7 +764,8 @@ the board. It holds no state of its own, so it cannot drift from the board.
   the watcher again.
   An `[rh-notice] advisor-plan <repository id> <comment-url>` notice carries
   a pointer to a board-SSOT dispatch plan or triage proposal posted on
-  GitHub Board (`advisor.md` §1); `[rh-notice] capacity-ready #<parent>` is a
+  GitHub Board (`advisor.md` §1); `[rh-notice] capacity-ready #<parent>` (or
+  standalone `#<issue>` targets) is a
   zero-token wakeup pointer from `advisor-timer` when worker slots free up;
   `[rh-attention] P1 advisor-stall` escalates after `>= 2` consecutive
   `advisor_busy`, `advisor_status_unknown`, or `advisor_in_reset` skips
@@ -776,14 +777,27 @@ the board. It holds no state of its own, so it cannot drift from the board.
   read the manifest path named in `advisor-plan`, or write any inline manifest
   JSON to `/tmp/rh-triage/<repo>-<parent>.json` and verify it with
   `rh board triage-check --manifest <path>` before passing `--manifest` to
-  `rh board triage-apply`), dispatch approved, ready units without file
-  conflicts up to
-  the limit (§7), sign off non-I1/I2/deployment standalone workshop intake via
-  `rh board post decision` + `rh board triage-apply --manifest <path>`
-  (§4.2), act on ready reviews and merges, and if nothing can start log one
-  line with the reason for each blocked unit. When auto-pilot is off, the
-  plan starts no unattended dispatch or merge; work in an approved batch
-  follows the normal dispatch rule (§7).
+  `rh board triage-apply`), and in the SAME turn: sign off proposed
+  non-I1/I2/deployment standalone workshop intake and `#3823` bundles via
+  `rh board post decision` (`Re: parent` or `Re: <advisor-plan>`) +
+  `rh board triage-apply --manifest <path>` (§4.2). When applying a parent-thread
+  `advisor-plan` via `rh board triage-apply --manifest <path>` or `rh board post plan`,
+  set `"adopts": "<advisor-plan URL>"` on the manifest/plan when adopting that
+  parent-thread `advisor-plan` dispatch order across initial `plan v1` or
+  superseding `plan v2`. Then dispatch approved ready units without file conflicts
+  up to the limit (§7): run `rh board dispatch --parent <n> --space <id>` when the
+  `advisor-plan` lives on parent `<n>` (`rh board dispatch --parent <n>` honors
+  an `advisor-plan`'s `ready_to_dispatch` order only when the active coordinator
+  `plan` carries `Adopts: <advisor-plan URL>`; without `Adopts:`, `plan.merge_order`
+  governs), or when the `advisor-plan` was posted on an owning issue outside
+  parent `<n>`'s thread, resolve each `Ready to dispatch` entry to its unit in
+  the applied plan and invoke `rh board dispatch --parent <n> --space <id> --issues <unit>`
+  in the advisor's listed order (`--issues` accepts both full declared units and
+  the exact open-member list of a partially closed bundle). Never hold
+  non-I1/I2/deployment standalone issues for the owner. Act on ready reviews and
+  merges, and if nothing can start log one line with the reason for every open
+  issue. When auto-pilot is off, the plan starts no unattended dispatch or
+  merge; work in an approved batch follows the normal dispatch rule (§7).
 - **Priority.**
 
   | Priority | Notice |
@@ -792,6 +806,7 @@ the board. It holds no state of its own, so it cannot drift from the board.
   | P1 | `boundary question`, `question`, an `issue claim status` with `Status: blocked`, a stalled worker |
   | P2 | CI red, review findings, an `integration status` with a conflict |
   | P3 | ready for review, `agent.done`, `done`, `info`, other status |
+  | P1 / P3 | `[rh-notice] advisor-plan`: **P1** when `Ready to dispatch` is non-empty and busy workers < target (sign off proposed standalone intake with `rh board post decision` + `rh board triage-apply`, then run `rh board dispatch` for the listed units in that same turn); **P3** otherwise |
 
 - **Owner first.** Answer the owner message before you take a queue item.
   End the answer with one line: `Queue: P0 <n> · P1 <n> · P2 <n> · P3 <n>`.
@@ -817,7 +832,11 @@ the board. It holds no state of its own, so it cannot drift from the board.
 - **Changes without a notice.** A claim release, an owner comment, an
   acceptance record or a CI result can change the board without a
   worker notice. The `repo-harness.bot-event/v1` GitHub events
-  (`events.md`) catch these changes and enter the queue as notices.
+  (`events.md`) catch these changes and enter the queue as notices; where the
+  GitHub Events Worker runs, the Bot routine forwards `issue.opened`,
+  `issue.ci_repair`, `issue.edited`, and `issue.labeled` payloads to
+  `rh board advisor-timer event` to wake the resident timer immediately
+  (otherwise falling back to the 15-minute open-issues poll).
   Without the event Worker, read the parent and every open child before
   each dispatch or merge decision.
 
