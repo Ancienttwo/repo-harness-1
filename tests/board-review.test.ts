@@ -1835,4 +1835,42 @@ test('round-3 focused fix check, multi-hop R1->R2->R3 carry, rule === dual confi
     reviewer: claudeReviewer,
   });
   expect(r3ReleasedAllowsSameHeadRetry).toMatchObject({ action: 'start', head_sha: SHA3, round: 3, seats: [{ seat: 'reviewer', delta_from: SHA2 }] });
+
+  // 10) PRRT_kwDORrcbFc6_Z3Kk: Manual claimed Round-3 FAIL on SHA3 (without start marker) never relaunches Round 3.
+  const medR3GkFailComments = page(...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'FAIL', 'different-family', fB, 70), ...mkPair('gatekeeper', 'codex', models.codex, SHA3, 3, 'FAIL', 'different-family', fB, 71));
+  const medR3RvFailComments = page(...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'FAIL', 'different-family', fB, 72), ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'FAIL', 'different-family', fB, 73));
+  for (const [comments, extra] of [
+    [medR3GkFailComments, { review_fail: { url: ghUrl(2071), recorded_at: '2026-12-04T05:00:00Z' } }],
+    [medR3GkFailComments, { review_fail: null }],
+    [medR3RvFailComments, { review_fail: { url: ghUrl(2073), recorded_at: '2026-12-04T05:00:00Z' } }],
+    [medR3RvFailComments, { review_fail: null }],
+  ] as const) {
+    expect(planReview({
+      board: board([pr(1, { head_sha: SHA3, tier: 'medium', writer_family: 'anthropic', round3_fix_confined: true, ...extra })]),
+      comments: new Map([[1, comments]]),
+      gatekeeper: gkConfig,
+      reviewer: claudeReviewer,
+    })[0]).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+  }
+
+  const highR3RvFailComments = page(...directR2Pending.comments, ...mkPair('reviewer', 'claude', models.claude, SHA3, 3, 'FAIL', 'same-family', fB, 74));
+  const highR3GkFailComments = page(
+    marker(SHA2, 'https://example.test/m2-gk-only', 'gatekeeper'),
+    ...mkPair('reviewer', 'claude', models.claude, SHA2, 2, 'PASS', 'same-family', [], 75),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA2, 2, 'FAIL', 'different-family', fA, 76),
+    ...mkPair('gatekeeper', 'codex', models.codex, SHA3, 3, 'FAIL', 'different-family', fA, 77),
+  );
+  for (const [comments, extra] of [
+    [highR3RvFailComments, { gatekeeper_review: 'pass' as const, second_review: 'recorded' as const, review_fail: { url: ghUrl(2074), recorded_at: '2026-12-04T05:00:00Z' } }],
+    [highR3RvFailComments, { gatekeeper_review: 'pass' as const, second_review: 'pending' as const, review_fail: null }],
+    [highR3GkFailComments, { gatekeeper_review: 'none' as const, second_review: 'pending' as const, review_fail: { url: ghUrl(2077), recorded_at: '2026-12-04T05:00:00Z' } }],
+    [highR3GkFailComments, { gatekeeper_review: 'none' as const, second_review: 'pending' as const, review_fail: null }],
+  ] as const) {
+    expect(planReview({
+      board: board([pr(1, { head_sha: SHA3, tier: 'high', writer_family: 'anthropic', carried_fix_confined: true, round3_fix_confined: true, ...extra })]),
+      comments: new Map([[1, comments]]),
+      gatekeeper: gkConfig,
+      reviewer: claudeReviewer,
+    })[0]).toMatchObject({ action: 'skip', reason: 'review_round_cap' });
+  }
 });

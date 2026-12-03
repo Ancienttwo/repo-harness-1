@@ -1290,6 +1290,155 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(quotedPacketDoc).toContain('pass\\word [REDACTED]');
     expect(quotedPacketDoc).toContain('"password" field is required');
 
+    // PRRT_kwDORrcbFc6_Z3Kd: apostrophe is an ordinary char (only " quotes tokens in _netrclex).
+    const apostropheCases: Array<readonly [string, string, string, readonly string[]]> = [
+      [
+        'machine apostrophe pair',
+        "machine 'ex'host\nlogin alice\npassword pw-m-q1",
+        "machine 'ex'host\nlogin alice\npassword [REDACTED]",
+        ['pw-m-q1'],
+      ],
+      [
+        'machine unmatched apostrophe',
+        "machine 'ex\nlogin alice\npassword pw-m-q2",
+        "machine 'ex\nlogin alice\npassword [REDACTED]",
+        ['pw-m-q2'],
+      ],
+      [
+        'login apostrophe suffix and account apostrophe',
+        "machine ex\nlogin 'alice'work\naccount 'acct'1\npassword pw-l-q1",
+        "machine ex\nlogin 'alice'work\naccount 'acct'1\npassword [REDACTED]",
+        ['pw-l-q1'],
+      ],
+      [
+        'login unmatched apostrophe and escaped apostrophe kept intact',
+        "machine ex\nlogin 'alice\naccount 'acct\npassword pw-l-q2\nlogin 'abc\\'secret'\npassword pw-l-esc",
+        "machine ex\nlogin 'alice\naccount 'acct\npassword [REDACTED]\nlogin 'abc\\'secret'\npassword [REDACTED]",
+        ['pw-l-q2', 'pw-l-esc'],
+      ],
+      [
+        'password apostrophe prefix followed by sentinel',
+        "machine ex\nlogin alice\npassword 'prefix'SYNTHETIC_SENTINEL",
+        'machine ex\nlogin alice\npassword [REDACTED]',
+        ['SYNTHETIC_SENTINEL'],
+      ],
+      [
+        'password with escaped apostrophe redacted as one unquoted token',
+        "machine ex\nlogin alice\npassword 'abc\\'secret'",
+        'machine ex\nlogin alice\npassword [REDACTED]',
+        ['secret'],
+      ],
+    ];
+    for (const [label, raw, expected, secrets] of apostropheCases) {
+      const unfenced = redactReviewInputText(raw);
+      for (const s of secrets) expect(unfenced, `${label} unfenced`).not.toContain(s);
+      expect(unfenced, `${label} unfenced`).toBe(expected);
+
+      const fenced = redactReviewInputText(`\`\`\`netrc\n${raw}\n\`\`\``);
+      for (const s of secrets) expect(fenced, `${label} fenced`).not.toContain(s);
+      expect(fenced, `${label} fenced`).toBe(`\`\`\`netrc\n${expected}\n\`\`\``);
+
+      const bq = raw.split('\n').map(l => `> ${l}`).join('\n');
+      const bqExpected = expected.split('\n').map(l => `> ${l}`).join('\n');
+      const blockquoted = redactReviewInputText(bq);
+      for (const s of secrets) expect(blockquoted, `${label} blockquoted`).not.toContain(s);
+      expect(blockquoted, `${label} blockquoted`).toBe(bqExpected);
+
+      if (!raw.includes('\n')) {
+        const inlineOut = redactReviewInputText(`See \`${raw}\` here.`);
+        for (const s of secrets) expect(inlineOut, `${label} inline`).not.toContain(s);
+        expect(inlineOut, `${label} inline`).toBe(`See \`${expected}\` here.`);
+      }
+    }
+    expect(
+      redactReviewInputText("`machine ex login 'alice'work password 'prefix'SYNTHETIC_SENTINEL`"),
+    ).toBe("`machine ex login 'alice'work password [REDACTED]`");
+    expect(
+      redactReviewInputText("Example ('`machine example.invalid login alice password SAMPLE`')"),
+    ).toBe("Example ('`machine example.invalid login alice password [REDACTED]`')");
+    // Apostrophe prose negatives keep `'abc\'secret'` and prose `'...'` intact.
+    for (const literal of [
+      "machine ex\nlogin alice\n'password' 'abc\\'secret'",
+      "Set your 'password' to 'abc\\'secret'.",
+      "'machine' ex login alice password stays",
+      "'password' 'abc\\'secret'",
+    ]) {
+      expect(redactReviewInputText(literal)).toBe(literal);
+    }
+
+    // PRRT_kwDORrcbFc6_Z3Kg: consecutive default tokens, lazy continuations, and Markdown lists.
+    for (const [label, raw, expected] of [
+      ['inline consecutive default', 'default default password sec-def1', 'default default password [REDACTED]'],
+      ['multiline consecutive default', 'default\ndefault\npassword sec-def2', 'default\ndefault\npassword [REDACTED]'],
+      ['blank line before second default', 'default\n\ndefault password sec-def3', 'default\n\ndefault password [REDACTED]'],
+      ['in-stanza default resets blank flag', 'machine ex\n\ndefault password sec-def4', 'machine ex\n\ndefault password [REDACTED]'],
+      ['adjacent quoted consecutive default', '"default""default""password""sec-def5"', '"default""default""password"[REDACTED]'],
+      ['blockquoted consecutive default', '> default default password sec-def6', '> default default password [REDACTED]'],
+      ['fenced consecutive default', '```netrc\ndefault default password sec-def7\n```', '```netrc\ndefault default password [REDACTED]\n```'],
+      ['lazy continuation depth 1 -> 0', '> default\npassword\nSECRET_LAZY_1', '> default\npassword\n[REDACTED]'],
+      ['lazy continuation depth 2 -> 1', '> > default\n> password\n> SECRET_LAZY_2', '> > default\n> password\n> [REDACTED]'],
+      ['lazy continuation depth 2 -> 0', '> > default\npassword\nSECRET_LAZY_3', '> > default\npassword\n[REDACTED]'],
+      ['lazy multiline double-quoted password', '> machine ex.invalid\n> login alice\n> password "lazy-line1\nlazy-line2"', '> machine ex.invalid\n> login alice\n> password [REDACTED]'],
+      ['lazy backslash-escaped newline password', '> machine ex.invalid\n> login alice\n> password lazy-esc1\\\nlazy-esc2', '> machine ex.invalid\n> login alice\n> password [REDACTED]'],
+      ['lazy continuation redacts password before prose', '> default\npassword LAZY_REDACT is required', '> default\npassword [REDACTED] is required'],
+      ['blank line stops lazy continuation', '> default\n\npassword stays-literal is required', '> default\n\npassword stays-literal is required'],
+      ['quoted blank line stops lazy continuation', '> default\n>\npassword stays-quoted-blank is required', '> default\n>\npassword stays-quoted-blank is required'],
+      ['list bullet -', '- default\n  password\n  LIST_SEC_1', '- default\n  password\n  [REDACTED]'],
+      ['list bullet +', '+ default\n  password\n  LIST_SEC_2', '+ default\n  password\n  [REDACTED]'],
+      ['list bullet *', '* default\n  password\n  LIST_SEC_3', '* default\n  password\n  [REDACTED]'],
+      ['ordered list 1.', '1. default\n   password\n   LIST_SEC_4', '1. default\n   password\n   [REDACTED]'],
+      ['ordered list 1)', '1) default\n   password\n   LIST_SEC_5', '1) default\n   password\n   [REDACTED]'],
+      ['blockquote then list > -', '> - default\n>   password\n>   LIST_SEC_6', '> - default\n>   password\n>   [REDACTED]'],
+      ['list then blockquote - >', '- > default\n  > password\n  > LIST_SEC_7', '- > default\n  > password\n  > [REDACTED]'],
+      ['nested list - -', '- - default\n    password\n    LIST_SEC_8', '- - default\n    password\n    [REDACTED]'],
+      ['list fenced code block', '- ```netrc\n  machine ex\n  login alice\n  password LIST_FENCE_SEC\n  ```', '- ```netrc\n  machine ex\n  login alice\n  password [REDACTED]\n  ```'],
+      ['list blockquote fenced code block', '- > ```netrc\n  > machine ex\n  > login alice\n  > password LIST_BQ_FENCE_SEC\n  > ```', '- > ```netrc\n  > machine ex\n  > login alice\n  > password [REDACTED]\n  > ```'],
+      ['list prose stays intact (-)', '- password field is required', '- password field is required'],
+      ['list prose stays intact (1.)', '1. "password" field is required', '1. "password" field is required'],
+    ] as const) {
+      expect(redactReviewInputText(raw), label).toBe(expected);
+    }
+
+    const r2ConfinedPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Apostrophe and list/lazy netrc redaction',
+          body: [
+            '## Goal',
+            "- machine ex.invalid login 'alice'work password 'prefix'ISSUE_APOS_SEC",
+            '- > default',
+            '  > password',
+            '  > ISSUE_LIST_BQ_SEC',
+            "Set your 'password' to 'abc\\'secret'.",
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> > default',
+          'password',
+          'PR_LAZY_SEC',
+          'default default password PR_CONSEC_DEFAULT_SEC',
+          '- password field is required',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['ISSUE_APOS_SEC', 'ISSUE_LIST_BQ_SEC', 'PR_LAZY_SEC', 'PR_CONSEC_DEFAULT_SEC']) {
+      expect(r2ConfinedPacketDoc).not.toContain(s);
+    }
+    expect(r2ConfinedPacketDoc).toContain("login 'alice'work password [REDACTED]");
+    expect(r2ConfinedPacketDoc).toContain("Set your 'password' to 'abc\\'secret'.");
+    expect(r2ConfinedPacketDoc).toContain('- password field is required');
+
     // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
     const tTilde0 = performance.now();
     expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));
@@ -1309,9 +1458,23 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(performance.now() - tDeepQuotes0).toBeLessThan(100);
 
     const tBqUnclosed0 = performance.now();
-    const bqUnclosedOut = redactReviewInputText('> machine ex.invalid\n> login alice\n> password "unclosed-bq\nplain\n'.repeat(250));
+    const bqUnclosedOut = redactReviewInputText('> machine ex.invalid\n> login alice\n> password "unclosed-bq\nplain\n\n'.repeat(250));
     expect(performance.now() - tBqUnclosed0).toBeLessThan(100);
     expect(bqUnclosedOut).not.toContain('unclosed-bq');
+
+    const tToggledBq0 = performance.now();
+    const toggledInput = `> > machine ex.invalid\n> > password "unclosed-d2\n${'> depth1 line\nplain line\n> > depth2 line\n'.repeat(200)}\n\n> password secret-after-toggled\n`;
+    const toggledOut = redactReviewInputText(toggledInput);
+    expect(performance.now() - tToggledBq0).toBeLessThan(100);
+    expect(toggledOut).not.toContain('unclosed-d2');
+    expect(toggledOut).not.toContain('secret-after-toggled');
+
+    const tDescendingBq0 = performance.now();
+    const descendingLazyChain = `${'> '.repeat(150)}password "u0\n${Array.from({ length: 149 }, (_, idx) => `${'> '.repeat(149 - idx)}continuation\n`).join('')}plain\n`;
+    const descendingOut = redactReviewInputText(descendingLazyChain);
+    expect(performance.now() - tDescendingBq0).toBeLessThan(100);
+    expect(descendingOut).not.toContain('u0');
+    expect(descendingOut).toContain('plain\n');
 
     const packetDoc = renderReviewInputDocument({
       pr: 44,
