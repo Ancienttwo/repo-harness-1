@@ -500,6 +500,67 @@ describe('notify relay', () => {
         '**Password:** <unset>',
         '*Password*: none',
       ].join('\n'));
+      expect(redactSecretAssignments(
+        [
+          'Password: #moss!river7',
+          '**Password:** #moss!river7',
+          '**Database password:** #moss!river7',
+          '**Database password**: #moss!river7',
+          '*My API key:* moss!river7',
+          'My API key: moss!river7',
+          '`Database password:` #moss!river7',
+          'PASSWORD="line1\nline2"',
+          "PASSWORD='sline1\nsline2'",
+          'PASSWORD=`tline1\ntline2`',
+          'password: |-\n  indented_secret\n  line2\nvisible: ok',
+          '  password: >+\n    part1\n\n    part2\n  visible: ok',
+          'PASSWORD =\n  nextLineSecret\nvisible: ok',
+          'PASSWORD =\nnextLineSecret\nvisible: ok',
+          '**Password:**\n#moss!river7\nRecommendation: ok',
+          'PASSWORD =\n  <unset>\nvisible: ok',
+          'Question: Rotate PASSWORD=\nRecommendation: Keep unset.',
+          'passphrase=cedar!cloud7',
+          'SSH_PASSPHRASE=cedar!cloud8',
+        ].join('\n'),
+        { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true },
+      )).toBe([
+        'Password: [REDACTED]',
+        '**Password:** [REDACTED]',
+        '**Database password:** [REDACTED]',
+        '**Database password**: [REDACTED]',
+        '*My API key:* [REDACTED]',
+        'My API key: [REDACTED]',
+        '`Database password:` [REDACTED]',
+        'PASSWORD=[REDACTED]',
+        'PASSWORD=[REDACTED]',
+        'PASSWORD=[REDACTED]',
+        'password: [REDACTED]\nvisible: ok',
+        '  password: [REDACTED]\n  visible: ok',
+        'PASSWORD =\n  [REDACTED]\nvisible: ok',
+        'PASSWORD =\n[REDACTED]\nvisible: ok',
+        '**Password:**\n[REDACTED]\nRecommendation: ok',
+        'PASSWORD =\n  <unset>\nvisible: ok',
+        'Question: Rotate PASSWORD=\nRecommendation: Keep unset.',
+        'passphrase=[REDACTED]',
+        'SSH_PASSPHRASE=[REDACTED]',
+      ].join('\n'));
+      expect(isSecretFieldName('passphrase')).toBe(true);
+      expect(isSecretFieldName('sshPassphrase')).toBe(true);
+      expect(containsSecret('SSH_PASSPHRASE=cedar!cloud8')).toBe(true);
+      expect(replaceSecrets('//registry.npmjs.org/:_auth=YWxpY2U6c2FtcGxlMTIz')).toBe('[NPMRC AUTH REDACTED]');
+      expect(replaceSecrets('//registry.npmjs.org/:_auth="YWxpY2U6c2FtcGxlMTIz"')).toBe('[NPMRC AUTH REDACTED]');
+      expect(replaceSecrets('curl --user alice:test-only7 https://svc.example/')).toBe('curl --user [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl --user=alice:test-only8 https://svc.example/')).toBe('curl --user=[REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -u alice:test-only9 https://svc.example/')).toBe('curl -u [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -ualice:test-only10 https://svc.example/')).toBe('curl -u[REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl -U proxy:test-only11 https://svc.example/')).toBe('curl -U [REDACTED] https://svc.example/');
+      expect(replaceSecrets('curl \\\n  --user alice:test-only12 \\\n  https://svc.example/')).toBe('curl \\\n  --user [REDACTED] \\\n  https://svc.example/');
+      expect(replaceSecrets('curl --url https://svc.example/ && git diff -u file.ts')).toBe('curl --url https://svc.example/ && git diff -u file.ts');
+      expect(containsSecret('curl --url https://svc.example/ && git diff -u file.ts')).toBe(false);
+      for (const query of ['access_key=fake%21access7', 'api_key=fake1', 'secret_key=fake2', 'auth_token=fake3', 'accessKey=fake4', 'password=fake5']) {
+        expect(containsSecret(`https://svc.example/?${query}`)).toBe(true);
+        expect(replaceSecrets(`https://svc.example/?${query}`)).toBe('[ENDPOINT REDACTED]');
+      }
 
       // Pre-entropy structured credential scrubbing (long-username postgres URLs, long-hostname ?token= URLs,
       // JSON/lowercase YAML/markdown/Authorization/.npmrc assignments, escaped `#`, and >31-char GitHub permalinks).
@@ -548,7 +609,19 @@ describe('notify relay', () => {
         '**apiKey:** camelWire3',
         'databaseUrl=camelWireDb4',
         '//registry.npmjs.org/:_authToken=hunterNpm1',
-        'Keep API_KEY=none # safe placeholder',
+        '//registry.npmjs.org/:_auth=YWxpY2U6c2FtcGxlMTIz',
+        'Password: #hashSecret1',
+        '**Database password:** #hashSecret2',
+        '*My API key:* multiWordKey3',
+        'PASSWORD="mlQuote1\nmlQuote2"',
+        'password: |-\n  yamlBlockSecret1\n  yamlBlockSecret2\nvisible_after_yaml: ok',
+        'PASSWORD =\n  nextLineSecret3',
+        '**Password:**\n#nextLineHash4',
+        'passphrase=cedar!cloud7',
+        'curl --user alice:curlPass1 https://svc.example/',
+        'curl -ualice:curlPass2 https://svc.example/',
+        'https://svc.example/?access_key=fake%21access7',
+        'Keep API_KEY=none',
         `Ref: ${mediumProfileUrl}`,
         `URL: ${longGithubUrl}`,
       ].join('\n');
@@ -583,10 +656,15 @@ describe('notify relay', () => {
         '#qsec1', '#qsec2', '#qsec3', '#qsec4', '#qsec5',
         'camelWire1', 'camelWire2', 'camelWire3', 'camelWireDb4', 'camelFieldApi5', 'camelFieldDb6',
         "parents\\'", 'house password', 'shell-suffix-9', 'correct horse battery staple', 'ps secret pass', 'py or secret', 'fmt secret pass', 'tpl #secret pass',
+        'YWxpY2U6c2FtcGxlMTIz', '#hashSecret1', '#hashSecret2', 'multiWordKey3', 'mlQuote1', 'mlQuote2',
+        'yamlBlockSecret1', 'yamlBlockSecret2', 'nextLineSecret3', '#nextLineHash4',
+        'cedar!cloud7', 'curlPass1', 'curlPass2', 'fake%21access7',
       ]) {
         expect(assignWire).not.toContain(leaked);
       }
-      expect(assignWire).toContain('API_KEY=none # safe placeholder');
+      expect(assignWire).toContain('API_KEY=none');
+      expect(assignWire).toContain('visible_after_yaml: ok');
+      expect(assignWire).toContain('https://svc.example/');
       expect(assignWire).toContain('PASSWORD=<unset>');
       expect(assignWire).toContain('TPL_PASSWORD = ``');
       expect(assignWire).toContain(mediumProfileUrl);
@@ -620,11 +698,16 @@ describe('notify relay', () => {
           'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536),
           'PASSWORD="";'.repeat(10000),
           'PASSWORD="";'.repeat(20000),
+          '//'.repeat(32768),
+          'curl ' + '-s '.repeat(20000),
+          '*a '.repeat(20000),
+          'https://example.com/?' + 'a_'.repeat(20000),
         ]) {
           const t0 = performance.now();
           expect(containsSecret(payload)).toBe(false);
           expect(redactSecretAssignments(payload)).toBe(payload);
           expect(redactSecretAssignments(payload, { caseInsensitiveKeys: true, allowQuotedKeys: true })).toBe(payload);
+          expect(redactSecretAssignments(payload, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true })).toBe(payload);
           const linearRes = await postNotifyEventDetailed(linearEnv, {
             repository: 'repo-harness',
             kind: 'owner.digest',
@@ -634,6 +717,16 @@ describe('notify relay', () => {
           expect(linearRes.status).toBe('sent');
           expect(performance.now() - t0).toBeLessThan(300);
         }
+        const pairedMultilineQuotes = 'PASSWORD="a\n'.repeat(10000);
+        const tPaired = performance.now();
+        expect(redactSecretAssignments(pairedMultilineQuotes, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+          .toBe('PASSWORD=[REDACTED]\n'.repeat(5000));
+        expect(performance.now() - tPaired).toBeLessThan(300);
+        const unclosedQuote = 'PASSWORD="unclosed\n' + 'visible=ok\n'.repeat(5000);
+        const tUnclosed = performance.now();
+        expect(redactSecretAssignments(unclosedQuote, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true }))
+          .toBe('PASSWORD=[REDACTED]\n' + 'visible=ok\n'.repeat(5000));
+        expect(performance.now() - tUnclosed).toBeLessThan(300);
       } finally {
         rmSync(webhookOnlyHome, { recursive: true, force: true });
       }

@@ -24,6 +24,7 @@ import {
   RELEASE_SET_GO_HEADER,
   classifyBoardBlockedContext,
   dueDigestSlot,
+  findingTouchesI1OrI2,
   formatOwnerInboxDigest,
   notifyContentSha256,
   parseDigestTimes,
@@ -371,6 +372,61 @@ describe('owner inbox projection and CLI', () => {
     const owner = program.commands.find(command => command.name() === 'owner');
     expect(owner).toBeDefined();
     expect(owner!.commands.map(command => command.name()).sort()).toEqual(['digest', 'inbox']);
+  });
+
+  test('projectOwnerInbox keeps plan block holds alongside separate comment holds or parks on the same parent or child issue', () => {
+    const observedAt = '2026-12-03T02:00:00.000Z';
+    const parentComments = page([
+      comment(3800, 6101, '2026-12-02T10:00:00.000Z', [
+        'repo-harness merge hold',
+        'Category: owner_question',
+        'Non-blocking: true',
+        'Reason: Parent comment park stays open.',
+      ].join('\n')),
+    ]);
+    const issue101Comments = page([
+      comment(101, 6102, '2026-12-02T11:00:00.000Z', [
+        'repo-harness merge hold',
+        'Category: owner_question',
+        'Non-blocking: true',
+        'Reason: Issue #101 comment park stays open.',
+      ].join('\n')),
+    ]);
+    const board: BoardV1 = {
+      ...makeBoard({
+        parent: 3800,
+        observedAt,
+        parentComments,
+        items: [makeItem(101, issue101Comments)],
+      }),
+      plan: {
+        status: 'observed',
+        comment_url: `https://github.com/${REPO}/issues/3800#issuecomment-6100`,
+        created_at: '2026-12-02T09:00:00.000Z',
+        revision: 1,
+        block: {
+          protocol: 3,
+          kind: 'repo-harness.plan',
+          merge_order: [101],
+          holds: [
+            { issue: 3800, reason: 'Plan hold on parent #3800 awaits owner approval.' },
+            { issue: 101, reason: 'Plan hold on issue #101 awaits cutover sign-off.' },
+          ],
+          seat_limits: { worker: 5 },
+        },
+      },
+    };
+    const inbox = projectOwnerInbox({
+      observed_at: observedAt,
+      repository: REPO,
+      boards: [{ board, comments: new Map([[3800, parentComments], [101, issue101Comments]]) }],
+    });
+    expect(inbox.items.map(item => [item.target_kind, item.target_number, item.category, item.question, item.url])).toEqual([
+      ['parent', 3800, 'blocking_hold', 'Plan hold on parent #3800 awaits owner approval.', `https://github.com/${REPO}/issues/3800#issuecomment-6100`],
+      ['parent', 3800, 'owner_question', 'Parent comment park stays open.', `https://github.com/${REPO}/issues/3800#issuecomment-6101`],
+      ['issue', 101, 'blocking_hold', 'Plan hold on issue #101 awaits cutover sign-off.', `https://github.com/${REPO}/issues/3800#issuecomment-6100`],
+      ['issue', 101, 'owner_question', 'Issue #101 comment park stays open.', `https://github.com/${REPO}/issues/101#issuecomment-6102`],
+    ]);
   });
 });
 
@@ -1149,6 +1205,31 @@ describe('human-channel immediate push gating and urgent producers', () => {
     expect(shouldNotifyHumanChannel({ kind: 'agent.blocked', blocked_kind: 'permission', touches_i1_or_i2: true })).toBe(true);
     expect(shouldNotifyHumanChannel({ kind: 'owner.digest', item_count: 0 })).toBe(false);
     expect(shouldNotifyHumanChannel({ kind: 'owner.digest', item_count: 1 })).toBe(true);
+  });
+
+  test('findingTouchesI1OrI2 classifies all autopilot high_security_uncertain owner-park paths without autopilot_merge or merge_hold', () => {
+    const observedAt = '2026-12-03T10:00:00.000Z';
+    const makeBoardWithPrFile = (file: string, issueLabels: readonly string[] = ['tier:medium']): BoardV1 => makeBoard({
+      parent: 3800,
+      observedAt,
+      parentComments: page([]),
+      items: [{ ...makeItem(310, page([])), labels: issueLabels, pull_requests: [410] }],
+      pullRequests: [{ ...makePr(410, page([])), closes: [310], files: [file], merge_hold: { status: 'none' } }],
+    });
+    for (const securityFile of [
+      'src/effects/evidence/secret-env.ts',
+      'src/effects/host-config/gate.ts',
+      'src/effects/operator/worktree-cleanup-removal.ts',
+    ]) {
+      const board = makeBoardWithPrFile(securityFile);
+      expect(findingTouchesI1OrI2(board, { issues: [], pull_requests: [410] })).toBe(true);
+      expect(findingTouchesI1OrI2(board, { issues: [310], pull_requests: [] })).toBe(true);
+    }
+    const routineBoard = makeBoardWithPrFile('src/core/board/owner-inbox.ts');
+    expect(findingTouchesI1OrI2(routineBoard, { issues: [], pull_requests: [410] })).toBe(false);
+    expect(findingTouchesI1OrI2(routineBoard, { issues: [310], pull_requests: [] })).toBe(false);
+    const credLabeledBoard = makeBoardWithPrFile('src/core/board/owner-inbox.ts', ['tier:medium', 'touches:credentials']);
+    expect(findingTouchesI1OrI2(credLabeledBoard, { issues: [], pull_requests: [410] })).toBe(true);
   });
 
   test('attention watcher notifies on new P0 and new I1/I2 P1 once while suppressing P2 and non-I1/I2 P1', async () => {

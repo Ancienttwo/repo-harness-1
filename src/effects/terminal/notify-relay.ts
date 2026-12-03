@@ -162,7 +162,7 @@ function notifyKnownSecrets(env: NodeJS.ProcessEnv, config: NotifyConfig): reado
 function scrubResidualSecrets(text: string): string {
   return redactSecretAssignments(
     replaceSecrets(text).replace(BARE_USERINFO_URL_PATTERN, '[CREDENTIAL URL REDACTED]'),
-    { caseInsensitiveKeys: true, allowQuotedKeys: true },
+    { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true },
   );
 }
 

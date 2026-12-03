@@ -279,10 +279,21 @@ test('narrowed secret rules preserve absent values', () => {
   expect(containsSecret('PASSWORD = "" . "secret"')).toBe(true);
   expect(containsSecret('PASSWORD = "" "secret"')).toBe(true);
   expect(containsSecret('123456789:'+'a'.repeat(35))).toBe(true);
+  expect(containsSecret('SSH_PASSPHRASE=cedar!cloud7')).toBe(true);
+  expect(containsSecret('//registry.npmjs.org/:_auth=YWxpY2U6c2FtcGxlMTIz')).toBe(true);
+  expect(containsSecret('//registry.npmjs.org/:_auth="YWxpY2U6c2FtcGxlMTIz"')).toBe(true);
+  expect(containsSecret('//registry.npmjs.org/:_auth=""')).toBe(false);
+  expect(containsSecret('curl --user alice:test-only7 https://svc.example/')).toBe(true);
+  expect(containsSecret('curl -ualice:test-only7 https://svc.example/')).toBe(true);
+  expect(containsSecret('curl --url https://svc.example/ && git diff -u file.ts')).toBe(false);
+  expect(containsSecret('https://svc.example/?access_key=fake%21access7')).toBe(true);
+  expect(containsSecret('https://svc.example/?accessKey=fake%21access7')).toBe(true);
   for (const stressInput of [
     'PASSWORD' + '\n'.repeat(65536) + ' '.repeat(65536),
     'PASSWORD="";'.repeat(10000),
     'PASSWORD="";'.repeat(20000),
+    '//'.repeat(32768),
+    'curl ' + '-s '.repeat(20000),
   ]) {
     const start = performance.now();
     expect(containsSecret(stressInput)).toBe(false);
@@ -303,6 +314,7 @@ test('each formerly quadratic secret rule stays linear from a 64 KiB to a 256 Ki
   const mcp = (text: string) => redactMcpText(text).text;
   const rows: ReadonlyArray<{ run: string; sample: string; replacement?: string; redact?: (text: string) => string }> = [
     { run: run('a'), sample: '://user:pass@example.invalid', replacement: '[CREDENTIAL URL REDACTED]' },
+    { run: run('//'), sample: 'registry.npmjs.org/:_auth=fake', replacement: '[NPMRC AUTH REDACTED]' },
     { run: run('http://'), sample: '?token=fake', replacement: '[ENDPOINT REDACTED]' },
     { run: run('eyJ'), sample: '.' + 'b'.repeat(12) + '.' + 'c'.repeat(12), replacement: '[JWT REDACTED]' },
     { run: run(keyBegin + '\n'), sample: keyEnd, replacement: '[PRIVATE KEY REDACTED]' },
