@@ -422,6 +422,7 @@ export function extractIssueReviewSections(body: string): Readonly<Record<(typeo
 const NETRC_KEYWORDS = new Set(['machine', 'default', 'login', 'user', 'account', 'macdef', 'password']);
 const NETRC_DEFAULT_FOLLOWERS = new Set(['login', 'user', 'password', 'account', 'machine', 'macdef']);
 const NETRC_ARG_KEYWORDS = new Set(['machine', 'login', 'user', 'account', 'macdef']);
+const NETRC_ENTRY_KEYWORDS = new Set(['machine', 'default', 'login', 'account', 'password']);
 const NETRC_OUTER_PROSE_PUNCT = new Set(['(', ')', '[', ']', '{', '}', '"', "'", ',', ';', '<', '>']);
 
 function isHorizWs(ch: string): boolean {
@@ -645,9 +646,20 @@ function scanNetrcValueToken(
 
 function scanNetrcWordToken(text: string, start: number): { readonly end: number; readonly token: string; readonly quoted: boolean } {
   const ch = text[start];
-  if (ch === '"' || ch === "'") {
-    const q = scanQuotedNetrcToken(text, start);
-    return { ...q, quoted: true };
+  if (ch === '"') {
+    let j = start + 1;
+    const chars: string[] = [];
+    while (j < text.length && text[j] !== '"' && !isLineBreak(text[j]!)) {
+      if (text[j] === '\\' && j + 1 < text.length && !isLineBreak(text[j + 1]!)) {
+        chars.push(text[j + 1]!);
+        j += 2;
+        continue;
+      }
+      chars.push(text[j]!);
+      j++;
+    }
+    if (j < text.length && text[j] === '"') j++;
+    return { end: j, token: chars.join(''), quoted: true };
   }
   if (ch === ':') {
     return { end: start + 1, token: ':', quoted: false };
@@ -658,18 +670,76 @@ function scanNetrcWordToken(text: string, start: number): { readonly end: number
     return { end: j, token: text.slice(start, j), quoted: false };
   }
   let j = start;
-  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== ':' && text[j] !== '`') j++;
-  return { end: j, token: text.slice(start, j), quoted: false };
+  const chars: string[] = [];
+  while (j < text.length && !isHorizWs(text[j]!) && !isLineBreak(text[j]!) && text[j] !== ':' && text[j] !== '`') {
+    if (text[j] === '\\' && j + 1 < text.length && !isLineBreak(text[j + 1]!)) {
+      chars.push(text[j + 1]!);
+      j += 2;
+      continue;
+    }
+    chars.push(text[j]!);
+    j++;
+  }
+  return { end: j, token: chars.join(''), quoted: false };
+}
+
+function tryScanQuotedEntryKeyword(
+  text: string,
+  start: number,
+): { readonly end: number; readonly token: string; readonly quoted: true } | null {
+  if (text[start] !== '"') return null;
+  let j = start + 1;
+  const chars: string[] = [];
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === '"') {
+      const decoded = chars.join('');
+      return NETRC_ENTRY_KEYWORDS.has(decoded)
+        ? { end: j + 1, token: decoded, quoted: true }
+        : null;
+    }
+    if (isLineBreak(ch) || ch === '`') return null;
+    if (ch === '\\') {
+      if (j + 1 >= text.length || isLineBreak(text[j + 1]!)) return null;
+      chars.push(text[j + 1]!);
+      j += 2;
+    } else {
+      chars.push(ch);
+      j++;
+    }
+    if (chars.length > 8) return null;
+  }
+  return null;
 }
 
 function scanOuterProseWordToken(text: string, start: number): { readonly end: number; readonly token: string } {
   let j = start;
+  const chars: string[] = [];
   while (j < text.length) {
     const ch = text[j]!;
     if (isHorizWs(ch) || isLineBreak(ch) || ch === ':' || ch === '`' || NETRC_OUTER_PROSE_PUNCT.has(ch)) break;
+    if (ch === '\\') {
+      const next = text[j + 1];
+      if (
+        next !== undefined
+        && !isLineBreak(next)
+        && !isHorizWs(next)
+        && next !== '`'
+        && next !== ':'
+        && !NETRC_OUTER_PROSE_PUNCT.has(next)
+      ) {
+        chars.push(next);
+        j += 2;
+        continue;
+      }
+      chars.push('\\');
+      j++;
+      continue;
+    }
+    chars.push(ch);
     j++;
   }
-  return { end: j, token: text.slice(start, j) };
+  return { end: j, token: chars.join('') };
 }
 
 function isStandalonePasswordSuffixValid(
@@ -684,18 +754,17 @@ function isStandalonePasswordSuffixValid(
   if (text[after] === '#') return true;
   const next = scanNetrcWordToken(text, after);
   if (
-    next.quoted
-    || (next.token !== 'login'
-      && (!allowStanzaFollowers || (next.token !== 'user' && next.token !== 'password'))
-      && next.token !== 'account'
-      && next.token !== 'machine'
-      && next.token !== 'default'
-      && next.token !== 'macdef')
+    next.token !== 'login'
+    && (!allowStanzaFollowers || (next.token !== 'user' && next.token !== 'password'))
+    && next.token !== 'account'
+    && next.token !== 'machine'
+    && next.token !== 'default'
+    && next.token !== 'macdef'
   ) {
     return false;
   }
   const afterKw = skipHorizWhitespace(text, next.end);
-  return afterKw >= text.length || isLineBreak(text[afterKw]!) || afterKw > next.end;
+  return next.quoted || afterKw >= text.length || isLineBreak(text[afterKw]!) || afterKw > next.end;
 }
 
 function recordSegRedaction(
@@ -735,7 +804,7 @@ function scanNetrcCodeBlock(
   const resetAll = () => resetNetrcLexerState(state);
 
   let i = 0;
-  const handleStanzaPasswordKeyword = () => {
+  const handleStanzaPasswordKeyword = (keywordWasQuoted: boolean) => {
     if (!state.stanzaCrossedBlankLine) {
       state.inStanza = true;
       state.stanzaEndsAtEol = false;
@@ -750,7 +819,7 @@ function scanNetrcCodeBlock(
       state.expectValue = 'redact';
       return;
     }
-    if (valueStart > i) {
+    if (keywordWasQuoted || valueStart > i) {
       const val = scanNetrcValueToken(seg, valueStart, findMultilineDoubleQuoteEnd);
       if (isStandalonePasswordSuffixValid(seg, val.end, true, val.quoted)) {
         recordSegRedaction(redactions, offsets, valueStart, val.end);
@@ -834,29 +903,37 @@ function scanNetrcCodeBlock(
       state.lineHasContent = true;
       continue;
     }
-    if (!state.inStanza && !state.pendingDefault && ch !== ':' && NETRC_OUTER_PROSE_PUNCT.has(ch)) {
-      i++;
-      state.lineHasContent = true;
-      state.atLineStart = false;
-      state.afterColon = false;
-      state.afterDelimiter = true;
-      continue;
+    let preScannedEntryKw: { readonly end: number; readonly token: string; readonly quoted: true } | null = null;
+    if (!state.inStanza && !state.pendingDefault && ch !== ':') {
+      if (ch === '"') {
+        preScannedEntryKw = tryScanQuotedEntryKeyword(seg, i);
+      }
+      if (preScannedEntryKw === null && NETRC_OUTER_PROSE_PUNCT.has(ch)) {
+        i++;
+        state.lineHasContent = true;
+        state.atLineStart = false;
+        state.afterColon = false;
+        state.afterDelimiter = true;
+        continue;
+      }
     }
     const wasLineStart = state.atLineStart;
     const wasLineOrColon = state.atLineStart || state.afterColon;
     const wasBoundary = state.afterDelimiter;
-    const tok = state.inStanza || state.pendingDefault
-      ? scanNetrcWordToken(seg, i)
-      : (() => {
-        if (ch === ':') return { end: i + 1, token: ':', quoted: false };
-        if (ch === '`') {
-          let j = i;
-          while (j < seg.length && seg[j] === '`') j++;
-          return { end: j, token: seg.slice(i, j), quoted: false };
-        }
-        const word = scanOuterProseWordToken(seg, i);
-        return { end: word.end, token: word.token, quoted: false };
-      })();
+    const tok = preScannedEntryKw !== null
+      ? preScannedEntryKw
+      : state.inStanza || state.pendingDefault
+        ? scanNetrcWordToken(seg, i)
+        : (() => {
+          if (ch === ':') return { end: i + 1, token: ':', quoted: false };
+          if (ch === '`') {
+            let j = i;
+            while (j < seg.length && seg[j] === '`') j++;
+            return { end: j, token: seg.slice(i, j), quoted: false };
+          }
+          const word = scanOuterProseWordToken(seg, i);
+          return { end: word.end, token: word.token, quoted: false };
+        })();
     i = tok.end;
     state.lineHasContent = true;
     state.atLineStart = false;
@@ -869,11 +946,16 @@ function scanNetrcCodeBlock(
     state.afterColon = false;
     if (state.pendingDefault) {
       state.pendingDefault = false;
-      if (!tok.quoted && tok.token === 'password') {
-        handleStanzaPasswordKeyword();
+      if (tok.token.startsWith('#')) {
+        state.pendingDefault = true;
+        while (i < seg.length && !isLineBreak(seg[i]!)) i++;
         continue;
       }
-      if (!tok.quoted && NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
+      if (tok.token === 'password') {
+        handleStanzaPasswordKeyword(tok.quoted);
+        continue;
+      }
+      if (NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
         state.inStanza = true;
         state.stanzaEndsAtEol = false;
         state.stanzaCrossedBlankLine = false;
@@ -883,32 +965,36 @@ function scanNetrcCodeBlock(
       state.stanzaCrossedBlankLine = false;
     }
     if (state.inStanza) {
-      if (!tok.quoted && tok.token === 'password') {
-        handleStanzaPasswordKeyword();
+      if (tok.token.startsWith('#')) {
+        while (i < seg.length && !isLineBreak(seg[i]!)) i++;
         continue;
       }
-      if (!tok.quoted && NETRC_ARG_KEYWORDS.has(tok.token)) {
+      if (tok.token === 'password') {
+        handleStanzaPasswordKeyword(tok.quoted);
+        continue;
+      }
+      if (NETRC_ARG_KEYWORDS.has(tok.token)) {
         state.stanzaCrossedBlankLine = false;
         state.expectValue = 'consume';
         continue;
       }
-      if (!tok.quoted && tok.token === 'default') {
+      if (tok.token === 'default') {
         continue;
       }
       resetAll();
       continue;
     }
-    if (!tok.quoted && tok.token === 'machine' && wasBoundary) {
+    if (tok.token === 'machine' && wasBoundary) {
       state.inStanza = true;
       state.stanzaEndsAtEol = !wasLineOrColon;
       state.expectValue = 'consume';
-    } else if (!tok.quoted && tok.token === 'default' && wasLineStart) {
+    } else if (tok.token === 'default' && wasLineStart) {
       state.pendingDefault = true;
-    } else if (!tok.quoted && (tok.token === 'login' || tok.token === 'account') && wasLineStart) {
+    } else if ((tok.token === 'login' || tok.token === 'account') && wasLineStart) {
       state.pendingEntryKeyword = true;
-    } else if (!tok.quoted && tok.token === 'password' && wasLineStart) {
+    } else if (tok.token === 'password' && wasLineStart) {
       const valueStart = skipHorizWhitespace(seg, i);
-      if (valueStart > i && valueStart < seg.length && !isLineBreak(seg[valueStart]!)) {
+      if ((tok.quoted || valueStart > i) && valueStart < seg.length && !isLineBreak(seg[valueStart]!)) {
         const val = scanNetrcValueToken(seg, valueStart);
         if (isStandalonePasswordSuffixValid(seg, val.end, false, val.quoted)) {
           recordSegRedaction(redactions, offsets, valueStart, val.end);
@@ -1224,7 +1310,7 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
       state.afterDelimiter = span.quoted;
     };
 
-    const handleStanzaPasswordKeyword = () => {
+    const handleStanzaPasswordKeyword = (keywordWasQuoted: boolean) => {
       if (!state.stanzaCrossedBlankLine) {
         state.inStanza = true;
         state.stanzaEndsAtEol = false;
@@ -1239,7 +1325,7 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         state.expectValue = 'redact';
         return;
       }
-      if (valueStartCol > col) {
+      if (keywordWasQuoted || valueStartCol > col) {
         const span = scanOuterValueToken(k, valueStartCol, activeQuoteDepth, true);
         const endLineStr = span.endLine === k ? lineStr : strippedLineText(text, lines, span.endLine, activeQuoteDepth);
         if (isStandalonePasswordSuffixValid(endLineStr, span.endCol, true, span.quoted)) {
@@ -1333,6 +1419,7 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         state.lineHasContent = true;
         break;
       }
+      let preScannedEntryKw: { readonly end: number; readonly token: string; readonly quoted: true } | null = null;
       if (!state.inStanza && !state.pendingDefault) {
         if (ch === ':') {
           col++;
@@ -1342,7 +1429,10 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
           state.afterDelimiter = true;
           continue;
         }
-        if (NETRC_OUTER_PROSE_PUNCT.has(ch)) {
+        if (ch === '"') {
+          preScannedEntryKw = tryScanQuotedEntryKeyword(lineStr, col);
+        }
+        if (preScannedEntryKw === null && NETRC_OUTER_PROSE_PUNCT.has(ch)) {
           col++;
           state.lineHasContent = true;
           state.atLineStart = false;
@@ -1354,12 +1444,14 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
       const wasLineStart = state.atLineStart;
       const wasLineOrColon = state.atLineStart || state.afterColon;
       const wasBoundary = state.afterDelimiter;
-      const tok = state.inStanza || state.pendingDefault
-        ? scanNetrcWordToken(lineStr, col)
-        : (() => {
-          const word = scanOuterProseWordToken(lineStr, col);
-          return { end: word.end, token: word.token, quoted: false };
-        })();
+      const tok = preScannedEntryKw !== null
+        ? preScannedEntryKw
+        : state.inStanza || state.pendingDefault
+          ? scanNetrcWordToken(lineStr, col)
+          : (() => {
+            const word = scanOuterProseWordToken(lineStr, col);
+            return { end: word.end, token: word.token, quoted: false };
+          })();
       col = tok.end;
       state.lineHasContent = true;
       state.atLineStart = false;
@@ -1372,11 +1464,16 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
       state.afterColon = false;
       if (state.pendingDefault) {
         state.pendingDefault = false;
-        if (!tok.quoted && tok.token === 'password') {
-          handleStanzaPasswordKeyword();
+        if (tok.token.startsWith('#')) {
+          state.pendingDefault = true;
+          col = lineStr.length;
+          break;
+        }
+        if (tok.token === 'password') {
+          handleStanzaPasswordKeyword(tok.quoted);
           continue;
         }
-        if (!tok.quoted && NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
+        if (NETRC_DEFAULT_FOLLOWERS.has(tok.token)) {
           state.inStanza = true;
           state.stanzaEndsAtEol = false;
           state.stanzaCrossedBlankLine = false;
@@ -1386,32 +1483,36 @@ function scanNetrcOuter(text: string, redactions: Array<readonly [number, number
         state.stanzaCrossedBlankLine = false;
       }
       if (state.inStanza) {
-        if (!tok.quoted && tok.token === 'password') {
-          handleStanzaPasswordKeyword();
+        if (tok.token.startsWith('#')) {
+          col = lineStr.length;
+          break;
+        }
+        if (tok.token === 'password') {
+          handleStanzaPasswordKeyword(tok.quoted);
           continue;
         }
-        if (!tok.quoted && NETRC_ARG_KEYWORDS.has(tok.token)) {
+        if (NETRC_ARG_KEYWORDS.has(tok.token)) {
           state.stanzaCrossedBlankLine = false;
           state.expectValue = 'consume';
           continue;
         }
-        if (!tok.quoted && tok.token === 'default') {
+        if (tok.token === 'default') {
           continue;
         }
         resetAll();
         continue;
       }
-      if (!tok.quoted && tok.token === 'machine' && wasBoundary) {
+      if (tok.token === 'machine' && wasBoundary) {
         state.inStanza = true;
         state.stanzaEndsAtEol = !wasLineOrColon;
         state.expectValue = 'consume';
-      } else if (!tok.quoted && tok.token === 'default' && wasLineStart) {
+      } else if (tok.token === 'default' && wasLineStart) {
         state.pendingDefault = true;
-      } else if (!tok.quoted && (tok.token === 'login' || tok.token === 'account') && wasLineStart) {
+      } else if ((tok.token === 'login' || tok.token === 'account') && wasLineStart) {
         state.pendingEntryKeyword = true;
-      } else if (!tok.quoted && tok.token === 'password' && wasLineStart) {
+      } else if (tok.token === 'password' && wasLineStart) {
         const valueStartCol = skipHorizWhitespace(lineStr, col);
-        if (valueStartCol > col && valueStartCol < lineStr.length) {
+        if ((tok.quoted || valueStartCol > col) && valueStartCol < lineStr.length) {
           const val = scanNetrcValueToken(lineStr, valueStartCol);
           if (isStandalonePasswordSuffixValid(lineStr, val.end, false, val.quoted)) {
             redactions.push([baseAbs + valueStartCol, baseAbs + val.end]);

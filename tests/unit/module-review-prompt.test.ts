@@ -1192,6 +1192,104 @@ describe('offline review-input document and packet rendering (#3861)', () => {
     expect(r2PacketDoc).toContain('Example (`machine issue3.invalid login alice password [REDACTED]`).');
     expect(r2PacketDoc).toContain('Example ("`machine pr3.invalid login alice password [REDACTED]`").');
 
+    // #295 / PRRT_kwDORrcbFc6_Y9ZL: quoted and backslash-escaped .netrc keyword tokens.
+    const quotedCodexOut = redactReviewInputText('machine example.org login alice "password" "credential-sentinel-123"');
+    expect(quotedCodexOut).not.toContain('credential-sentinel-123');
+    expect(quotedCodexOut).toBe('machine example.org login alice "password" [REDACTED]');
+
+    const adjCloseOut = redactReviewInputText('machine example.org login alice "password""credential-sentinel-123"');
+    expect(adjCloseOut).not.toContain('credential-sentinel-123');
+    expect(adjCloseOut).toBe('machine example.org login alice "password"[REDACTED]');
+
+    const adjUnquotedOut = redactReviewInputText('machine example.org login alice "password"credential-sentinel-123');
+    expect(adjUnquotedOut).not.toContain('credential-sentinel-123');
+    expect(adjUnquotedOut).toBe('machine example.org login alice "password"[REDACTED]');
+
+    const multiBlankAdjOut = redactReviewInputText('machine example.org\nlogin alice\n\n"password""credential-sentinel-123"');
+    expect(multiBlankAdjOut).not.toContain('credential-sentinel-123');
+    expect(multiBlankAdjOut).toBe('machine example.org\nlogin alice\n\n"password"[REDACTED]');
+
+    const multiSeqAdjOut = redactReviewInputText('machine example.org\nlogin alice\n\n"password""sec-sentinel""login"bob');
+    expect(multiSeqAdjOut).not.toContain('sec-sentinel');
+    expect(multiSeqAdjOut).toBe('machine example.org\nlogin alice\n\n"password"[REDACTED]"login"bob');
+
+    const quotedEscapedPairs: Array<[string, string, string]> = [
+      ['"machine" example.org login alice password secret-q1', '"machine" example.org login alice password [REDACTED]', 'secret-q1'],
+      ['"machine"example.org "login"alice "password"secret-q2', '"machine"example.org "login"alice "password"[REDACTED]', 'secret-q2'],
+      ['"default""password""secret-q3"', '"default""password"[REDACTED]', 'secret-q3'],
+      ['ma\\chine example.org lo\\gin alice pass\\word secret-q4', 'ma\\chine example.org lo\\gin alice pass\\word [REDACTED]', 'secret-q4'],
+      ['machine example.org login alice "pass\\word" secret-q5', 'machine example.org login alice "pass\\word" [REDACTED]', 'secret-q5'],
+      ['machine example.org "user" alice "password"\n  secret-q6', 'machine example.org "user" alice "password"\n  [REDACTED]', 'secret-q6'],
+      ['default "#comment"\npassword secret-c1', 'default "#comment"\npassword [REDACTED]', 'secret-c1'],
+      ['machine example.org\nlogin alice\n"#comment" stay\npassword secret-c2', 'machine example.org\nlogin alice\n"#comment" stay\npassword [REDACTED]', 'secret-c2'],
+      ['machine example.org\nlogin alice\n\\#comment stay\npassword secret-c3', 'machine example.org\nlogin alice\n\\#comment stay\npassword [REDACTED]', 'secret-c3'],
+    ];
+    for (const [raw, expected, secret] of quotedEscapedPairs) {
+      const unfenced = redactReviewInputText(raw);
+      expect(unfenced).not.toContain(secret);
+      expect(unfenced).toBe(expected);
+
+      const fenced = redactReviewInputText(`\`\`\`netrc\n${raw}\n\`\`\``);
+      expect(fenced).not.toContain(secret);
+      expect(fenced).toBe(`\`\`\`netrc\n${expected}\n\`\`\``);
+
+      if (!raw.includes('\n')) {
+        const inlineCode = redactReviewInputText(`See \`${raw}\` here.`);
+        expect(inlineCode).not.toContain(secret);
+        expect(inlineCode).toBe(`See \`${expected}\` here.`);
+      }
+    }
+
+    // Prose and single-quoted keyword non-redaction negatives.
+    expect(redactReviewInputText('Set your "password" to reset it.')).toBe('Set your "password" to reset it.');
+    expect(redactReviewInputText('"password" field is required')).toBe('"password" field is required');
+    expect(redactReviewInputText('The "machine" "password" check fails.')).toBe('The "machine" "password" check fails.');
+    expect(redactReviewInputText("'password' stay-literal-single-quote")).toBe("'password' stay-literal-single-quote");
+    expect(redactReviewInputText('Example ("`machine example.invalid login alice password SAMPLE`").')).toBe(
+      'Example ("`machine example.invalid login alice password [REDACTED]`").',
+    );
+    expect(redactReviewInputText('foo\\(`machine example.invalid login alice password SAMPLE`\\)')).toBe(
+      'foo\\(`machine example.invalid login alice password [REDACTED]`\\)',
+    );
+
+    const quotedPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Quoted netrc check',
+          body: [
+            '## Goal',
+            'Example: `machine example.org login alice "password" "credential-sentinel-issue"`',
+            'Set your "password" safely.',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '```netrc',
+          'ma\\chine example.org',
+          'lo\\gin alice',
+          'pass\\word credential-sentinel-pr',
+          '```',
+          '"password" field is required',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    expect(quotedPacketDoc).not.toContain('credential-sentinel-issue');
+    expect(quotedPacketDoc).not.toContain('credential-sentinel-pr');
+    expect(quotedPacketDoc).toContain('Example: `machine example.org login alice "password" [REDACTED]`');
+    expect(quotedPacketDoc).toContain('Set your "password" safely.');
+    expect(quotedPacketDoc).toContain('pass\\word [REDACTED]');
+    expect(quotedPacketDoc).toContain('"password" field is required');
+
     // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
     const tTilde0 = performance.now();
     expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));
