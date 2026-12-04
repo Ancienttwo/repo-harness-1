@@ -556,6 +556,158 @@ describe('single affected verification and daily fallback', () => {
     expect(await selectAffectedTests(['src/core/deleted.ts'], new Map([...sources, ['src/core/deleted.ts', 'export const feature=1'], ['src/effects/feature.ts', "// old imported edge kept for this diff\nimport { feature } from '../core/deleted';"]]), [])).toEqual(['tests/cli/consumer.test.ts', 'tests/unit/feature.test.ts']);
   });
 
+  test('CLI router scopes resolved command tests to their command module while router edits select every CLI test', async () => {
+    const sources = new Map([
+      ['src/core/cli-name.ts', "export const CLI_NAME = 'rh';\n"],
+      ['src/effects/installer/apply.ts', 'export function applyInstall() { return 1; }\n'],
+      ['src/effects/board/merge.ts', 'export function mergeBoard() { return 1; }\n'],
+      ['src/effects/board/dispatch.ts', 'export function dispatchBoard() { return 1; }\n'],
+      ['src/effects/board/watch.ts', "export function startWatch(opts: { cli: string[] }) { return [...opts.cli, 'board', 'dispatch']; }\n"],
+      ['src/effects/doctor-check.ts', 'export function doctorCheck() { return 1; }\n'],
+      ['src/cli/commands/board.ts', [
+        "import { Command } from 'commander';",
+        "import { fileURLToPath } from 'node:url';",
+        "import { mergeBoard } from '../../effects/board/merge';",
+        "import { dispatchBoard } from '../../effects/board/dispatch';",
+        "import { startWatch } from '../../effects/board/watch';",
+        "const CLI_ENTRY = fileURLToPath(new URL('../index.ts', import.meta.url));",
+        'export function buildBoardCommand() {',
+        "  const board = new Command('board').option('--json', 'json');",
+        "  board.command('merge').action(() => mergeBoard());",
+        "  const dispatch = board.command('dispatch').action(() => dispatchBoard());",
+        "  dispatch.command('start').action(() => startWatch({ cli: [process.execPath, CLI_ENTRY] }));",
+        '  return board;',
+        '}',
+      ].join('\n')],
+      ['src/cli/commands/commands.ts', [
+        "import { Command } from 'commander';",
+        "export function buildCommandsCommand(root: Command) { return new Command('commands').action(() => root.commands); }",
+      ].join('\n')],
+      ['src/cli/index.ts', [
+        "import { Command } from 'commander';",
+        "import { CLI_NAME } from '../core/cli-name';",
+        "import { applyInstall } from '../effects/installer/apply';",
+        "import { doctorCheck } from '../effects/doctor-check';",
+        "import { buildBoardCommand } from './commands/board';",
+        "import { buildCommandsCommand } from './commands/commands';",
+        'export const CLI_PORTS = { doctor: { check: () => doctorCheck() } };',
+        'export function buildProgram() {',
+        '  const program = new Command();',
+        '  program.name(CLI_NAME);',
+        "  program.command('install').action(() => applyInstall());",
+        '  program.addCommand(buildBoardCommand());',
+        '  program.addCommand(buildCommandsCommand(program));',
+        '  return program;',
+        '}',
+      ].join('\n')],
+      ['tests/board-merge.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); spawnSync('bun', [CLI, 'board', '--json', 'merge']);"],
+      ['tests/board-dispatch.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); spawnSync('bun', [CLI, 'board', 'dispatch']);"],
+      ['tests/install.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); spawnSync('bun', [CLI, 'install', '--target', 'codex']);"],
+      ['tests/commands.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); spawnSync('bun', [CLI, 'commands']);"],
+      ['tests/doctor-port.test.ts', "import { CLI_PORTS } from '../src/cli/index'; CLI_PORTS.doctor.check();"],
+      ['tests/unresolved-dynamic.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); const cmd = process.env.CMD!; spawnSync('bun', [CLI, cmd]);"],
+      ['tests/unresolved-empty.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); spawnSync('bun', [CLI]);"],
+      ['tests/unresolved-subcommand.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); const sub = process.env.SUB!; spawnSync('bun', [CLI, 'board', sub]);"],
+    ]);
+    const allCliTests = [
+      'tests/board-dispatch.test.ts',
+      'tests/board-merge.test.ts',
+      'tests/commands.test.ts',
+      'tests/doctor-port.test.ts',
+      'tests/install.test.ts',
+      'tests/unresolved-dynamic.test.ts',
+      'tests/unresolved-empty.test.ts',
+      'tests/unresolved-subcommand.test.ts',
+    ];
+    // Changing board/merge selects board-merge and fail-closed consumers, not install, board-dispatch, or doctor-port.
+    expect(await selectAffectedTests(['src/effects/board/merge.ts'], sources, [])).toEqual([
+      'tests/board-merge.test.ts',
+      'tests/commands.test.ts',
+      'tests/unresolved-dynamic.test.ts',
+      'tests/unresolved-empty.test.ts',
+      'tests/unresolved-subcommand.test.ts',
+    ]);
+    // Changing board/dispatch stays scoped to dispatch and does not bleed into board-merge via board.ts self-delegation.
+    expect(await selectAffectedTests(['src/effects/board/dispatch.ts'], sources, [])).toEqual([
+      'tests/board-dispatch.test.ts',
+      'tests/commands.test.ts',
+      'tests/unresolved-dynamic.test.ts',
+      'tests/unresolved-empty.test.ts',
+      'tests/unresolved-subcommand.test.ts',
+    ]);
+    // Changing installer/apply selects install and top-level fail-closed consumers, not board tests.
+    expect(await selectAffectedTests(['src/effects/installer/apply.ts'], sources, [])).toEqual([
+      'tests/commands.test.ts',
+      'tests/install.test.ts',
+      'tests/unresolved-dynamic.test.ts',
+      'tests/unresolved-empty.test.ts',
+    ]);
+    // Changing an exported port only hits its port consumer plus fail-closed consumers.
+    expect(await selectAffectedTests(['src/effects/doctor-check.ts'], sources, [])).toEqual([
+      'tests/commands.test.ts',
+      'tests/doctor-port.test.ts',
+      'tests/unresolved-dynamic.test.ts',
+      'tests/unresolved-empty.test.ts',
+    ]);
+    // Negative: changing src/cli/index.ts itself or its shared preamble still selects every CLI test.
+    expect(await selectAffectedTests(['src/cli/index.ts'], sources, [])).toEqual(allCliTests);
+    expect(await selectAffectedTests(['src/core/cli-name.ts'], sources, [])).toEqual(allCliTests);
+  });
+
+  test('CLI cross-file helpers, reassigned commands, and intermediate directory walks preserve fail-closed boundaries', async () => {
+    const sources = new Map([
+      ['src/effects/board/merge.ts', 'export function mergeBoard() { return 1; }\n'],
+      ['src/effects/installer/apply.ts', 'export function applyInstall() { return 1; }\n'],
+      ['src/effects/state/walker.ts', [
+        "import { existsSync, realpathSync } from 'node:fs';",
+        "import { dirname, join } from 'node:path';",
+        'export function findPkg() {',
+        '  let directory = realpathSync(import.meta.dir);',
+        '  while (true) {',
+        "    if (existsSync(join(directory, 'package.json'))) return join(directory, 'scripts/lib.sh');",
+        '    const parent = dirname(directory);',
+        '    if (parent === directory) return null;',
+        '    directory = parent;',
+        '  }',
+        '}',
+      ].join('\n')],
+      ['src/cli/index.ts', [
+        "import { Command } from 'commander';",
+        "import { mergeBoard } from '../effects/board/merge';",
+        "import { applyInstall } from '../effects/installer/apply';",
+        'export function buildProgram() {',
+        '  const program = new Command();',
+        "  program.command('merge').action(() => mergeBoard());",
+        "  program.command('install').action(() => applyInstall());",
+        '  return program;',
+        '}',
+      ].join('\n')],
+      ['tests/helpers/run-cli.ts', [
+        "import { buildProgram } from '../../src/cli/index';",
+        "export function runCliHelper(args: string[]) { return buildProgram().parseAsync(['bun', 'rh', ...args]); }",
+      ].join('\n')],
+      ['tests/helper-merge.test.ts', "import { runCliHelper } from './helpers/run-cli'; runCliHelper(['merge']);"],
+      ['tests/helper-unresolved.test.ts', "import { runCliHelper } from './helpers/run-cli'; runCliHelper(process.argv.slice(2));"],
+      ['tests/reassigned-cmd.test.ts', "const CLI = join(ROOT, 'src/cli/index.ts'); let cmd = 'install'; cmd = process.env.CMD!; spawnSync('bun', [CLI, cmd]);"],
+      ['tests/walker.test.ts', "import { findPkg } from '../src/effects/state/walker'; findPkg();"],
+    ]);
+    // Cross-file helper resolves statically to merge; reassigned command and dynamic helper call fail closed; walker's dirname loop does not pull in sibling src/effects files.
+    expect(await selectAffectedTests(['src/effects/board/merge.ts'], sources, [])).toEqual([
+      'tests/helper-merge.test.ts',
+      'tests/helper-unresolved.test.ts',
+      'tests/reassigned-cmd.test.ts',
+    ]);
+    expect(await selectAffectedTests(['src/effects/installer/apply.ts'], sources, [])).toEqual([
+      'tests/helper-unresolved.test.ts',
+      'tests/reassigned-cmd.test.ts',
+    ]);
+    expect(await selectAffectedTests(['src/cli/index.ts'], sources, [])).toEqual([
+      'tests/helper-merge.test.ts',
+      'tests/helper-unresolved.test.ts',
+      'tests/reassigned-cmd.test.ts',
+    ]);
+  });
+
   test('private pstack files select their real isolated test owner without granting a prefix exemption', async () => {
     const owner = 'tests/pstack-offline-experiment.test.ts';
     const prefix = 'experiments/private/pstack-watch-pr/';
