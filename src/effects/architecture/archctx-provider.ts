@@ -471,6 +471,7 @@ export interface ArchitectureProjectionRequestOptions {
   requestId?: string;
   adoptionPlanId?: string;
   expectedWorktreeDigest?: string;
+  targets?: ProjectionRequestV1['targets'];
 }
 
 /** One immutable input identity for the whole call, including observed acceptance. */
@@ -479,7 +480,7 @@ export function architectureProjectionRequest(mode: ProjectionMode, repoRoot: st
   if (options.expectedWorktreeDigest !== undefined && options.expectedWorktreeDigest !== expected.worktreeDigest) throw new ArchctxClientError({ code: 'RH_ARCHCTX_PLAN_MISMATCH', action: 'rebuild-plan', message: 'worktree differs from the reviewed plan; run rh arch projection plan --json' });
   const body: Omit<ProjectionRequestV1, 'requestId'> = {
     schemaVersion: PROJECTION_REQUEST_SCHEMA_VERSION,
-    profile: 'repo-harness/v1', mode, targets: ['architecture-docs'],
+    profile: 'repo-harness/v1', mode, targets: options.targets ?? ['architecture-docs'],
     changedPaths: [...new Set(options.changedPaths ?? [])].sort(), expected,
     ...(mode === 'adopt' ? { adoptionPlanId: options.adoptionPlanId } : {}),
     ...(mode === 'apply' || mode === 'adopt' ? { acceptObservedMajorChange: true as const } : {}),
@@ -1320,6 +1321,8 @@ export interface CodeGraphDestinationProbe {
 
 export type BootstrapWorktreeCodeGraphOptions = ArchctxProviderOptions & {
   readonly destinationProbe?: Omit<CodeGraphDestinationProbe, 'env' | 'pinDefaultDir'>;
+  /** Keep the primary checkout `.codegraph` index completely read-only (no `index seed` refresh on primary). */
+  readonly skipPrimaryRefresh?: boolean;
 };
 
 function isWslRuntime(probe: CodeGraphDestinationProbe): boolean {
@@ -1625,8 +1628,8 @@ export function bootstrapWorktreeCodeGraph(primaryRoot: string, worktreeRoot: st
   assertSafeCodeGraphDestination(worktreeRoot, { ...destinationProbe, pinDefaultDir: true });
 
   if (runtimePlatform !== 'win32' && effectiveCodeGraphDirName(worktreeRoot, destinationProbe) === CODEGRAPH_DEFAULT_DIR) {
-    // Only refresh primary when it already has a private CodeGraph index; never init primary.
-    if (hasPrivateCodeGraphIndex(join(primaryRoot, '.codegraph'))) {
+    // Only refresh primary when permitted and it already has a private CodeGraph index; never init primary.
+    if (options.skipPrimaryRefresh !== true && hasPrivateCodeGraphIndex(join(primaryRoot, '.codegraph'))) {
       try {
         runArchctxIndexSeed(primaryRoot, policy.requiredVersion, policy.timeoutMs, { ...options, env, policy });
       } catch (error) {
@@ -1755,11 +1758,17 @@ export function syncPackageLocalCodeGraph(
  * package-local archctx declares. It never uses a global binary or a download.
  */
 export function indexPackageLocalCodeGraph(checkoutRoot: string, options: ArchctxProviderOptions = {}): void {
-  const policy = options.policy ?? loadArchitectureProjectionPolicy(options.env);
+  const callerEnv = options.env ?? process.env;
+  assertSafeArchctxRepoRoot(checkoutRoot, callerEnv, 'CodeGraph init');
+  assertSafeCodeGraphDestination(checkoutRoot, { env: callerEnv, pinDefaultDir: true });
+  if (lstatSync(join(checkoutRoot, CODEGRAPH_DEFAULT_DIR, 'codegraph.db'), { throwIfNoEntry: false })) {
+    throw unsafeCodeGraphDestination('CodeGraph destination .codegraph already contains codegraph.db. Inspect .codegraph before running codegraph init.');
+  }
+  const policy = options.policy ?? loadArchitectureProjectionPolicy(callerEnv);
   if (policy.provider === 'disabled') throw new Error('architecture projection provider is disabled');
   const binaryPath = resolvePackageLocalCodeGraph(resolvePackageLocalArchctx(options.consumerRoot, policy.requiredVersion));
   const env: NodeJS.ProcessEnv = {
-    ...withoutEnvKeys(options.env ?? process.env, [
+    ...withoutEnvKeys(callerEnv, [
       ...CODEGRAPH_SEED_STRIPPED_ENV_KEYS,
       'CODEGRAPH_NO_DOWNLOAD',
       'CODEGRAPH_TELEMETRY',
