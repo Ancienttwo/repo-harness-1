@@ -228,6 +228,11 @@ export function readReviewI3Paths(document: DecodedWorkflowPolicy): ReviewI3Path
   return { status: 'present', paths: value };
 }
 
+/** Hits of repository-relative paths on the invariant I1 (credentials) and I2 (deletion) High-list signals. */
+export function pathInvariantHits(paths: readonly string[]): PathHighHitV1[] {
+  return pathHits(INVARIANT_SIGNALS, paths).map(hit => ({ signal: hit.id, path: hit.path }));
+}
+
 /**
  * Hits of repository-relative paths that take a second review row: the I1/I2 High-list signals, the path-visible change hazards
  * (`.github/**`, except the `cleared` paths) and the I3 globs (id `i3`).

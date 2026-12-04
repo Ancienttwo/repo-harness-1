@@ -6,18 +6,22 @@ import {
   acceptance,
   carriedPassContext,
   clearedHazardPaths,
+  confinedCarriedPasses,
   draftFastCheck,
   effectiveTier,
   gatekeeperReview,
-  mediumCarriedPasses,
+  isRound3FixCheckConfined,
   requiredCheck,
+  resolveCarriedPassesForRule,
   reviewFail,
   reviewRecords,
   reviewRule,
+  round3FixCheckContext,
   secondReview,
   tierOf,
   writerAttribution,
   type BoardTier,
+  type FixDeltaInputV1,
 } from './review-rules';
 import {
   issueClaim,
@@ -93,6 +97,16 @@ function projectBoardItems(
     .sort((left, right) => left.number - right.number);
 }
 
+/** True when any linked issue on this board PR carries the `touches:credentials` label. */
+function linksTouchCredentials(
+  links: { readonly closes: readonly number[]; readonly refs: readonly number[] },
+  subIssues: readonly Pick<BoardSubIssueReadV1, 'number' | 'labels'>[],
+): boolean {
+  return subIssues.some(
+    issue => (links.closes.includes(issue.number) || links.refs.includes(issue.number)) && issue.labels.includes(CREDENTIALS_LABEL),
+  );
+}
+
 /** Required auto-pilot owner-park categories from complete file/rename evidence; `complete: false` blocks merge independent of category releases. */
 export function prAutopilotParkRequirements(
   read: Pick<BoardPullRequestReadV1, 'files'>,
@@ -101,10 +115,7 @@ export function prAutopilotParkRequirements(
   renameSources: readonly string[] | null | undefined,
 ): { readonly complete: boolean; readonly parks: readonly BoardMergeHoldParkV1[] } {
   if (read.files === null || renameSources == null) return { complete: false, parks: [] };
-  const touchesCredentials = subIssues.some(
-    issue => (links.closes.includes(issue.number) || links.refs.includes(issue.number)) && issue.labels.includes(CREDENTIALS_LABEL),
-  );
-  return { complete: true, parks: autopilotParkRequirements([...read.files, ...renameSources], touchesCredentials) };
+  return { complete: true, parks: autopilotParkRequirements([...read.files, ...renameSources], linksTouchCredentials(links, subIssues)) };
 }
 
 function projectBoardPullRequest(
@@ -120,16 +131,30 @@ function projectBoardPullRequest(
   const check = requiredCheck(read, required);
   const tier = effectiveTier(read, closes, refs, input.parent, tiers, input.review_evidence);
   const rule = reviewRule(read, tier, autopilot);
-  const second = secondReview(read, tier, autopilot);
-  const fixDeltaFiles = input.review_evidence.pull_requests.get(read.number)?.fix_delta_files;
-  const carrySubject = carriedPassContext(read).subject_sha;
-  const mediumCarried = rule === 'medium' ? mediumCarriedPasses(read, fixDeltaFiles) : [];
-  const carriedFixConfined = read.state === 'open' && rule === 'medium' && carrySubject !== null
-    ? mediumCarried.length > 0
+  const prEvidence = input.review_evidence.pull_requests.get(read.number);
+  const cleared = [...clearedHazardPaths(read, input.review_evidence)];
+  const fixDelta: FixDeltaInputV1 = prEvidence?.fix_delta_hops ?? prEvidence?.fix_delta_files;
+  const touchesCredentials = linksTouchCredentials(links, input.parent.sub_issues);
+  const carryOptions = { touches_credentials: touchesCredentials };
+  const carryCtx = carriedPassContext(read);
+  const carried = resolveCarriedPassesForRule(read, rule, fixDelta, carryOptions);
+  const second = secondReview(read, tier, autopilot, fixDelta, carryOptions);
+  const carriedFixConfined = read.state === 'open'
+    && carryCtx.hops.length > 0
+    && (rule === 'medium' || rule === 'dual' || rule === 'high')
+    ? confinedCarriedPasses(read, fixDelta, {
+      ...carryOptions,
+      forbidI1I2: rule === 'dual',
+      differentFamilyOnly: rule === 'medium',
+    }).length > 0
+    : undefined;
+  const r3Ctx = round3FixCheckContext(read);
+  const round3FixConfined = read.state === 'open' && rule !== 'none' && r3Ctx !== null
+    ? isRound3FixCheckConfined(read, fixDelta, { ...carryOptions, forbidI1I2: rule === 'dual' })
     : undefined;
   const prComments = input.hold_comments?.get(read.number) ?? read.comments;
   const notes = autopilot === undefined || read.state !== 'open' ? null : prMergeNotes(read.body);
-  const renameSources = input.review_evidence.pull_requests.get(read.number)?.rename_sources;
+  const renameSources = prEvidence?.rename_sources;
   const parkCheck = notes === null ? null : prAutopilotParkRequirements(read, links, input.parent.sub_issues, renameSources);
   const requiredPark = parkCheck === null ? null
     : !parkCheck.complete
@@ -151,11 +176,11 @@ function projectBoardPullRequest(
     closes: Object.freeze(closes),
     refs: Object.freeze(refs),
     files: read.files,
-    cleared_hazard_paths: Object.freeze([...clearedHazardPaths(read, input.review_evidence)]),
+    cleared_hazard_paths: Object.freeze(cleared),
     required_check: check,
     ...(read.state === 'open' && read.is_draft ? { draft_fast_check: draftFastCheck(read) } : {}),
     // An issue outside this board has no observed tier, so it withholds the Low path; so does any non-Low linked issue.
-    acceptance: acceptance(read, check, [tier], rule, notes?.verification, fixDeltaFiles),
+    acceptance: acceptance(read, check, [tier], rule, notes?.verification, fixDelta, carryOptions),
     review_fail: reviewFail(read),
     review_records: reviewRecords(read),
     open_questions: openQuestions(read.comments),
@@ -163,8 +188,9 @@ function projectBoardPullRequest(
     merge_readiness_observed_at: readiness?.observed_at ?? null,
     tier,
     second_review: second,
-    gatekeeper_review: gatekeeperReview(read, rule === 'high' || (rule === 'medium' && mediumCarried.length > 0)),
+    gatekeeper_review: gatekeeperReview(read, carried),
     ...(carriedFixConfined === undefined ? {} : { carried_fix_confined: carriedFixConfined }),
+    ...(round3FixConfined === undefined ? {} : { round3_fix_confined: round3FixConfined }),
     ...writerAttribution(read, closes, refs, input.parent),
     merge_hold: readMergeHold(prComments, false, read.head_sha),
     ...(notes === null ? {} : { autopilot_merge: Object.freeze({ required_park: requiredPark, rollback: notes.rollback }) }),

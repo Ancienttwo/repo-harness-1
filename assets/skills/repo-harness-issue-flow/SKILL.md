@@ -168,13 +168,19 @@ map ─▶ split ─▶ gap review ─▶ publish ─▶ dispatch ─▶ worker 
   provisional; confirm the evidence before the merge (`references/acceptor.md` §1). The rolling projection PR
   (`archctx/projection`) merges on green CI; its merge is its acceptance.
 - Review rounds. A review grades only the lines that the PR changes and
-  has at most two rounds. Round 2 is a fix check under `references/acceptor.md` §2.2.
-  A round-1 `PASS` row carries forward while the fix stays inside the
-  failing reviewer's files. A fix outside those files takes a delta check.
+  has at most three rounds (round 3 only as one same-branch focused fix check
+  after a round-2 blocking finding). Round 2 and round 3 are fix checks under
+  `references/acceptor.md` §2.2. An earlier-round `PASS` row carries forward
+  while each hop delta stays observed and inside the failing reviewer's P0/P1
+  finding files plus `tests/` (never past round 3; under auto-pilot High, only
+  when touching no I1/I2 path). A fix outside those files takes a delta check.
   Apply the finding bar in `references/acceptor.md` §3.
-  The orchestrator merges on round 2 when only P2 or P3 findings remain. A blocking finding after round 2
-  ends the loop: the orchestrator narrows the PR, or closes it and
-  dispatches the bundle again. P2 and P3 findings stay in the review
+  The orchestrator merges on round 2 (or after a passing round-3 fix check) when
+  only P2 or P3 findings remain. After a round-2 blocking finding, order one
+  focused fix check (`Round: 3`, `Reading: fix check`) by the failing reviewer
+  only; close and redispatch when round 3 fails, the fix leaves the failing
+  reviewer's P0/P1 finding files plus `tests/` (or `fix_delta_files === null`),
+  or `orchestrator` + `advisor` log a joint scope-wrong decision. P2 and P3 findings stay in the review
   record; only a P0 or P1 defect or an owner-named item opens an issue. A
   new P0 finding, or a new P1 finding on I1 or I2, goes to the owner as a
   notice. Details: `references/acceptor.md` §2.2. For issue-flow review
@@ -275,9 +281,13 @@ map ─▶ split ─▶ gap review ─▶ publish ─▶ dispatch ─▶ worker 
   directly to skip that bar. Under that bar, every PR requires `Required / CI`,
   zero unresolved human review threads, answered review-bot comments, and a
   rollback line; Medium PRs keep one claimed `different-family` `PASS` row plus
-  round-1 carry across fix or conflict delta checks, while High and
-  unknown-tier PRs require two distinct claimed current-head `PASS` rows
-  including at least one `different-family` row, with no round-1 carry. Low PRs keep the verified accept-seat skip
+  confined carry across fix or conflict delta checks, while High and
+  unknown-tier PRs require two distinct claimed `PASS` rows including at
+  least one `different-family` row, allowing confined carry on R1->R2 and
+  R2->R3 only when every hop's `fix_delta_files` is observed, strictly inside
+  the failing reviewer's P0/P1 finding files plus `tests/`, and touches no
+  I1/I2 path (any delta touching an I1/I2 path requires both seats on the
+  current head). Low PRs keep the verified accept-seat skip
   (`Required / CI`, executed verification commands in the PR body, and a
   rollback line). While auto-pilot is on, keep `rh seats council` at zero
   members by default, start with one cross-family member when needed, and

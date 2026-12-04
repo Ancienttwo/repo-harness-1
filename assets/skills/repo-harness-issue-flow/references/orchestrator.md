@@ -476,7 +476,7 @@ module is in the title so that a list view shows the write scopes.
   (or `review` without `--pr`) when that tab is absent or full; `council`
   packs up to 3 panes in `council` before opening `council 2`. Close each
   PASS review pane immediately after its receipt publishes; keep only a FAIL
-  `gatekeeper` pane when needed for a round-2 fix check. When calling
+  seat pane when needed for a round-2 or round-3 fix check. When calling
   `herdr-app do pane.split` directly, resolve an explicit `--pane <id>` with
   `herdr-app ls` first; never combine `pane.focus` with an untargeted
   `pane.split` (an untargeted split can land in another Herdr space). Never
@@ -520,7 +520,7 @@ route line names the fallback seat, and `rh seats launch gatekeeper
 Never start a seat with an argv that `rh seats argv` did not print, and
 never outside a Herdr.app tab.
 `rh board dispatch --parent <n> --space <id>` applies this step to every ready issue of the plan: it reads the `route:<class>` label of each issue (and `touches:credentials`), starts the worktree, posts the claim and opens the worker tab. `--dry-run` prints the decisions only. An issue without one `route:<class>` label is reported and not dispatched.
-`rh board review --parent <n> --space <id>` starts the `gatekeeper` (`Sol`) and/or `reviewer` (`Opus`) seats for ready pull requests with green `Required / CI` and for non-stacked, unheld Medium/High draft pull requests targeting the default branch (`main`) whose current head passes the four fast CI checks (`Select test coverage`, `State boundaries`, `Typecheck`, `LedgerEnforcement`). Ready-first PRs in downstream repositories lacking those four fast checks and `ready_for_review` handling, and non-stacked PRs targeting non-default maintenance/release branches (`base_ref !== default_branch`, which `reviewGateSkip` classifies as stacked drafts), require green `Required / CI` on a ready PR. Stacked consumer draft PRs stay skipped as `draft` until their producer merges. For a High PR with no start marker for its head, `gatekeeper` and `reviewer` start in parallel on the same head; each carries its own `Seat: gatekeeper | reviewer` marker, so one missed seat retries without restarting the other. In round 2, only the seat that raised a blocking finding restarts (and the passing seat runs a delta check only when the fix leaves the failing reviewer's files; `acceptor.md` §2.2). A Medium PR prefers `gatekeeper` (`Sol`) whenever `gatekeeperFamily !== writer_family` (covering `Opus`, `Neon`, and Flash writers) and selects `reviewer` (`Opus`) when `writer_family === 'openai'` (or when `gatekeeper` cannot launch and `reviewer` differs from `writer_family`). An unknown writer family (no claim `Model:` line, an unmatched model, or linked issues that disagree) skips as `writer_family_unknown`; start one different-family reviewer seat by hand and record its `Model relation:`. `--pr <n>` reviews that pull request only. A pull request that links a plan-held issue skips as `plan_hold`. `--dry-run` prints the decisions only.
+`rh board review --parent <n> --space <id>` starts the `gatekeeper` (`Sol`) and/or `reviewer` (`Opus`) seats for ready pull requests with green `Required / CI` and for non-stacked, unheld Medium/High draft pull requests targeting the default branch (`main`) whose current head passes the four fast CI checks (`Select test coverage`, `State boundaries`, `Typecheck`, `LedgerEnforcement`). Ready-first PRs in downstream repositories lacking those four fast checks and `ready_for_review` handling, and non-stacked PRs targeting non-default maintenance/release branches (`base_ref !== default_branch`, which `reviewGateSkip` classifies as stacked drafts), require green `Required / CI` on a ready PR. Stacked consumer draft PRs stay skipped as `draft` until their producer merges. For a High PR with no start marker for its head, `gatekeeper` and `reviewer` start in parallel on the same head; each carries its own `Seat: gatekeeper | reviewer` marker, so one missed seat retries without restarting the other. In round 2 or a confined round-3 fix check (`Round: 3`, `Reading: fix check`), only the seat that raised a blocking finding restarts (and the passing seat runs a delta check only when the fix leaves the failing reviewer's P0/P1 finding files plus `tests/` or touches an I1/I2 path under auto-pilot High; `acceptor.md` §2.2; `review_round_cap` stops round 4). A Medium PR prefers `gatekeeper` (`Sol`) whenever `gatekeeperFamily !== writer_family` (covering `Opus`, `Neon`, and Flash writers) and selects `reviewer` (`Opus`) when `writer_family === 'openai'` (or when `gatekeeper` cannot launch and `reviewer` differs from `writer_family`). An unknown writer family (no claim `Model:` line, an unmatched model, or linked issues that disagree) skips as `writer_family_unknown`; start one different-family reviewer seat by hand and record its `Model relation:`. `--pr <n>` reviews that pull request only. A pull request that links a plan-held issue skips as `plan_hold`. `--dry-run` prints the decisions only.
 Apply the `explorer` line through the sub-agent call when Claude is reserved (`routing.low_quota_explorer`, default `haiku` high).
 
 Claude saving mode applies when weekly remaining quota is below
@@ -620,7 +620,7 @@ host's PR events or check when the worker reports.
   returns `FAIL` on a Medium or High draft PR, mark the PR ready
   (`gh pr ready <pr>`) on the Round-1 fix head so full `Required / CI` runs
   **before** Round 2 starts (covering any full-CI affected-test issues alongside
-  Round 1 fixes inside the 2-round cap without spending Round 2 on a draft).
+  Round 1 fixes inside the review round cap without spending Round 2 on a draft).
   Stacked consumer draft PRs keep their existing draft rule until their
   producer merges (wait for producer merge and base retarget to `main` before
   review or `gh pr ready`). Act on the worker's `ready for review` notice
@@ -702,7 +702,7 @@ host's PR events or check when the worker reports.
   It publishes PASS receipts and reports held FAIL receipts and collection
   errors. Close each PASS review pane immediately after its receipt
   publishes (`herdr-app do pane.close --pane <id>`, or `hc kill` and
-  `hc rm`); keep only a FAIL `gatekeeper` pane when needed for a round-2
+  `hc rm`); keep only a FAIL seat pane when needed for a round-2 or round-3
   fix check. Attention rule A19 is the fallback. It names a seat that is
   done or idle for more than 10 min without a later record for that seat.
   Inspect the receipt and use `rh review collect` when it is ready to
@@ -1084,12 +1084,14 @@ non-blocking parking rules.
   `publication.acceptance_merge` is `on`, `rh board merge` enforces:
   - Medium PRs keep the ordinary Medium rule (`acceptor.md` §2.2): one
     claimed `PASS` acceptance row recorded `Model relation: different-family`
-    (including a carried round-1 `PASS` on a fix head), with a delta check
-    only on a fix or conflict head and no `FAIL` row.
+    (including confined carry on a fix head), with a delta check only on a
+    fix or conflict head and no `FAIL` row.
   - High and unknown-tier PRs require two distinct claimed `PASS` acceptance
-    rows on the current head, including at least one
-    `Model relation: different-family` row. Round-1 carry does not satisfy
-    auto-pilot dual sign-off for High or unknown tiers.
+    rows, including at least one `Model relation: different-family` row.
+    Auto-pilot allows confined carry on R1->R2 and R2->R3 only when every
+    hop's `fix_delta_files` is observed, strictly inside the failing
+    reviewer's P0/P1 finding files plus `tests/`, and touches no I1/I2 path;
+    any delta touching an I1/I2 path requires both seats on the current head.
   - Low PRs keep the verified accept-seat skip when `low_tier_skip` is on
     (default): `Required / CI` passed on the head and the PR body records
     executed verification commands with passing outcomes, with no

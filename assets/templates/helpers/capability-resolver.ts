@@ -1082,12 +1082,17 @@ export interface CodegraphSetupStep {
   readonly stderr?: string;
 }
 
-/** The CodeGraph rows of `doctor`, the `init` index step and the global MCP configuration of the runtime setup. */
+export type CodegraphSyncResult =
+  | { readonly status: 'ready' }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+/** The CodeGraph rows of `doctor`, the `init` index step, worktree sync, and the global MCP configuration of the runtime setup. */
 export interface CodegraphPort {
   readonly contractVersion: ArchitectureContractVersion;
   checks(cwd: string): readonly ArchitectureDoctorCheck[];
   indexSteps(ctx: { repoRoot: string; sync: boolean; env: NodeJS.ProcessEnv | undefined; target: CodegraphHostTarget }): readonly CodegraphSetupStep[];
   configureMcp(cwd: string, target: CodegraphHostTarget, env: NodeJS.ProcessEnv): CodegraphSetupStep;
+  syncWorktreeIndex(worktreeRoot: string, options?: { readonly env?: NodeJS.ProcessEnv; readonly timeoutMs?: number }): CodegraphSyncResult;
 }
 
 export interface ArchitectureSetupStep {

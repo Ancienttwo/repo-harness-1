@@ -150,6 +150,9 @@ export function validateBoardPullRequests(pullRequests: readonly BoardPullReques
     if (pr.carried_fix_confined !== undefined && typeof pr.carried_fix_confined !== 'boolean') {
       throw new Error(`invalid board carried_fix_confined on PR #${pr.number}`);
     }
+    if (pr.round3_fix_confined !== undefined && typeof pr.round3_fix_confined !== 'boolean') {
+      throw new Error(`invalid board round3_fix_confined on PR #${pr.number}`);
+    }
     if (!isReviewRecords(pr.review_records)) throw new Error(`invalid board review_records on PR #${pr.number}`);
     const observedAt: unknown = pr.merge_readiness_observed_at;
     if (pr.merge_readiness === null ? observedAt !== null : typeof observedAt !== 'string' || Number.isNaN(Date.parse(observedAt))) {

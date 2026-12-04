@@ -1,7 +1,15 @@
 import type { Nodes, Paragraph } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { isRecord } from '../evidence/is-record';
-import { isAutopilotParkCategory, type AutopilotParkCategory, type AutopilotParkedItemV1 } from './autopilot';
+import {
+  AUTOPILOT_OWNER_PARK_PATHS,
+  isAutopilotParkCategory,
+  matchedOwnerParkPaths,
+  type AutopilotParkCategory,
+  type AutopilotParkedItemV1,
+} from './autopilot';
+
+export { AUTOPILOT_OWNER_PARK_PATHS };
 import type { BoardPullRequestV1, BoardRequiredCheckV1, BoardV1 } from './board';
 import { commentHoldRefusal, mergeOrderRefusal, prHoldThreads } from './merge-order';
 import { planOrderUnits } from './plan-block';
@@ -396,21 +404,6 @@ export function prMergeNotes(body: string): { readonly rollback: boolean; readon
   }
   return { rollback, verification };
 }
-
-/** Explicit auto-pilot owner-park boundary: strictly I1 credentials, I2 irreversible deletion, and production deployment. */
-export const AUTOPILOT_OWNER_PARK_PATHS = Object.freeze({
-  high_security_uncertain: Object.freeze([
-    'src/core/security/**', 'src/effects/evidence/secret-env.ts', 'src/effects/host-config/gate.ts',
-    'src/cli/installer/uninstall.ts', 'src/effects/operator/worktree-cleanup-removal.ts',
-    'scripts/ship-worktrees.sh', 'scripts/worktree-merge-lib.sh',
-  ]),
-  deployment_request: Object.freeze(['scripts/release-owner-steps.sh', 'deploy/sql/**']),
-} as const);
-
-const matchesOwnerParkPath = (path: string, pattern: string): boolean => (pattern.endsWith('/**')
-  ? path.startsWith(pattern.slice(0, -2)) && path.length > pattern.length - 2 : path === pattern);
-const matchedOwnerParkPaths = (paths: readonly string[], patterns: readonly string[]): string[] =>
-  [...new Set(paths.filter(path => patterns.some(pattern => matchesOwnerParkPath(path, pattern))))];
 
 /** All distinct owner-park categories required by a PR's changed/renamed paths and credential label. */
 export function autopilotParkRequirements(paths: readonly string[] | null, touchesCredentials: boolean): readonly BoardMergeHoldParkV1[] {

@@ -105,8 +105,10 @@ export interface BoardPullRequestV1 {
   readonly second_review: BoardSecondReviewV1;
   /** `gatekeeperReview`: the verdict of the rows of the head that belong to the gatekeeper, which opens the relay of the second review. */
   readonly gatekeeper_review: BoardGatekeeperReviewV1;
-  /** Present on open Medium fix-head candidates with a carried round-1 PASS; true only when fix delta files stay within round-1 blocking finding paths. */
+  /** Present on open fix-head carry candidates (Medium, High, or auto-pilot dual); true only when every hop delta stays within that hop's P0/P1 finding files + tests (and avoids I1/I2 paths under dual). */
   readonly carried_fix_confined?: boolean;
+  /** Present on open Round-3 fix-check candidates (`round3FixCheckContext !== null`); true only when the Round-2->Round-3 delta is observed and confined (and non-I1/I2 under dual). */
+  readonly round3_fix_confined?: boolean;
   /** The `Model:` values published by the newest branch-matched writer claims. */
   readonly writer_models: readonly string[];
   /** The shared model family of those claims when the board can establish it. */

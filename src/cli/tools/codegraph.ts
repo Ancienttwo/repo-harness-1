@@ -19,6 +19,7 @@ import { fileURLToPath } from "url";
 import { runProcess as runBoundedProcess } from "../../effects/process-runner";
 import { resolvePlatformBashBin } from "../../effects/runtime/protected-helper-platform";
 import { ARCHITECTURE_CONTRACT_VERSION, type ArchitectureDoctorCheck, type CodegraphHostTarget, type CodegraphPort, type CodegraphSetupStep } from "../../core/architecture/contracts";
+import { syncPackageLocalCodeGraph } from "../../effects/architecture/archctx-provider";
 
 const CODEGRAPH_SCOPED_MCP_ARGS = ["serve", "--mcp", "--path", "."] as const;
 const CODEGRAPH_SCOPED_MCP_TOML_ARGS = `[${CODEGRAPH_SCOPED_MCP_ARGS.map((arg) => JSON.stringify(arg)).join(", ")}]`;
@@ -887,4 +888,5 @@ export const CODEGRAPH_PROVIDER: CodegraphPort = {
   checks: (cwd) => codegraphChecksFor(probeCodegraph(cwd), cwd),
   indexSteps: codegraphIndexSteps,
   configureMcp: configureCodegraphMcpStep,
+  syncWorktreeIndex: (worktreeRoot, options) => syncPackageLocalCodeGraph(worktreeRoot, options),
 };

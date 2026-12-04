@@ -31,6 +31,24 @@ export const MAX_AUTOPILOT_STOP_REASON_CHARS = 500;
 /** Bounded defer interval when a due tick skips a busy or resetting advisor inside a longer watcher window. */
 export const AUTOPILOT_BUSY_RETRY_MS = 15 * 60_000;
 
+/** Explicit auto-pilot owner-park boundary: strictly I1 credentials, I2 irreversible deletion, and production deployment. */
+export const AUTOPILOT_OWNER_PARK_PATHS = Object.freeze({
+  high_security_uncertain: Object.freeze([
+    'src/core/security/**', 'src/effects/evidence/secret-env.ts', 'src/effects/host-config/gate.ts',
+    'src/cli/installer/uninstall.ts', 'src/effects/operator/worktree-cleanup-removal.ts',
+    'scripts/ship-worktrees.sh', 'scripts/worktree-merge-lib.sh',
+  ]),
+  deployment_request: Object.freeze(['scripts/release-owner-steps.sh', 'deploy/sql/**']),
+} as const);
+
+const matchesOwnerParkPath = (path: string, pattern: string): boolean => (pattern.endsWith('/**')
+  ? path.startsWith(pattern.slice(0, -2)) && path.length > pattern.length - 2 : path === pattern);
+
+/** Deduplicated paths matching any prefix/exact pattern in an owner-park boundary list. */
+export function matchedOwnerParkPaths(paths: readonly string[], patterns: readonly string[]): string[] {
+  return [...new Set(paths.filter(path => patterns.some(pattern => matchesOwnerParkPath(path, pattern))))];
+}
+
 export type AutopilotActivatedBy = typeof AUTOPILOT_LOCAL_AUTHORITY;
 export type AutopilotMergePolicy = typeof AUTOPILOT_MERGE_POLICY;
 

@@ -10,6 +10,7 @@ import { sha256Hex } from '../../src/core/evidence/sha256';
 import type { JsonValue } from '../../src/core/evidence/types';
 import { canonicalize } from '../../src/core/evidence/canonical-json';
 import { redactMcpText } from '../../src/cli/mcp/redaction';
+import { extractIssueReviewSections, redactReviewInputText, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
 import { containsSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { MODULE_DOC, MODULE_FLOW, MODULE_ID, MODULE_NODE, fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository, projectionCheckResult } from '../helpers/module-repository';
 
@@ -18,6 +19,26 @@ const SHARD_BUDGET_BYTES = 2_560;
 const roots: string[] = [];
 function repo(options: Parameters<typeof moduleRepository>[0] = {}): string { const root = moduleRepository(options); roots.push(root); return root; }
 afterEach(() => { roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
+
+// A sample repeats calls over >= 5ms so timer quantization does not skew fast inputs.
+function timedCall(fn: () => void): number {
+  const start = performance.now();
+  let calls = 0;
+  do { fn(); calls++; } while (performance.now() - start < 5);
+  return (performance.now() - start) / calls;
+}
+
+// Load only slows runs down, so compare the fastest sample of each side across >= 3 pairs (up to 3s).
+function lowestScalingRatio(runSmall: () => void, runLarge: () => void): number {
+  const start = performance.now();
+  let fastestSmall = Infinity, fastestLarge = Infinity, ratio = Infinity;
+  for (let pairs = 1; pairs <= 3 || (ratio >= 8 && performance.now() - start < 3000); pairs++) {
+    fastestSmall = Math.min(fastestSmall, timedCall(runSmall));
+    fastestLarge = Math.min(fastestLarge, timedCall(runLarge));
+    ratio = fastestLarge / fastestSmall;
+  }
+  return ratio;
+}
 
 describe('committed module review prompt', () => {
   test('reads schema-valid facts, real flow evidence, section 3 and document metadata deterministically', () => {
@@ -350,30 +371,11 @@ test('each formerly quadratic secret rule stays linear from a 64 KiB to a 256 Ki
     const text = row.run + row.sample, redact = row.redact ?? replaceSecrets;
     return { bare: containsSecret(row.run), unchanged: redact(row.run) === row.run, matched: containsSecret(text), replaced: redact(text) };
   };
-  // A sample repeats the calls until it is well above the timer resolution, and returns the time of one call.
-  const timed = (row: ReturnType<typeof makeRows>[number]) => {
-    const start = performance.now();
-    let calls = 0;
-    do { exercise(row); calls++; } while (performance.now() - start < 5);
-    return (performance.now() - start) / calls;
-  };
-  // Load only adds time, so the fastest sample of each size is the closest to the true time. A pair of samples repeats at least 3 times,
-  // then until the ratio is under the bound or three seconds have passed.
-  const lowestRatio = (timeSmall: () => number, timeMedium: () => number) => {
-    const start = performance.now();
-    let fastestSmall = Infinity, fastestMedium = Infinity, ratio = Infinity;
-    for (let pairs = 1; pairs <= 3 || (ratio >= 8 && performance.now() - start < 3000); pairs++) {
-      fastestSmall = Math.min(fastestSmall, timeSmall());
-      fastestMedium = Math.min(fastestMedium, timeMedium());
-      ratio = fastestMedium / fastestSmall;
-    }
-    return ratio;
-  };
   // A linear rule takes 4 times as long on 4 times the text; a quadratic rule takes 16 times. Load on the runner scales both sizes alike.
   // The pair stays far below 384 KiB: past a size that depends on the row (384 to 1024 KiB) the regex engine changes mode and the time steps up about 8 times, with no change in order.
   const small = makeRows(64 * 1024), medium = makeRows(256 * 1024);
   makeRows(1024 * 1024).forEach((row, index) => {
-    expect(lowestRatio(() => timed(small[index]!), () => timed(medium[index]!))).toBeLessThan(8);
+    expect(lowestScalingRatio(() => exercise(small[index]!), () => exercise(medium[index]!))).toBeLessThan(8);
     const result = exercise(row);
     expect(result.bare).toBe(false);
     expect(result.unchanged).toBe(true);
@@ -604,5 +606,1642 @@ describe('issue 677 architecture readers', () => {
     fixtureWrite(root, '.archcontext/refactor-decisions/recommendation.deadbeefdeadbeef.json', '{ malformed\n');
     fixtureCommit(root);
     expect(() => new ArchitectureModelReader(root)).toThrow('model_invalid: .archcontext/refactor-decisions/recommendation.deadbeefdeadbeef.json');
+  });
+});
+
+describe('offline review-input document and packet rendering (#3861)', () => {
+  const HEAD = 'a'.repeat(40);
+  const PREV = 'b'.repeat(40);
+
+  test('renders strictly four redacted parts, excludes third-party chatter/emails, and handles GitHub/CodeGraph failures', () => {
+    const doc = renderReviewInputDocument({
+      pr: 42,
+      round: 2,
+      head_sha: HEAD,
+      is_draft: true,
+      closed_issues: [101, 102],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 101,
+          title: 'Offline packet',
+          body: [
+            '## Goal',
+            'Keep reviewers offline.',
+            'demo_secret_goal=top-secret-goal',
+            '',
+            '## Current state',
+            'Should be omitted from Part 1.',
+            '',
+            '## Do',
+            'Write .repo-harness/review-input/42-2.md.',
+            '',
+            '## Acceptance',
+            'No secrets leaked.',
+            '',
+            '## Out of scope',
+            'Model routing.',
+          ].join('\n'),
+        },
+        { status: 'unavailable', issue: 102, reason: 'gh issue view #102 failed: HTTP 502' },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: 'Closes #101, #102\ndemo_secret_pr_key: "super-secret-pr-value"\n\nRollback: git revert <sha>',
+      },
+      comments: {
+        truncated: false,
+        comments: [
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-1',
+            created_at: '2026-12-03T10:00:00Z',
+            author_association: 'NONE',
+            body: 'Third party noise from outsider@example.com should never appear',
+          },
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-2',
+            created_at: '2026-12-03T10:05:00Z',
+            author_association: 'OWNER',
+            body: [
+              'repo-harness acceptance record',
+              'Seat: reviewer',
+              'Claim: https://github.com/o/r/pull/42#issuecomment-9',
+              'Model relation: same-family',
+              '',
+              '| Round | Role | Subject | Verdict |',
+              '|---|---|---|---|',
+              `| 1 | reviewer (claude-opus-5-5) | ${PREV} | FAIL |`,
+              '',
+              'Findings:',
+              '- P1 f1 at src/a.ts:12: demo_secret_finding=leak-value',
+            ].join('\n'),
+          },
+          {
+            url: 'https://github.com/o/r/pull/42#issuecomment-3',
+            created_at: '2026-12-03T10:06:00Z',
+            author_association: 'OWNER',
+            body: [
+              'repo-harness acceptance disposition',
+              'Record: https://github.com/o/r/pull/42#issuecomment-2',
+              `Subject: ${PREV}`,
+              'Findings: f1',
+              'Decision: https://github.com/o/r/pull/42#issuecomment-4',
+            ].join('\n'),
+          },
+        ],
+      },
+      open_threads: {
+        status: 'observed',
+        threads: [{ id: 'PRRT_kwDO_1', round: 1, finding: 'P1 f1', url: 'https://github.com/o/r/pull/42#discussion_r1' }],
+      },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [{ name: 'Required / CI', status: 'success' }] },
+      draft_fast_check: { status: 'failure', completed_at: '2026-12-03T10:09:00Z', contexts: [{ name: 'Typecheck', status: 'failure' }] },
+      codegraph: { status: 'unavailable', reason: 'Authorization: Bearer secret-cg-token-999' },
+    });
+
+    expect(doc).toContain('codegraph: unavailable');
+    expect(doc).not.toContain('secret-cg-token-999');
+    expect(doc).not.toContain('Authorization:');
+    expect(doc).toContain('## 1. Closed Issues');
+    expect(doc).toContain('#### Goal\nKeep reviewers offline.');
+    expect(doc).toContain('#### Do\nWrite .repo-harness/review-input/42-2.md.');
+    expect(doc).toContain('#### Acceptance\nNo secrets leaked.');
+    expect(doc).toContain('#### Out of scope\nModel routing.');
+    expect(doc).not.toContain('Should be omitted from Part 1.');
+    expect(doc).toContain('### Issue #102\n\nunavailable: gh issue view #102 failed: HTTP 502');
+    expect(doc).toContain('## 2. PR Body');
+    expect(doc).toContain('Rollback: git revert <sha>');
+    expect(doc).toContain('## 3. Earlier-Round Protocol Findings and Dispositions');
+    expect(doc).toContain(`- Round 1 | reviewer | FAIL | Subject ${PREV}`);
+    expect(doc).toContain('- Disposition https://github.com/o/r/pull/42#issuecomment-3 | Record 2 | Subject');
+    expect(doc).toContain('- PRRT_kwDO_1 | P1 f1 (round 1)');
+    expect(doc).not.toContain('outsider@example.com');
+    expect(doc).not.toContain('Third party noise');
+    expect(doc).toContain('## 4. CI Status for Subject SHA');
+    expect(doc).toContain('Required / CI: success');
+    expect(doc).toContain('Draft fast check: failure');
+
+    for (const secretValue of ['top-secret-goal', 'super-secret-pr-value', 'leak-value']) {
+      expect(doc).not.toContain(secretValue);
+    }
+    expect(doc).toContain('demo_secret_goal=[REDACTED]');
+    expect(doc).toContain('demo_secret_pr_key: [REDACTED]');
+    expect(doc).toContain('demo_secret_finding=[REDACTED]');
+
+    const packet = reviewPacket(
+      {
+        pr: 42,
+        action: 'start',
+        head_ref: 'feat/42',
+        head_sha: HEAD,
+        tier: 'medium',
+        round: 2,
+        seats: [{ seat: 'gatekeeper', reviewer_family: 'openai', delta_from: PREV }],
+        writer_models: [],
+        writer_family: 'anthropic',
+      },
+      { seat: 'gatekeeper', reviewer_family: 'openai', delta_from: PREV },
+      'codex',
+      { status: 'observed', threads: [] },
+      { status: 'unavailable', reason: 'Authorization: Bearer secret-cg-token-999' },
+    );
+    expect(packet).toContain(`Read ${reviewInputRelativePath(42, 2)} first (online fallback: gh pr view 42 --comments). You are read-only.`);
+    expect(packet).toContain('codegraph: unavailable');
+    expect(packet).not.toContain('secret-cg-token-999');
+    expect(packet).not.toContain('Authorization:');
+  });
+
+  test('redacts .netrc passwords cleanly without mangling password prose and parses AST section headings (#3861 F3/F7)', () => {
+    const netrcDoc = renderReviewInputDocument({
+      pr: 43,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [103],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 103,
+          title: 'AST + .netrc',
+          body: [
+            '## Goal ##',
+            'Keep `Goal` section.',
+            'machine issue.example.test',
+            '  login ci-bot',
+            '  password netrc-issue-secret # comment',
+            '',
+            '## Current state',
+            '```markdown',
+            '## Acceptance',
+            'FAKE_FENCED_ACCEPTANCE',
+            '```',
+            '',
+            'Acceptance',
+            '---',
+            '- Real AST acceptance item',
+            '',
+            '## Out of scope',
+            'Keep the password check fails and Change your login password when ready prose intact.',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: 'machine pr.example.test login alice password "netrc-pr-secret"\ndefault login bob password netrc-default-pw\nthe password check fails',
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+
+    for (const secretValue of ['netrc-issue-secret', 'netrc-pr-secret', 'netrc-default-pw']) {
+      expect(netrcDoc).not.toContain(secretValue);
+    }
+    expect(netrcDoc).toContain('password [REDACTED] # comment');
+    expect(netrcDoc).toContain('machine pr.example.test login alice password [REDACTED]');
+    expect(netrcDoc).toContain('default login bob password [REDACTED]');
+    expect(netrcDoc).toContain('the password check fails and Change your login password when ready prose intact.');
+    expect(netrcDoc).toContain('#### Acceptance\n- Real AST acceptance item');
+    expect(netrcDoc).not.toContain('FAKE_FENCED_ACCEPTANCE');
+
+    const extracted = extractIssueReviewSections([
+      '## Goal ##',
+      'Top goal.',
+      '```md',
+      '## Acceptance',
+      'Fake fenced.',
+      '```',
+      '',
+      'Acceptance',
+      '---',
+      '- Real item.',
+    ].join('\n'));
+    expect(extracted.Goal).toContain('Top goal.');
+    expect(extracted.Acceptance).toBe('- Real item.');
+
+    // Line-wrapped `.netrc` password and linear-time scan over repeated quoted `login` tokens (`O(n)`).
+    const wrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n  wrapped-netrc-secret');
+    expect(wrapped).toBe('machine example.invalid\nlogin example-user\npassword\n  [REDACTED]');
+    expect(wrapped).not.toContain('wrapped-netrc-secret');
+    expect(redactReviewInputText('default settings leave login enabled\npassword field is required')).toBe(
+      'default settings leave login enabled\npassword field is required',
+    );
+    const adversarial = `machine "example.invalid" ${'login "test" '.repeat(500)}note`;
+    const t0 = performance.now();
+    const adversarialOut = redactReviewInputText(adversarial);
+    const elapsedMs = performance.now() - t0;
+    expect(adversarialOut).toBe(adversarial);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  test('redacts escaped quotes and blank-line wrapped .netrc passwords and avoids catastrophic emphasis parsing (#3861 R2-1/R2-2)', () => {
+    const escapedDq = redactReviewInputText('machine example.invalid login alice password "abc\\"secret"');
+    expect(escapedDq).toBe('machine example.invalid login alice password [REDACTED]');
+    expect(escapedDq).not.toContain('secret');
+
+    const escapedSq = redactReviewInputText("machine example.invalid login alice password 'abc\\'secret'");
+    expect(escapedSq).toBe('machine example.invalid login alice password [REDACTED]');
+    expect(escapedSq).not.toContain('secret');
+
+    const escapedBs = redactReviewInputText('machine example.invalid login alice password "abc\\\\" next');
+    expect(escapedBs).toBe('machine example.invalid login alice password [REDACTED] next');
+
+    const blankLineWrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n\n  blank-line-secret');
+    expect(blankLineWrapped).toBe('machine example.invalid\nlogin example-user\npassword\n\n  [REDACTED]');
+    expect(blankLineWrapped).not.toContain('blank-line-secret');
+
+    const commentAndBlankWrapped = redactReviewInputText('machine example.invalid\nlogin example-user\npassword\n\n# netrc comment\n  comment-blank-secret');
+    expect(commentAndBlankWrapped).toBe('machine example.invalid\nlogin example-user\npassword\n\n# netrc comment\n  [REDACTED]');
+    expect(commentAndBlankWrapped).not.toContain('comment-blank-secret');
+
+    expect(redactReviewInputText('machine example.invalid\nlogin example-user\n\npassword field is required')).toBe(
+      'machine example.invalid\nlogin example-user\n\npassword field is required',
+    );
+
+    // Blank-line-separated stanza `password`, Python `_netrclex` `user` + escaped space + multi-line double quote parity (#3869 Codex P1).
+    expect(redactReviewInputText('machine example.invalid\nlogin alice\n\npassword\n  actual-secret')).toBe(
+      'machine example.invalid\nlogin alice\n\npassword\n  [REDACTED]',
+    );
+    expect(redactReviewInputText('default\n\npassword\n  default-blank-secret')).toBe(
+      'default\n\npassword\n  [REDACTED]',
+    );
+    expect(redactReviewInputText('machine example.invalid\nuser alice\npassword my\\ secret')).toBe(
+      'machine example.invalid\nuser alice\npassword [REDACTED]',
+    );
+    expect(redactReviewInputText('user password prose stays intact')).toBe('user password prose stays intact');
+    expect(redactReviewInputText('machine example.invalid\nlogin alice\npassword "part1\npart2"')).toBe(
+      'machine example.invalid\nlogin alice\npassword [REDACTED]',
+    );
+    expect(redactReviewInputText('```netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n```\nprose stays intact')).toBe(
+      '```netrc\nmachine example.invalid\nlogin alice\npassword [REDACTED]\n```\nprose stays intact',
+    );
+
+    const repeatedUnclosedFenced = '```netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n```\n'.repeat(500);
+    const tQuote0 = performance.now();
+    const repeatedUnclosedFencedOut = redactReviewInputText(repeatedUnclosedFenced);
+    expect(performance.now() - tQuote0).toBeLessThan(100);
+    expect(repeatedUnclosedFencedOut).not.toContain('unclosed');
+
+    const longUnclosed = `\`\`\`netrc\nmachine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without quotes\n'.repeat(500)}\`\`\`\nlater "quote" stays intact`;
+    const tLong0 = performance.now();
+    const longUnclosedOut = redactReviewInputText(longUnclosed);
+    expect(performance.now() - tLong0).toBeLessThan(100);
+    expect(longUnclosedOut).not.toContain('unclosed');
+    expect(longUnclosedOut).toContain('later "quote" stays intact');
+
+    const unfencedLongUnclosed = `machine example.invalid\nlogin alice\npassword "unclosed\n${'prose line without double quotes\n'.repeat(500)}`;
+    const tUnfenced0 = performance.now();
+    const unfencedLongUnclosedOut = redactReviewInputText(unfencedLongUnclosed);
+    expect(performance.now() - tUnfenced0).toBeLessThan(100);
+    expect(unfencedLongUnclosedOut).toBe(`machine example.invalid\nlogin alice\npassword [REDACTED]\n${'prose line without double quotes\n'.repeat(500)}`);
+
+    // All 6 sibling `.netrc` redaction classes across fenced/unfenced, inline backticks, escaped newlines, fences inside multiline quotes, adjacent quoted values, and blockquotes (#3869 R1 P1).
+    const siblingCases: readonly (readonly [string, string, string])[] = [
+      [
+        'fenced unquoted #secret',
+        '```netrc\nmachine ex.test\nlogin alice\npassword #hash-sec-1\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'indented next-line #secret',
+        'machine ex.test\nlogin alice\npassword\n  #indented-hash-sec',
+        'machine ex.test\nlogin alice\npassword\n  [REDACTED]',
+      ],
+      [
+        'col-0 next-line #secret',
+        'machine ex.test\nlogin alice\npassword\n#col0-hash-sec',
+        'machine ex.test\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'default #secret',
+        'default\npassword #default-hash-sec',
+        'default\npassword [REDACTED]',
+      ],
+      [
+        'post-blank #secret',
+        'machine ex.test\nlogin alice\n\npassword #blank-hash-sec',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]',
+      ],
+      [
+        'lone # password',
+        'machine ex.test\nlogin alice\npassword #',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'leading backtick password (unfenced)',
+        'machine ex.test\nlogin alice\npassword `bt-secret',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'embedded backtick password (fenced)',
+        '```netrc\nmachine ex.test\nlogin alice\npassword `abc`def\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'inline single-backtick span',
+        '`machine ex.test login alice password inline-sec-1`',
+        '`machine ex.test login alice password [REDACTED]`',
+      ],
+      [
+        'inline double-backtick span with literal backtick',
+        '``machine ex.test login alice password `inline-bt-sec``',
+        '``machine ex.test login alice password [REDACTED]``',
+      ],
+      [
+        'escaped LF in unquoted password',
+        'machine ex.test\nlogin alice\npassword abc\\\ndef-lf-sec',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'escaped CRLF in unquoted password',
+        'machine ex.test\nlogin alice\npassword abc\\\r\ndef-crlf-sec',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'escaped LF inside double-quoted password',
+        'machine ex.test\nlogin alice\npassword "abc\\\ndef-q-sec"',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        '4-backtick fence containing ``` inside multiline double-quoted password',
+        '````markdown\nmachine ex.test\nlogin alice\npassword "a\n```\nb-fence4-sec"\n````',
+        '````markdown\nmachine ex.test\nlogin alice\npassword [REDACTED]\n````',
+      ],
+      [
+        'tilde fence containing ``` inside multiline double-quoted password',
+        '~~~netrc\nmachine ex.test\nlogin alice\npassword "a\n```\nb-tilde-sec"\n~~~',
+        '~~~netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n~~~',
+      ],
+      [
+        '3-backtick fence containing ```tag inside multiline double-quoted password',
+        '```netrc\nmachine ex.test\nlogin alice\npassword "a\n```tag\nb-tag-sec"\n```',
+        '```netrc\nmachine ex.test\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'unfenced multiline double-quoted password across bare unclosed ```',
+        'machine ex.test\nlogin alice\npassword "a\n```\nb-unfenced-sec"',
+        'machine ex.test\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by login',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-1"login bob\npassword adj-sec-2',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]login bob\npassword [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by password',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-a"password "adj-sec-b"',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]password [REDACTED]',
+      ],
+      [
+        'post-blank quoted password directly followed by #comment',
+        'machine ex.test\nlogin alice\n\npassword "adj-sec-c"#comment',
+        'machine ex.test\nlogin alice\n\npassword [REDACTED]#comment',
+      ],
+      [
+        'post-blank quoted password prose stays unredacted',
+        'machine ex.test\nlogin alice\n\npassword "sec" is required',
+        'machine ex.test\nlogin alice\n\npassword "sec" is required',
+      ],
+      [
+        'block-quoted stanza with #secret',
+        '> machine ex.test\n> login alice\n> password #bq-hash-sec',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+      [
+        'block-quoted fenced stanza',
+        '> ```netrc\n> machine ex.test\n> login alice\n> password bq-fenced-sec\n> ```',
+        '> ```netrc\n> machine ex.test\n> login alice\n> password [REDACTED]\n> ```',
+      ],
+      [
+        'nested block-quoted stanza',
+        '> > machine ex.test\n> > login alice\n> > password nested-bq-sec',
+        '> > machine ex.test\n> > login alice\n> > password [REDACTED]',
+      ],
+      [
+        'block-quoted blank line before wrapped password',
+        '> machine ex.test\n> login alice\n>\n> password\n>   bq-blank-sec',
+        '> machine ex.test\n> login alice\n>\n> password\n>   [REDACTED]',
+      ],
+      [
+        'block-quoted multiline double-quoted password',
+        '> machine ex.test\n> login alice\n> password "bq-line1\n> bq-line2"',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+      [
+        'block-quoted escaped newline password',
+        '> machine ex.test\n> login alice\n> password bq-esc1\\\n> bq-esc2',
+        '> machine ex.test\n> login alice\n> password [REDACTED]',
+      ],
+      [
+        'fenced next-line >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword\n>SAMPLE\n```',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword\n[REDACTED]\n```',
+      ],
+      [
+        'fenced multiline quoted > synthetic-sentinel (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword "prefix\n> synthetic-sentinel"\n```',
+        '```netrc\nmachine example.invalid\nlogin alice\npassword [REDACTED]\n```',
+      ],
+      [
+        'block-quoted fenced extra >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        '> ```netrc\n> machine example.invalid\n> login alice\n> password\n> >SAMPLE\n> ```',
+        '> ```netrc\n> machine example.invalid\n> login alice\n> password\n> [REDACTED]\n> ```',
+      ],
+      [
+        'unfenced next-line >SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        'machine example.invalid\nlogin alice\npassword\n>SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'unfenced multiline quoted > synthetic-sentinel (#3869 R2 PRRT_kwDORrcbFc6_YXKZ)',
+        'machine example.invalid\nlogin alice\npassword "prefix\n> synthetic-sentinel"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'plain password\\n~~~SAMPLE without later fence (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n~~~SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'plain password\\n~~~SAMPLE followed by unrelated fenced block (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n~~~SAMPLE\n\n~~~bash\necho hi\n~~~',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]\n\n~~~bash\necho hi\n~~~',
+      ],
+      [
+        'plain password\\n```SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n```SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n[REDACTED]',
+      ],
+      [
+        'plain password\\n\\n~~~SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine example.invalid\nlogin alice\npassword\n\n~~~SAMPLE',
+        'machine example.invalid\nlogin alice\npassword\n\n[REDACTED]',
+      ],
+      [
+        'default\\npassword\\n~~~SAMPLE (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'default\npassword\n~~~SAMPLE',
+        'default\npassword\n[REDACTED]',
+      ],
+      [
+        'login\\n~~~alice continuation (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'login\n~~~alice\npassword SAMPLE',
+        'login\n~~~alice\npassword [REDACTED]',
+      ],
+      [
+        'machine\\n~~~ex continuation (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        'machine\n~~~ex\nlogin alice\npassword SAMPLE',
+        'machine\n~~~ex\nlogin alice\npassword [REDACTED]',
+      ],
+      [
+        'unclosed ~~~Notes followed by parenthesized inline backticks (#3869 R2 PRRT_kwDORrcbFc6_YXKf)',
+        '~~~Notes\nExample (`machine ex login a password SAMPLE`).',
+        '~~~Notes\nExample (`machine ex login a password [REDACTED]`).',
+      ],
+      [
+        'parenthesized inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (`machine example.invalid login alice password SAMPLE`).',
+        'Example (`machine example.invalid login alice password [REDACTED]`).',
+      ],
+      [
+        'parenthesized double-quoted inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example ("`machine example.invalid login alice password SAMPLE`").',
+        'Example ("`machine example.invalid login alice password [REDACTED]`").',
+      ],
+      [
+        'single-quoted inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        "Example '`machine example.invalid login alice password SAMPLE`'",
+        "Example '`machine example.invalid login alice password [REDACTED]`'",
+      ],
+      [
+        'embedded word-adjacent inline backtick span (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'foo`machine example.invalid login alice password SAMPLE`bar',
+        'foo`machine example.invalid login alice password [REDACTED]`bar',
+      ],
+      [
+        'multiline inline backtick span inside parentheses (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (`machine example.invalid\nlogin alice\npassword SAMPLE`).',
+        'Example (`machine example.invalid\nlogin alice\npassword [REDACTED]`).',
+      ],
+      [
+        'double-backtick parenthesized inline span with backtick password (#3869 R2 PRRT_kwDORrcbFc6_YXKj)',
+        'Example (``machine example.invalid login alice password `SAMPLE``).',
+        'Example (``machine example.invalid login alice password [REDACTED]``).',
+      ],
+    ];
+    for (const [label, input, expected] of siblingCases) {
+      expect(redactReviewInputText(input), label).toBe(expected);
+    }
+
+    // R2 P1 end-to-end packet rendering check across both linked issue `## Goal` and PR body.
+    const r2PacketDoc = renderReviewInputDocument({
+      pr: 45,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [105],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 105,
+          title: 'R2 redaction triggers',
+          body: [
+            '## Goal',
+            '```netrc',
+            'machine issue1.invalid',
+            'login alice',
+            'password',
+            '>ISSUE_GT_SECRET',
+            '```',
+            '',
+            'machine issue2.invalid',
+            'login alice',
+            'password',
+            '~~~ISSUE_TILDE_SECRET',
+            '',
+            'Example (`machine issue3.invalid login alice password ISSUE_PAREN_SECRET`).',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> ```netrc',
+          '> machine pr1.invalid',
+          '> login alice',
+          '> password "prefix',
+          '> > PR_BQ_SENTINEL"',
+          '> ```',
+          '',
+          'machine pr2.invalid',
+          'login alice',
+          'password',
+          '```PR_BT_SECRET',
+          '',
+          'Example ("`machine pr3.invalid login alice password PR_PAREN_SECRET`").',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const sentinel of [
+      'ISSUE_GT_SECRET',
+      'ISSUE_TILDE_SECRET',
+      'ISSUE_PAREN_SECRET',
+      'PR_BQ_SENTINEL',
+      'PR_BT_SECRET',
+      'PR_PAREN_SECRET',
+    ]) {
+      expect(r2PacketDoc).not.toContain(sentinel);
+    }
+    expect(r2PacketDoc).toContain('Example (`machine issue3.invalid login alice password [REDACTED]`).');
+    expect(r2PacketDoc).toContain('Example ("`machine pr3.invalid login alice password [REDACTED]`").');
+
+    // #295 / PRRT_kwDORrcbFc6_Y9ZL: quoted and backslash-escaped .netrc keyword tokens.
+    const quotedCodexOut = redactReviewInputText('machine example.org login alice "password" "credential-sentinel-123"');
+    expect(quotedCodexOut).not.toContain('credential-sentinel-123');
+    expect(quotedCodexOut).toBe('machine example.org login alice "password" [REDACTED]');
+
+    const adjCloseOut = redactReviewInputText('machine example.org login alice "password""credential-sentinel-123"');
+    expect(adjCloseOut).not.toContain('credential-sentinel-123');
+    expect(adjCloseOut).toBe('machine example.org login alice "password"[REDACTED]');
+
+    const adjUnquotedOut = redactReviewInputText('machine example.org login alice "password"credential-sentinel-123');
+    expect(adjUnquotedOut).not.toContain('credential-sentinel-123');
+    expect(adjUnquotedOut).toBe('machine example.org login alice "password"[REDACTED]');
+
+    const multiBlankAdjOut = redactReviewInputText('machine example.org\nlogin alice\n\n"password""credential-sentinel-123"');
+    expect(multiBlankAdjOut).not.toContain('credential-sentinel-123');
+    expect(multiBlankAdjOut).toBe('machine example.org\nlogin alice\n\n"password"[REDACTED]');
+
+    const multiSeqAdjOut = redactReviewInputText('machine example.org\nlogin alice\n\n"password""sec-sentinel""login"bob');
+    expect(multiSeqAdjOut).not.toContain('sec-sentinel');
+    expect(multiSeqAdjOut).toBe('machine example.org\nlogin alice\n\n"password"[REDACTED]"login"bob');
+
+    const quotedEscapedPairs: Array<[string, string, string]> = [
+      ['"machine" example.org login alice password secret-q1', '"machine" example.org login alice password [REDACTED]', 'secret-q1'],
+      ['"machine"example.org "login"alice "password"secret-q2', '"machine"example.org "login"alice "password"[REDACTED]', 'secret-q2'],
+      ['"default""password""secret-q3"', '"default""password"[REDACTED]', 'secret-q3'],
+      ['ma\\chine example.org lo\\gin alice pass\\word secret-q4', 'ma\\chine example.org lo\\gin alice pass\\word [REDACTED]', 'secret-q4'],
+      ['machine example.org login alice "pass\\word" secret-q5', 'machine example.org login alice "pass\\word" [REDACTED]', 'secret-q5'],
+      ['machine example.org "user" alice "password"\n  secret-q6', 'machine example.org "user" alice "password"\n  [REDACTED]', 'secret-q6'],
+      ['default "#comment"\npassword secret-c1', 'default "#comment"\npassword [REDACTED]', 'secret-c1'],
+      ['machine example.org\nlogin alice\n"#comment" stay\npassword secret-c2', 'machine example.org\nlogin alice\n"#comment" stay\npassword [REDACTED]', 'secret-c2'],
+      ['machine example.org\nlogin alice\n\\#comment stay\npassword secret-c3', 'machine example.org\nlogin alice\n\\#comment stay\npassword [REDACTED]', 'secret-c3'],
+    ];
+    for (const [raw, expected, secret] of quotedEscapedPairs) {
+      const unfenced = redactReviewInputText(raw);
+      expect(unfenced).not.toContain(secret);
+      expect(unfenced).toBe(expected);
+
+      const fenced = redactReviewInputText(`\`\`\`netrc\n${raw}\n\`\`\``);
+      expect(fenced).not.toContain(secret);
+      expect(fenced).toBe(`\`\`\`netrc\n${expected}\n\`\`\``);
+
+      if (!raw.includes('\n')) {
+        const inlineCode = redactReviewInputText(`See \`${raw}\` here.`);
+        expect(inlineCode).not.toContain(secret);
+        expect(inlineCode).toBe(`See \`${expected}\` here.`);
+      }
+    }
+
+    // Prose and single-quoted keyword non-redaction negatives.
+    expect(redactReviewInputText('Set your "password" to reset it.')).toBe('Set your "password" to reset it.');
+    expect(redactReviewInputText('"password" field is required')).toBe('"password" field is required');
+    expect(redactReviewInputText('The "machine" "password" check fails.')).toBe('The "machine" "password" check fails.');
+    expect(redactReviewInputText("'password' stay-literal-single-quote")).toBe("'password' stay-literal-single-quote");
+    expect(redactReviewInputText('Example ("`machine example.invalid login alice password SAMPLE`").')).toBe(
+      'Example ("`machine example.invalid login alice password [REDACTED]`").',
+    );
+    expect(redactReviewInputText('foo\\(`machine example.invalid login alice password SAMPLE`\\)')).toBe(
+      'foo\\(`machine example.invalid login alice password [REDACTED]`\\)',
+    );
+
+    const quotedPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Quoted netrc check',
+          body: [
+            '## Goal',
+            'Example: `machine example.org login alice "password" "credential-sentinel-issue"`',
+            'Set your "password" safely.',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '```netrc',
+          'ma\\chine example.org',
+          'lo\\gin alice',
+          'pass\\word credential-sentinel-pr',
+          '```',
+          '"password" field is required',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    expect(quotedPacketDoc).not.toContain('credential-sentinel-issue');
+    expect(quotedPacketDoc).not.toContain('credential-sentinel-pr');
+    expect(quotedPacketDoc).toContain('Example: `machine example.org login alice "password" [REDACTED]`');
+    expect(quotedPacketDoc).toContain('Set your "password" safely.');
+    expect(quotedPacketDoc).toContain('pass\\word [REDACTED]');
+    expect(quotedPacketDoc).toContain('"password" field is required');
+
+    // PRRT_kwDORrcbFc6_Z3Kd: apostrophe is an ordinary char (only " quotes tokens in _netrclex).
+    const apostropheCases: Array<readonly [string, string, string, readonly string[]]> = [
+      [
+        'machine apostrophe pair',
+        "machine 'ex'host\nlogin alice\npassword pw-m-q1",
+        "machine 'ex'host\nlogin alice\npassword [REDACTED]",
+        ['pw-m-q1'],
+      ],
+      [
+        'machine unmatched apostrophe',
+        "machine 'ex\nlogin alice\npassword pw-m-q2",
+        "machine 'ex\nlogin alice\npassword [REDACTED]",
+        ['pw-m-q2'],
+      ],
+      [
+        'login apostrophe suffix and account apostrophe',
+        "machine ex\nlogin 'alice'work\naccount 'acct'1\npassword pw-l-q1",
+        "machine ex\nlogin 'alice'work\naccount 'acct'1\npassword [REDACTED]",
+        ['pw-l-q1'],
+      ],
+      [
+        'login unmatched apostrophe and escaped apostrophe kept intact',
+        "machine ex\nlogin 'alice\naccount 'acct\npassword pw-l-q2\nlogin 'abc\\'secret'\npassword pw-l-esc",
+        "machine ex\nlogin 'alice\naccount 'acct\npassword [REDACTED]\nlogin 'abc\\'secret'\npassword [REDACTED]",
+        ['pw-l-q2', 'pw-l-esc'],
+      ],
+      [
+        'password apostrophe prefix followed by sentinel',
+        "machine ex\nlogin alice\npassword 'prefix'SYNTHETIC_SENTINEL",
+        'machine ex\nlogin alice\npassword [REDACTED]',
+        ['SYNTHETIC_SENTINEL'],
+      ],
+      [
+        'password with escaped apostrophe redacted as one unquoted token',
+        "machine ex\nlogin alice\npassword 'abc\\'secret'",
+        'machine ex\nlogin alice\npassword [REDACTED]',
+        ['secret'],
+      ],
+    ];
+    for (const [label, raw, expected, secrets] of apostropheCases) {
+      const unfenced = redactReviewInputText(raw);
+      for (const s of secrets) expect(unfenced, `${label} unfenced`).not.toContain(s);
+      expect(unfenced, `${label} unfenced`).toBe(expected);
+
+      const fenced = redactReviewInputText(`\`\`\`netrc\n${raw}\n\`\`\``);
+      for (const s of secrets) expect(fenced, `${label} fenced`).not.toContain(s);
+      expect(fenced, `${label} fenced`).toBe(`\`\`\`netrc\n${expected}\n\`\`\``);
+
+      const bq = raw.split('\n').map(l => `> ${l}`).join('\n');
+      const bqExpected = expected.split('\n').map(l => `> ${l}`).join('\n');
+      const blockquoted = redactReviewInputText(bq);
+      for (const s of secrets) expect(blockquoted, `${label} blockquoted`).not.toContain(s);
+      expect(blockquoted, `${label} blockquoted`).toBe(bqExpected);
+
+      if (!raw.includes('\n')) {
+        const inlineOut = redactReviewInputText(`See \`${raw}\` here.`);
+        for (const s of secrets) expect(inlineOut, `${label} inline`).not.toContain(s);
+        expect(inlineOut, `${label} inline`).toBe(`See \`${expected}\` here.`);
+      }
+    }
+    expect(
+      redactReviewInputText("`machine ex login 'alice'work password 'prefix'SYNTHETIC_SENTINEL`"),
+    ).toBe("`machine ex login 'alice'work password [REDACTED]`");
+    expect(
+      redactReviewInputText("Example ('`machine example.invalid login alice password SAMPLE`')"),
+    ).toBe("Example ('`machine example.invalid login alice password [REDACTED]`')");
+    // Apostrophe prose negatives keep `'abc\'secret'` and prose `'...'` intact.
+    for (const literal of [
+      "machine ex\nlogin alice\n'password' 'abc\\'secret'",
+      "Set your 'password' to 'abc\\'secret'.",
+      "'machine' ex login alice password stays",
+      "'password' 'abc\\'secret'",
+    ]) {
+      expect(redactReviewInputText(literal)).toBe(literal);
+    }
+
+    // PRRT_kwDORrcbFc6_Z3Kg: consecutive default tokens, lazy continuations, and Markdown lists.
+    for (const [label, raw, expected] of [
+      ['inline consecutive default', 'default default password sec-def1', 'default default password [REDACTED]'],
+      ['multiline consecutive default', 'default\ndefault\npassword sec-def2', 'default\ndefault\npassword [REDACTED]'],
+      ['blank line before second default', 'default\n\ndefault password sec-def3', 'default\n\ndefault password [REDACTED]'],
+      ['in-stanza default resets blank flag', 'machine ex\n\ndefault password sec-def4', 'machine ex\n\ndefault password [REDACTED]'],
+      ['adjacent quoted consecutive default', '"default""default""password""sec-def5"', '"default""default""password"[REDACTED]'],
+      ['blockquoted consecutive default', '> default default password sec-def6', '> default default password [REDACTED]'],
+      ['fenced consecutive default', '```netrc\ndefault default password sec-def7\n```', '```netrc\ndefault default password [REDACTED]\n```'],
+      ['lazy continuation depth 1 -> 0', '> default\npassword\nSECRET_LAZY_1', '> default\npassword\n[REDACTED]'],
+      ['lazy continuation depth 2 -> 1', '> > default\n> password\n> SECRET_LAZY_2', '> > default\n> password\n> [REDACTED]'],
+      ['lazy continuation depth 2 -> 0', '> > default\npassword\nSECRET_LAZY_3', '> > default\npassword\n[REDACTED]'],
+      ['lazy multiline double-quoted password', '> machine ex.invalid\n> login alice\n> password "lazy-line1\nlazy-line2"', '> machine ex.invalid\n> login alice\n> password [REDACTED]'],
+      ['lazy backslash-escaped newline password', '> machine ex.invalid\n> login alice\n> password lazy-esc1\\\nlazy-esc2', '> machine ex.invalid\n> login alice\n> password [REDACTED]'],
+      ['lazy continuation redacts password before prose', '> default\npassword LAZY_REDACT is required', '> default\npassword [REDACTED] is required'],
+      ['blank line stops lazy continuation', '> default\n\npassword stays-literal is required', '> default\n\npassword stays-literal is required'],
+      ['quoted blank line stops lazy continuation', '> default\n>\npassword stays-quoted-blank is required', '> default\n>\npassword stays-quoted-blank is required'],
+      ['list bullet -', '- default\n  password\n  LIST_SEC_1', '- default\n  password\n  [REDACTED]'],
+      ['list bullet +', '+ default\n  password\n  LIST_SEC_2', '+ default\n  password\n  [REDACTED]'],
+      ['list bullet *', '* default\n  password\n  LIST_SEC_3', '* default\n  password\n  [REDACTED]'],
+      ['ordered list 1.', '1. default\n   password\n   LIST_SEC_4', '1. default\n   password\n   [REDACTED]'],
+      ['ordered list 1)', '1) default\n   password\n   LIST_SEC_5', '1) default\n   password\n   [REDACTED]'],
+      ['blockquote then list > -', '> - default\n>   password\n>   LIST_SEC_6', '> - default\n>   password\n>   [REDACTED]'],
+      ['list then blockquote - >', '- > default\n  > password\n  > LIST_SEC_7', '- > default\n  > password\n  > [REDACTED]'],
+      ['nested list - -', '- - default\n    password\n    LIST_SEC_8', '- - default\n    password\n    [REDACTED]'],
+      ['list fenced code block', '- ```netrc\n  machine ex\n  login alice\n  password LIST_FENCE_SEC\n  ```', '- ```netrc\n  machine ex\n  login alice\n  password [REDACTED]\n  ```'],
+      ['list blockquote fenced code block', '- > ```netrc\n  > machine ex\n  > login alice\n  > password LIST_BQ_FENCE_SEC\n  > ```', '- > ```netrc\n  > machine ex\n  > login alice\n  > password [REDACTED]\n  > ```'],
+      ['list prose stays intact (-)', '- password field is required', '- password field is required'],
+      ['list prose stays intact (1.)', '1. "password" field is required', '1. "password" field is required'],
+    ] as const) {
+      expect(redactReviewInputText(raw), label).toBe(expected);
+    }
+
+    const r2ConfinedPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Apostrophe and list/lazy netrc redaction',
+          body: [
+            '## Goal',
+            "- machine ex.invalid login 'alice'work password 'prefix'ISSUE_APOS_SEC",
+            '- > default',
+            '  > password',
+            '  > ISSUE_LIST_BQ_SEC',
+            "Set your 'password' to 'abc\\'secret'.",
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> > default',
+          'password',
+          'PR_LAZY_SEC',
+          'default default password PR_CONSEC_DEFAULT_SEC',
+          '- password field is required',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['ISSUE_APOS_SEC', 'ISSUE_LIST_BQ_SEC', 'PR_LAZY_SEC', 'PR_CONSEC_DEFAULT_SEC']) {
+      expect(r2ConfinedPacketDoc).not.toContain(s);
+    }
+    expect(r2ConfinedPacketDoc).toContain("login 'alice'work password [REDACTED]");
+    expect(r2ConfinedPacketDoc).toContain("Set your 'password' to 'abc\\'secret'.");
+    expect(r2ConfinedPacketDoc).toContain('- password field is required');
+
+    // PRRT_kwDORrcbFc6_awnb: preserve multiline double-quoted passwords across same-depth blank lines while stopping lazy cutoffs.
+    for (const [label, raw, expected, secrets] of [
+      [
+        'unfenced blank line inside multiline double-quoted password',
+        'machine example.invalid\nlogin alice\npassword "synthetic-first\n\nsynthetic-tail"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'unfenced double blank line inside multiline double-quoted password',
+        'machine example.invalid\nlogin alice\npassword "synthetic-first\n\n\nsynthetic-tail"',
+        'machine example.invalid\nlogin alice\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'post-blank stanza blank line inside multiline double-quoted password',
+        'machine ex\nlogin alice\n\npassword "synthetic-first\n\nsynthetic-tail"',
+        'machine ex\nlogin alice\n\npassword [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'explicit blockquote blank line inside multiline double-quoted password',
+        '> machine example.invalid\n> login alice\n> password "synthetic-first\n> \n> synthetic-tail"',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'list-blockquote blank line inside multiline double-quoted password',
+        '- > machine example.invalid\n  > login alice\n  > password "synthetic-first\n  > \n  > synthetic-tail"',
+        '- > machine example.invalid\n  > login alice\n  > password [REDACTED]',
+        ['synthetic-first', 'synthetic-tail'],
+      ],
+      [
+        'cutoff negative: unquoted blank line exits blockquote unclosed quote',
+        '> machine example.invalid\n> login alice\n> password "unclosed\n\nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\n\nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'cutoff negative: explicit empty blockquote line stops lazy transition to later prose quote',
+        '> machine example.invalid\n> login alice\n> password "unclosed\n> \nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\n> \nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'cutoff negative: lazy continuation line terminated by blank line',
+        '> machine example.invalid\n> login alice\n> password "unclosed\nlazy-line\n\nlater "prose" stays intact',
+        '> machine example.invalid\n> login alice\n> password [REDACTED]\nlazy-line\n\nlater "prose" stays intact',
+        ['unclosed'],
+      ],
+      [
+        'soundness after lazy cutoff: non-lazy depth 0 memo stays unpoisoned',
+        '> machine ex\n> login a\n> password "unclosed\nlazy\n\nmachine ex2\nlogin b\npassword "first\n\ntail"',
+        '> machine ex\n> login a\n> password [REDACTED]\nlazy\n\nmachine ex2\nlogin b\npassword [REDACTED]',
+        ['unclosed', 'first', 'tail'],
+      ],
+    ] as const) {
+      const actual = redactReviewInputText(raw);
+      for (const secret of secrets) expect(actual, label).not.toContain(secret);
+      expect(actual, label).toBe(expected);
+    }
+
+    const r3SameDepthBlankPacketDoc = renderReviewInputDocument({
+      pr: 3870,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'Same-depth blank line in double-quoted password',
+          body: [
+            '## Goal',
+            '> machine ex.invalid',
+            '> login alice',
+            '> password "unclosed-issue',
+            'lazy-line',
+            '',
+            'machine ex2.invalid',
+            'login bob',
+            'password "issue-first',
+            '',
+            'issue-tail"',
+            '',
+            'later "issue-prose" stays intact',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '> machine pr.invalid',
+          '> login carol',
+          '> password "pr-first',
+          '> ',
+          '> pr-tail"',
+          '',
+          '> machine pr2.invalid',
+          '> login dave',
+          '> password "pr-unclosed',
+          '> ',
+          'later "pr-prose" stays intact',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['unclosed-issue', 'issue-first', 'issue-tail', 'pr-first', 'pr-tail', 'pr-unclosed']) {
+      expect(r3SameDepthBlankPacketDoc).not.toContain(s);
+    }
+    expect(r3SameDepthBlankPacketDoc).toContain('later "issue-prose" stays intact');
+    expect(r3SameDepthBlankPacketDoc).toContain('later "pr-prose" stays intact');
+
+    // PRRT_kwDORrcbFc6_bZtM (F1): standalone multiline/wrapped, lazy inline spans, headings, post-stanza inline spans, and nested md fences.
+    for (const [label, raw, expected, secrets] of [
+      [
+        'standalone multiline double-quoted password (unfenced)',
+        'password "sample-first\n\nsample-tail"',
+        'password [REDACTED]',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone multiline double-quoted password (netrc fence)',
+        '```netrc\npassword "sample-first\n\nsample-tail"\n```',
+        '```netrc\npassword [REDACTED]\n```',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone multiline double-quoted password (blockquote)',
+        '> password "sample-first\n> \n> sample-tail"',
+        '> password [REDACTED]',
+        ['sample-first', 'sample-tail'],
+      ],
+      [
+        'standalone wrapped password with comment (netrc fence)',
+        '```netrc\npassword\n# comment\n  "wrapped-head\n  wrapped-tail"\n```',
+        '```netrc\npassword\n# comment\n  [REDACTED]\n```',
+        ['wrapped-head', 'wrapped-tail'],
+      ],
+      [
+        'standalone wrapped password across blank line (bare fence)',
+        '```\npassword\n\n  wrapped-bare-secret\n```',
+        '```\npassword\n\n  [REDACTED]\n```',
+        ['wrapped-bare-secret'],
+      ],
+      [
+        'standalone wrapped password across blank line (txt fence)',
+        '```txt\npassword\n\n  wrapped-txt-secret\n```',
+        '```txt\npassword\n\n  [REDACTED]\n```',
+        ['wrapped-txt-secret'],
+      ],
+      [
+        'standalone wrapped password (markdown, no blank line)',
+        'password\n  wrapped-solo-secret',
+        'password\n  [REDACTED]',
+        ['wrapped-solo-secret'],
+      ],
+      [
+        'standalone wrapped password across blockquote lazy continuation',
+        '> password\nlazy-wrapped-secret',
+        '> password\n[REDACTED]',
+        ['lazy-wrapped-secret'],
+      ],
+      [
+        'standalone bare fence >SAMPLE preserved',
+        '```\npassword\n>SAMPLE\n```',
+        '```\npassword\n[REDACTED]\n```',
+        ['SAMPLE'],
+      ],
+      [
+        'standalone markdown blank line stops lookahead negative',
+        'password\n\nprose-word',
+        'password\n\nprose-word',
+        [],
+      ],
+      [
+        'standalone structural negatives stay intact',
+        'password\n## Heading\nstays-1\n\npassword\n- bullet\nstays-2\n\npassword\n---\n\npassword\nTitle\n===\n\npassword\nThis is a sentence.',
+        'password\n## Heading\nstays-1\n\npassword\n- bullet\nstays-2\n\npassword\n---\n\npassword\nTitle\n===\n\npassword\nThis is a sentence.',
+        [],
+      ],
+      [
+        'standalone followed by keyword login resumes lexing',
+        'password\nlogin alice\npassword real-after-login',
+        'password\nlogin alice\npassword [REDACTED]',
+        ['real-after-login'],
+      ],
+      [
+        'lazy blockquoted inline code span',
+        '> `machine example.invalid login demo\npassword "sample-tail"`',
+        '> `machine example.invalid login demo\npassword [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'list-blockquoted lazy inline code span',
+        '- > `machine example.invalid login demo\n  > password "sample-tail"`',
+        '- > `machine example.invalid login demo\n  > password [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'unclosed lazy inline code span stops at blank line',
+        '> `machine ex login demo\n\nplain password "keep-literal" is prose',
+        '> `machine ex login demo\n\nplain password "keep-literal" is prose',
+        [],
+      ],
+      [
+        'inline code span inside ATX heading',
+        '## Config `machine example.invalid login alice password heading-sec` note',
+        '## Config `machine example.invalid login alice password [REDACTED]` note',
+        ['heading-sec'],
+      ],
+      [
+        'inline code span after hash issue token in prose',
+        'See #123 `machine example.invalid login alice password prose-hash-sec` end',
+        'See #123 `machine example.invalid login alice password [REDACTED]` end',
+        ['prose-hash-sec'],
+      ],
+      [
+        'inline password code span immediately after active stanza',
+        'machine example.invalid\nlogin demo\n`password "sample-tail"`',
+        'machine example.invalid\nlogin demo\n`password [REDACTED]`',
+        ['sample-tail'],
+      ],
+      [
+        'inline password code span after blank line in active stanza',
+        'machine example.invalid\nlogin demo\n\nCheck `password "sample-tail"` now.',
+        'machine example.invalid\nlogin demo\n\nCheck `password [REDACTED]` now.',
+        ['sample-tail'],
+      ],
+      [
+        'quoted stanza inside bare fence',
+        '```\n> machine example.invalid\n> login demo\n> password\n>   "sample-tail"\n```',
+        '```\n> machine example.invalid\n> login demo\n> password\n>   [REDACTED]\n```',
+        ['sample-tail'],
+      ],
+      [
+        'nested blockquote inside markdown fence',
+        '> ```markdown\n> > machine example.invalid\n> > login demo\n> > password md-bq-sec\n> ```',
+        '> ```markdown\n> > machine example.invalid\n> > login demo\n> > password [REDACTED]\n> ```',
+        ['md-bq-sec'],
+      ],
+      [
+        'nested netrc fence inside markdown fence with >SAMPLE',
+        '````markdown\n```netrc\npassword\n>SAMPLE\n```\n````',
+        '````markdown\n```netrc\npassword\n[REDACTED]\n```\n````',
+        ['SAMPLE'],
+      ],
+    ] as const) {
+      const actual = redactReviewInputText(raw);
+      for (const secret of secrets) expect(actual, label).not.toContain(secret);
+      expect(actual, label).toBe(expected);
+    }
+
+    // 10-deep nested markdown fences hit MAX_NETRC_MARKDOWN_FENCE_DEPTH safely without runaway recursion.
+    const deepFenceOpen = Array.from({ length: 10 }, (_, idx) => `${'`'.repeat(14 - idx)}md`).join('\n');
+    const deepFenceClose = Array.from({ length: 10 }, (_, idx) => `${'`'.repeat(5 + idx)}`).join('\n');
+    const deepFenceDoc = `${deepFenceOpen}\nmachine deep.invalid\nlogin alice\npassword deep-sec\n${deepFenceClose}`;
+    const tDeepFence0 = performance.now();
+    const deepFenceOut = redactReviewInputText(deepFenceDoc);
+    expect(performance.now() - tDeepFence0).toBeLessThan(100);
+    expect(deepFenceOut).not.toContain('deep-sec');
+    expect(deepFenceOut).toContain('password [REDACTED]');
+
+    const f1PacketDoc = renderReviewInputDocument({
+      pr: 3871,
+      round: 2,
+      head_sha: HEAD,
+      closed_issues: [3861],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 3861,
+          title: 'F1 boundary packet render',
+          body: [
+            '## Goal',
+            '### Auth `machine issue.invalid login alice password ISSUE_HEADING_SEC`',
+            '> `machine issue2.invalid login bob',
+            'password "ISSUE_LAZY_INLINE_SEC"`',
+            '```',
+            '> default',
+            '> password',
+            '>   ISSUE_BARE_FENCE_SEC',
+            '```',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          'machine pr.invalid',
+          'login demo',
+          '`password "PR_AFTER_STANZA_SEC"`',
+          '',
+          'password "PR_SOLO_FIRST',
+          '',
+          'PR_SOLO_TAIL"',
+          '',
+          'password',
+          '',
+          'prose-word',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const s of ['ISSUE_HEADING_SEC', 'ISSUE_LAZY_INLINE_SEC', 'ISSUE_BARE_FENCE_SEC', 'PR_AFTER_STANZA_SEC', 'PR_SOLO_FIRST', 'PR_SOLO_TAIL']) {
+      expect(f1PacketDoc).not.toContain(s);
+    }
+    expect(f1PacketDoc).toContain('prose-word');
+
+    // Stress tests proving strict O(n log n) / O(n) worst-case under 100ms each.
+    const tTilde0 = performance.now();
+    expect(redactReviewInputText('~~~foo\n'.repeat(500))).toBe('~~~foo\n'.repeat(500));
+    expect(performance.now() - tTilde0).toBeLessThan(100);
+
+    const tUnfencedQuotes0 = performance.now();
+    const unfenced500Input = `machine ex.invalid\nlogin alice\npassword "unclosed-line\n${'login alice\npassword secret-pw\n'.repeat(500)}plain end\n`;
+    const unfenced500Out = redactReviewInputText(unfenced500Input);
+    expect(performance.now() - tUnfencedQuotes0).toBeLessThan(100);
+    expect(unfenced500Out).not.toContain('unclosed-line');
+    expect(unfenced500Out).not.toContain('secret-pw');
+    expect(unfenced500Out).toContain('plain end\n');
+
+    const tDeepQuotes0 = performance.now();
+    const staircaseQuotes = `${Array.from({ length: 200 }, (_, d) => `${'> '.repeat(d + 1)}~~~tag\n`).join('')}plain end\n`;
+    expect(redactReviewInputText(staircaseQuotes)).toBe(staircaseQuotes);
+    expect(performance.now() - tDeepQuotes0).toBeLessThan(100);
+
+    const tBqUnclosed0 = performance.now();
+    const bqUnclosedOut = redactReviewInputText('> machine ex.invalid\n> login alice\n> password "unclosed-bq\nplain\n\n'.repeat(250));
+    expect(performance.now() - tBqUnclosed0).toBeLessThan(100);
+    expect(bqUnclosedOut).not.toContain('unclosed-bq');
+
+    const tToggledBq0 = performance.now();
+    const toggledInput = `> > machine ex.invalid\n> > password "unclosed-d2\n${'> depth1 line\nplain line\n> > depth2 line\n'.repeat(200)}\n\n> password secret-after-toggled\n`;
+    const toggledOut = redactReviewInputText(toggledInput);
+    expect(performance.now() - tToggledBq0).toBeLessThan(100);
+    expect(toggledOut).not.toContain('unclosed-d2');
+    expect(toggledOut).not.toContain('secret-after-toggled');
+
+    const tDescendingBq0 = performance.now();
+    const descendingLazyChain = `${'> '.repeat(150)}password "u0\n${Array.from({ length: 149 }, (_, idx) => `${'> '.repeat(149 - idx)}continuation\n`).join('')}plain\n`;
+    const descendingOut = redactReviewInputText(descendingLazyChain);
+    expect(performance.now() - tDescendingBq0).toBeLessThan(100);
+    expect(descendingOut).not.toContain('u0');
+    expect(descendingOut).toContain('plain\n');
+
+    const packetDoc = renderReviewInputDocument({
+      pr: 44,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [104],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 104,
+          title: 'Sibling packet redaction',
+          body: [
+            '## Goal',
+            '> ```netrc',
+            '> machine issue.test',
+            '> login ci',
+            '> password #issue-hash-secret',
+            '> ```',
+            '> machine issue-esc.test',
+            '> login ci',
+            '> password issue-esc-part1\\',
+            '> issue-esc-part2',
+          ].join('\n'),
+        },
+      ],
+      pr_body: {
+        status: 'observed',
+        text: [
+          '````markdown',
+          'machine pr.test',
+          'login bot',
+          'password "pr-part1',
+          '```',
+          'pr-part2"',
+          '````',
+          '',
+          'machine pr-adj.test',
+          'login alice',
+          '',
+          'password "pr-adj-secret"login bob',
+        ].join('\n'),
+      },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:10:00Z', contexts: [] },
+    });
+    for (const secret of ['issue-hash-secret', 'issue-esc-part1', 'issue-esc-part2', 'pr-part1', 'pr-part2', 'pr-adj-secret']) {
+      expect(packetDoc).not.toContain(secret);
+    }
+    expect(packetDoc).toContain('> password [REDACTED]\n> ```');
+    expect(packetDoc).toContain('password [REDACTED]login bob');
+
+    const adversarialBody = [
+      `## ${'*a **b *c **d '.repeat(4400)}`,
+      '',
+      '## **Goal**',
+      'Formatted goal body.',
+      '',
+      '## [Do](https://example.test)',
+      '- Do item.',
+      '',
+      '## Acceptance ##',
+      '- Fast extraction item.',
+    ].join('\n');
+    const t0 = performance.now();
+    const sections = extractIssueReviewSections(adversarialBody);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+    expect(sections.Goal).toBe('Formatted goal body.');
+    expect(sections.Do).toBe('- Do item.');
+    expect(sections.Acceptance).toBe('- Fast extraction item.');
+
+    // PRRT_kwDORrcbFc6_bZtg (F5): deeply nested block containers and 2000-line staircases scale linearly and keep sections verbatim.
+    const heavyIssueBody = (prefix: string) => [
+      prefix,
+      '',
+      '## Goal',
+      'Exact goal text.',
+      '',
+      '## Do',
+      '- Exact do text.',
+      '',
+      '## Acceptance',
+      '- Exact acceptance text.',
+      '',
+      '## Out of scope',
+      '- Exact out of scope text.',
+    ].join('\n');
+    const staircase = (levels: number) => Array.from({ length: levels }, (_, idx) => `${'  '.repeat(idx)}- s${idx}`).join('\n');
+    const quoteListStaircase = (levels: number) => Array.from({ length: levels }, (_, idx) => `${'  '.repeat(idx)}> - s${idx}`).join('\n');
+    for (const [label, smallPrefix, largePrefix] of [
+      ['nested list markers (- )', '- '.repeat(2000), '- '.repeat(8000)],
+      ['nested blockquotes (> )', '> '.repeat(2000), '> '.repeat(8000)],
+      ['indented staircase (- s)', staircase(100), staircase(200)],
+      ['quote-list staircase (> - s)', quoteListStaircase(100), quoteListStaircase(200)],
+      ['alternating nested list (- a\\n  - b)', '- a\n  - b\n'.repeat(250), '- a\n  - b\n'.repeat(1000)],
+    ] as const) {
+      const smallBody = heavyIssueBody(smallPrefix);
+      const largeBody = heavyIssueBody(largePrefix);
+      expect(lowestScalingRatio(() => extractIssueReviewSections(smallBody), () => extractIssueReviewSections(largeBody)), label).toBeLessThan(8);
+      const heavySections = extractIssueReviewSections(largeBody);
+      expect(heavySections.Goal, label).toBe('Exact goal text.');
+      expect(heavySections.Do, label).toBe('- Exact do text.');
+      expect(heavySections.Acceptance, label).toBe('- Exact acceptance text.');
+      expect(heavySections['Out of scope'], label).toBe('- Exact out of scope text.');
+    }
+
+    const nestedHeadingsOnly = [
+      '> ## Acceptance',
+      '> Fake quoted acceptance.',
+      '',
+      '> > ## Acceptance',
+      '> > Fake doubly quoted acceptance.',
+      '',
+      '- ## Acceptance',
+      '  Fake list acceptance.',
+      '',
+      '    ## Acceptance',
+      '    Fake 4-space indented acceptance.',
+      '',
+      '```markdown',
+      '## Acceptance',
+      'Fake fenced acceptance.',
+      '```',
+      '',
+      '   ## Goal',
+      'Top-level 3-space ATX goal.',
+      '',
+      'Do',
+      '---',
+      '- Top-level Setext do.',
+    ].join('\n');
+    const nestedSections = extractIssueReviewSections(nestedHeadingsOnly);
+    expect(nestedSections.Goal).toBe('Top-level 3-space ATX goal.');
+    expect(nestedSections.Do).toBe('- Top-level Setext do.');
+    expect(nestedSections.Acceptance).toBeNull();
+
+    // Flattening nested list continuations must never fabricate top-level Setext headings or flush sections early.
+    const noFalseSetextFlush = [
+      '## Goal',
+      'Goal start.',
+      '',
+      '- a',
+      '  - b',
+      '  ## Fake',
+      '---',
+      'After nested fake heading.',
+      '',
+      '  - a',
+      '---',
+      'Goal end.',
+      '',
+      '## Acceptance',
+      '- Real acceptance.',
+    ].join('\n');
+    const flushChecked = extractIssueReviewSections(noFalseSetextFlush);
+    expect(flushChecked.Goal).toBe([
+      'Goal start.',
+      '',
+      '- a',
+      '  - b',
+      '  ## Fake',
+      '---',
+      'After nested fake heading.',
+      '',
+      '  - a',
+      '---',
+      'Goal end.',
+    ].join('\n'));
+    expect(flushChecked.Acceptance).toBe('- Real acceptance.');
+
+    // PRRT_kwDORrcbFc6_dUjP: nested markdown->netrc, direct netrc, inline code blockquoted stanzas, and continuation '>' preservation.
+    const nestedMdNetrc = [
+      '````markdown',
+      '```netrc',
+      '> machine example.invalid login demo',
+      '> password "sample_head',
+      '>',
+      '> sample_tail"',
+      '```',
+      '````',
+    ].join('\n');
+    const redactedNestedMdNetrc = redactReviewInputText(nestedMdNetrc);
+    expect(redactedNestedMdNetrc).not.toContain('sample_head');
+    expect(redactedNestedMdNetrc).not.toContain('sample_tail');
+    expect(redactedNestedMdNetrc).toContain('> password [REDACTED]');
+
+    const directNetrcBq = [
+      '```netrc',
+      '> machine example.invalid login demo',
+      '> password "direct_head',
+      '>',
+      '> direct_tail"',
+      '```',
+    ].join('\n');
+    const redactedDirectNetrcBq = redactReviewInputText(directNetrcBq);
+    expect(redactedDirectNetrcBq).not.toContain('direct_head');
+    expect(redactedDirectNetrcBq).not.toContain('direct_tail');
+    expect(redactedDirectNetrcBq).toContain('> password [REDACTED]');
+
+    const inlineBq = '`> machine inline.invalid login demo password inline_bq_secret`';
+    const redactedInlineBq = redactReviewInputText(inlineBq);
+    expect(redactedInlineBq).toBe('`> machine inline.invalid login demo password [REDACTED]`');
+
+    const literalGtContinuations = [
+      '```netrc',
+      'machine lit1.invalid',
+      'password',
+      '>SAMPLE_LIT1',
+      '',
+      '> machine lit2.invalid',
+      '> password',
+      '> >SAMPLE_LIT2',
+      '',
+      'machine lit3.invalid',
+      'password "prefix',
+      '> synthetic-sentinel"',
+      '```',
+      '',
+      'password',
+      '>SAMPLE_OUTER',
+      '',
+      '> password',
+      '> >SAMPLE_OUTER2',
+    ].join('\n');
+    const redactedLiteralGt = redactReviewInputText(literalGtContinuations);
+    for (const secret of ['SAMPLE_LIT1', 'SAMPLE_LIT2', 'synthetic-sentinel', 'SAMPLE_OUTER', 'SAMPLE_OUTER2']) {
+      expect(redactedLiteralGt).not.toContain(secret);
+    }
+    expect(redactedLiteralGt).toContain('password\n[REDACTED]');
+    expect(redactedLiteralGt).toContain('> password\n> [REDACTED]');
+    expect(redactedLiteralGt).toContain('password [REDACTED]');
+
+    const nestedNetrcDoc = renderReviewInputDocument({
+      pr: 45,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [105],
+      issue_reads: [
+        {
+          status: 'observed',
+          issue: 105,
+          title: 'HTML comment terminator and nested markdown->netrc',
+          body: [
+            '<!--',
+            'template directions',
+            '    -->',
+            '',
+            '## Goal',
+            'Issue goal after template comment.',
+            '',
+            '## Do',
+            '- First do.',
+            '',
+            '## Acceptance',
+            '- Pass check.',
+            '',
+            '## Out of scope',
+            '- Out item.',
+          ].join('\n'),
+        },
+      ],
+      pr_body: { status: 'observed', text: nestedMdNetrc },
+      comments: { truncated: false, comments: [] },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:15:00Z', contexts: [] },
+    });
+    expect(nestedNetrcDoc).not.toContain('sample_head');
+    expect(nestedNetrcDoc).not.toContain('sample_tail');
+    expect(nestedNetrcDoc).toContain('> password [REDACTED]');
+    expect(nestedNetrcDoc).toContain('Issue goal after template comment.');
+    expect(nestedNetrcDoc).toContain('- Pass check.');
+
+    // PRRT_kwDORrcbFc6_dUjU: indented HTML block terminators stay intact across 4-space HTML types and deep comment lists.
+    for (const htmlOpenClose of [
+      ['<!--', 'template directions', '    -->'],
+      ['<!--', '- note', '    - note -->'],
+      ['<pre>', 'indented pre body', '    </pre>'],
+      ['<?xml', 'processing instruction', '    ?>'],
+      ['<![CDATA[', 'cdata body', '    ]]>'],
+      ['<!DOCTYPE html', 'doctype declaration', '    >'],
+    ] as const) {
+      const htmlIssueBody = [
+        ...htmlOpenClose,
+        '',
+        '## Goal',
+        'Goal intact.',
+        '',
+        '## Do',
+        '- Do intact.',
+        '',
+        '## Acceptance',
+        '- Acceptance intact.',
+        '',
+        '## Out of scope',
+        '- Scope intact.',
+      ].join('\n');
+      const extracted = extractIssueReviewSections(htmlIssueBody);
+      expect(extracted.Goal, htmlOpenClose.join(' | ')).toBe('Goal intact.');
+      expect(extracted.Do, htmlOpenClose.join(' | ')).toBe('- Do intact.');
+      expect(extracted.Acceptance, htmlOpenClose.join(' | ')).toBe('- Acceptance intact.');
+      expect(extracted['Out of scope'], htmlOpenClose.join(' | ')).toBe('- Scope intact.');
+    }
+
+    const deepCommentListBody = `<!--\n${'- '.repeat(8000)}-->\n\n## Goal\nAfter comment.`;
+    expect(extractIssueReviewSections(deepCommentListBody).Goal).toBe('After comment.');
+
+    // PRRT_kwDORrcbFc6_d2mQ (F3): HTML declaration '>' terminators stay intact inside open lists (with or without nested marker).
+    for (const htmlOpenClose of [
+      ['<!DOCTYPE html', '- list line', '    >'],
+      ['<!DOCTYPE html', '- list line', '    - >'],
+    ] as const) {
+      const listHtmlBody = [
+        ...htmlOpenClose,
+        '',
+        '## Goal',
+        'Goal after list HTML.',
+        '',
+        '## Do',
+        '- Do after list HTML.',
+        '',
+        '## Acceptance',
+        '- Acceptance after list HTML.',
+        '',
+        '## Out of scope',
+        '- Scope after list HTML.',
+      ].join('\n');
+      const extracted = extractIssueReviewSections(listHtmlBody);
+      expect(extracted.Goal, htmlOpenClose.join(' | ')).toBe('Goal after list HTML.');
+      expect(extracted.Do, htmlOpenClose.join(' | ')).toBe('- Do after list HTML.');
+      expect(extracted.Acceptance, htmlOpenClose.join(' | ')).toBe('- Acceptance after list HTML.');
+      expect(extracted['Out of scope'], htmlOpenClose.join(' | ')).toBe('- Scope after list HTML.');
+
+      const docAfterHtml = renderReviewInputDocument({
+        pr: 46,
+        round: 1,
+        head_sha: HEAD,
+        closed_issues: [106],
+        issue_reads: [{ status: 'observed', issue: 106, title: 'List HTML terminator', body: listHtmlBody }],
+        pr_body: { status: 'observed', text: 'Closes #106' },
+        required_check: { status: 'success', completed_at: '2026-12-03T10:15:00Z', contexts: [] },
+      });
+      expect(docAfterHtml).toContain('Goal after list HTML.');
+      expect(docAfterHtml).toContain('- Acceptance after list HTML.');
+    }
+
+    // PRRT_kwDORrcbFc6_d2mM (F2): Chinese issue-flow template headings match while unrelated headings stay excluded.
+    const zhBody = [
+      '## 现状（main@sha）',
+      'Excluded status line.',
+      '',
+      '## 模块与位置',
+      'Excluded module line.',
+      '',
+      '## 边界',
+      'Excluded boundary line.',
+      '',
+      '## 目标',
+      '实现中文标题提取。',
+      '',
+      '## 要做的',
+      '- 支持要做的段落。',
+      '',
+      '## 验收',
+      '- 验收条件通过。',
+      '',
+      '## 不做',
+      '- 不做无关变更。',
+    ].join('\n');
+    const zhSections = extractIssueReviewSections(zhBody);
+    expect(zhSections).toEqual({
+      Goal: '实现中文标题提取。',
+      Do: '- 支持要做的段落。',
+      Acceptance: '- 验收条件通过。',
+      'Out of scope': '- 不做无关变更。',
+    });
+    const zhDoc = renderReviewInputDocument({
+      pr: 47,
+      round: 1,
+      head_sha: HEAD,
+      closed_issues: [107],
+      issue_reads: [{ status: 'observed', issue: 107, title: '中文模板', body: zhBody }],
+      pr_body: { status: 'observed', text: 'Closes #107' },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:20:00Z', contexts: [] },
+    });
+    expect(zhDoc).toContain('实现中文标题提取。');
+    expect(zhDoc).toContain('- 验收条件通过。');
+    for (const excluded of ['Excluded status line.', 'Excluded module line.', 'Excluded boundary line.']) {
+      expect(zhDoc).not.toContain(excluded);
+    }
+
+    expect(extractIssueReviewSections('## 目标 / Goal\nG1.').Goal).toBe('G1.');
+    expect(extractIssueReviewSections('## Goal / 目标\nG2.\n\n## 1.2 / 要做的\nD1.\n\n## **验收**\nA1.\n\n## 不做\nO1.')).toEqual({
+      Goal: 'G2.',
+      Do: 'D1.',
+      Acceptance: 'A1.',
+      'Out of scope': 'O1.',
+    });
+    expect(extractIssueReviewSections('## **目标**\nBold zh goal.')).toEqual({
+      Goal: 'Bold zh goal.',
+      Do: null,
+      Acceptance: null,
+      'Out of scope': null,
+    });
+
+    // PRRT_kwDORrcbFc6_d2mK (F1): non-main base_ref / base_sha render in reviewInputDocument and reviewPacket (full & delta).
+    const BASE_SHA = 'e'.repeat(40);
+    const nonMainDoc = renderReviewInputDocument({
+      pr: 48,
+      round: 1,
+      head_sha: HEAD,
+      base_ref: 'release/v1.x',
+      base_sha: BASE_SHA,
+      closed_issues: [],
+      issue_reads: [],
+      pr_body: { status: 'observed', text: 'Release patch' },
+      required_check: { status: 'success', completed_at: '2026-12-03T10:25:00Z', contexts: [] },
+    });
+    expect(nonMainDoc).toContain(`Subject SHA: ${HEAD}\nBase ref: release/v1.x\nBase SHA: ${BASE_SHA}\nFull PR diff base: release/v1.x (${BASE_SHA}) — use \`git diff ${BASE_SHA}...${HEAD}\` for the full PR diff.`);
+    const fullPacket = reviewPacket(
+      {
+        pr: 48,
+        action: 'start',
+        head_ref: 'fix/release',
+        head_sha: HEAD,
+        base_ref: 'release/v1.x',
+        base_sha: BASE_SHA,
+        tier: 'medium',
+        round: 1,
+        seats: [{ seat: 'gatekeeper', reviewer_family: 'openai', delta_from: null }],
+        writer_models: ['gemini-4-hydrogen-xhigh'],
+        writer_family: 'google',
+      },
+      { seat: 'gatekeeper', reviewer_family: 'openai', delta_from: null },
+      'codex',
+    );
+    expect(fullPacket).toContain(`PR base for the full diff: release/v1.x (${BASE_SHA}). Compare ${BASE_SHA}...${HEAD} instead of assuming main.`);
+    expect(fullPacket).toContain('Grade only the lines that the PR changes; a defect that release/v1.x already has is a P3.');
+    const deltaPacket = reviewPacket(
+      {
+        pr: 48,
+        action: 'start',
+        head_ref: 'fix/release',
+        head_sha: HEAD,
+        base_ref: 'release/v1.x',
+        base_sha: BASE_SHA,
+        tier: 'medium',
+        round: 2,
+        seats: [{ seat: 'gatekeeper', reviewer_family: 'openai', delta_from: 'd'.repeat(40) }],
+        writer_models: ['gemini-4-hydrogen-xhigh'],
+        writer_family: 'google',
+      },
+      { seat: 'gatekeeper', reviewer_family: 'openai', delta_from: 'd'.repeat(40) },
+      'codex',
+    );
+    expect(deltaPacket).toContain(`PR base: release/v1.x (${BASE_SHA}).`);
+    expect(deltaPacket).not.toContain('instead of assuming main');
+    expect(deltaPacket).toContain('Grade only the lines that the PR changes; a defect that release/v1.x already has is a P3.');
   });
 });

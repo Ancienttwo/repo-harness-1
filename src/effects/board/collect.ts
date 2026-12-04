@@ -19,7 +19,7 @@ import { collectPullRequestMergeReadiness } from '../publication/merge-readiness
 import { readAutopilotStateIfGitRepo } from './autopilot-store';
 import { BLOCKED_BY, COMMENTS, ISSUE_FIELDS, PULL_REQUEST_FIELDS, decodeDailyRun, decodeRequiredContexts, followCursor, parentComments, readExternalBlockers } from './collect-github';
 import { acceptanceMerge, boardReadinessTransport, defaultBranchPolicy, fixDeltaFiles, i3Paths, tierEvidence } from './collect-review-evidence';
-import { carriedPassContext } from '../../core/board/review-rules';
+import { carriedPassContext, round3FixCheckContext } from '../../core/board/review-rules';
 import type { RetroRunV1 } from '../../core/board/retro';
 import { execution, seatBranch, tooling } from './collect-seat-observations';
 import { createKeyedSources, readinessKey, type KeyedSources } from './keyed-sources';
@@ -496,10 +496,20 @@ export function collectBoardThrough(input: BoardCollectInput, sources: KeyedSour
   });
   for (const read of pullRequests) {
     if (read.state !== 'open') continue;
-    const subject = carriedPassContext(read).subject_sha;
-    if (subject === null) continue;
+    const hops = [...carriedPassContext(read).hops];
+    const r3Hop = round3FixCheckContext(read)?.hop;
+    if (r3Hop !== undefined && r3Hop.blocking_paths !== null && r3Hop.blocking_paths.length > 0 && !hops.some(hop => hop.from === r3Hop.from && hop.to === r3Hop.to)) {
+      hops.push(r3Hop);
+    }
+    if (hops.length === 0) continue;
     const current = evidence.get(read.number);
-    if (current !== undefined) evidence.set(read.number, { ...current, fix_delta_files: fixDeltaFiles(gh, repository, subject, read.head_sha) });
+    if (current === undefined) continue;
+    const collectedHops = hops.map(hop => ({ from: hop.from, to: hop.to, files: fixDeltaFiles(gh, repository, hop.from, hop.to) }));
+    evidence.set(read.number, {
+      ...current,
+      fix_delta_files: collectedHops.length === 1 ? collectedHops[0]!.files : undefined,
+      fix_delta_hops: collectedHops,
+    });
   }
   const seats = execution(input.host, String(input.parent), parent.repository.database_id, new Set(parent.sub_issues.map(issue => String(issue.number))),
     new Set(linked.map(read => String(read.number))), observedAt, seatTerminalsWithBranches, seatScreenHash);

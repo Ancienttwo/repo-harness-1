@@ -1,3 +1,5 @@
+import { parseAcceptanceRecordFindingLine } from '../review/review-publish';
+
 export class BoardSourceError extends Error {
   constructor(message: string) {
     super(`board source invalid: ${message}`);
@@ -260,29 +262,20 @@ export interface AcceptanceRecordFindingV1 {
   readonly path: string | null;
 }
 
-// A finding bullet of `review publish`: `- <severity> <id> at <path>:<line>: ...`, or `- P3 <id>: ...` for a NIT.
-const RECORD_FINDING = /^- (P[0-3]) ([^\s:]+)(?: at (.+?):([1-9][0-9]*): | at |: )/u;
-
 /**
- * Parse every non-empty line after `Findings:` in an `acceptance record` using one shared shape.
+ * Parse every non-empty line after `Findings:` in an `acceptance record` using `parseAcceptanceRecordFindingLine`.
  * A missing section, no line, or any malformed line returns null so callers fail closed.
  */
-function parseRecordFindingEntries(comment: BoardCommentV1): readonly AcceptanceRecordFindingV1[] | null {
+export function parseRecordFindingEntries(comment: BoardCommentV1): readonly AcceptanceRecordFindingV1[] | null {
   const lines = comment.body.replace(/\r\n/gu, '\n').split('\n');
   const start = lines.findIndex(line => line.trim() === 'Findings:');
   if (start < 0) return null;
   const entries: AcceptanceRecordFindingV1[] = [];
   for (const line of lines.slice(start + 1)) {
     if (line.trim() === '') continue;
-    const match = RECORD_FINDING.exec(line);
-    if (match === null) return null;
-    const rawPath = match[3] ?? null;
-    if (rawPath !== null && (rawPath.trim() === '' || rawPath !== rawPath.trim())) return null;
-    entries.push(Object.freeze({
-      severity: match[1] as AcceptanceRecordFindingV1['severity'],
-      id: match[2]!,
-      path: rawPath,
-    }));
+    const parsed = parseAcceptanceRecordFindingLine(line);
+    if (parsed === null) return null;
+    entries.push(parsed);
   }
   return entries.length === 0 ? null : Object.freeze(entries);
 }
