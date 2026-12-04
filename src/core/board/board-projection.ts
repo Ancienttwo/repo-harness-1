@@ -98,7 +98,7 @@ function projectBoardItems(
 }
 
 /** True when any linked issue on this board PR carries the `touches:credentials` label. */
-function linksTouchCredentials(
+export function linksTouchCredentials(
   links: { readonly closes: readonly number[]; readonly refs: readonly number[] },
   subIssues: readonly Pick<BoardSubIssueReadV1, 'number' | 'labels'>[],
 ): boolean {
@@ -176,6 +176,11 @@ function projectBoardPullRequest(
     closes: Object.freeze(closes),
     refs: Object.freeze(refs),
     files: read.files,
+    ...(read.state === 'open' ? {
+      body: read.body,
+      file_additions: read.files === null ? null : (read.file_additions ?? null),
+      rename_sources: read.files === null || renameSources == null ? null : Object.freeze([...renameSources]),
+    } : {}),
     cleared_hazard_paths: Object.freeze(cleared),
     required_check: check,
     ...(read.state === 'open' && read.is_draft ? { draft_fast_check: draftFastCheck(read) } : {}),
@@ -224,7 +229,10 @@ function projectBoardItem(
 function assertBoardPathOwners(pathOwners: BoardPathOwnersV1, pullRequests: readonly BoardPullRequestV1[]): void {
   if (pathOwners.status !== 'observed') return;
   const owned = new Set(pathOwners.owners.map(owner => owner.path));
-  const missing = pullRequests.filter(pr => pr.state === 'open').flatMap(pr => pr.files ?? []).find(path => !owned.has(path));
+  const missing = pullRequests
+    .filter(pr => pr.state === 'open')
+    .flatMap(pr => [...(pr.files ?? []), ...(pr.rename_sources ?? [])])
+    .find(path => !owned.has(path));
   if (missing !== undefined) throw new Error(`board input has no path owner for ${missing}`);
 }
 
