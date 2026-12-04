@@ -3,7 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, posix } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { discoverPathReferences, loadPathReferences, savePathReferences, sourceKey } from './ci-path-consumers';
+import {
+  cliRouters, cliUsages, discoverCliHelperCalls, discoverPathReferences, loadPathReferences, savePathReferences, sourceKey,
+  type CliBuilderSpec, type CliHelperTarget, type CliPrefixRunner, type CliRouterInfo, type PathReference,
+} from './ci-path-consumers';
 import { isDocumentationPath, PROJECTION_DIRECTORY, PROJECTION_MANIFEST, projectionOutputs } from '../src/core/ci/documentation-path';
 import { loadTestDurations, planShards } from './select-test-suite';
 
@@ -58,6 +61,357 @@ export async function selectAffectedTests(paths: readonly string[], sources: Rea
 
 /** Every CI test job sources this runner. */
 const CI_TEST_RUNNER = 'scripts/lib/ci-run-tests.sh';
+const CLI_ROUTER_ENTRY = 'src/cli/index.ts';
+
+function resolveLocalCandidates(fromFile: string, specifier: string, candidates: ReadonlySet<string>): string[] {
+  const relativePath = posix.normalize(posix.join(dirname(fromFile), specifier));
+  return [relativePath, `${relativePath}.ts`, `${relativePath}.tsx`, `${relativePath}/index.ts`, `${relativePath}/index.tsx`]
+    .filter(dependency => candidates.has(dependency));
+}
+
+function selectRouterBuilder(router: CliRouterInfo): CliBuilderSpec | undefined {
+  return router.builders.buildProgram ?? router.builders['<top>'];
+}
+
+/**
+ * Treat `src/cli/index.ts` as a command router (and single-builder command modules with inline subcommands
+ * such as `src/cli/commands/board.ts` as subcommand routers).
+ *
+ * A consumer with resolved CLI command argv depends on `src/cli/index.ts` itself plus the resolved command
+ * module(s); any consumer whose CLI usage cannot be resolved keeps the full edge (`src/cli/index.ts#all`).
+ */
+async function buildRouterAwareGraph(
+  allEntries: readonly (readonly [string, string])[],
+  candidates: ReadonlySet<string>,
+  references: ReadonlyMap<string, ReadonlyMap<string, boolean>>,
+  rootedReferences: ReadonlyMap<string, ReadonlyMap<string, boolean>>,
+  pathReferences: ReadonlyMap<string, PathReference[]>,
+  reverse: Map<string, Set<string>>,
+  data: Map<string, Set<string>>,
+  add: (graph: Map<string, Set<string>>, dependency: string, consumer: string) => void,
+): Promise<boolean> {
+  const variantsByFile = new Map<string, string[]>();
+  for (const [file, source] of allEntries) {
+    if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+    const list = variantsByFile.get(file) ?? [];
+    if (!list.includes(source)) list.push(source);
+    variantsByFile.set(file, list);
+  }
+  const cliSources = variantsByFile.get(CLI_ROUTER_ENTRY) ?? [];
+  const cliParsed = cliSources.map(source => ({ source, router: cliRouters.get(sourceKey(CLI_ROUTER_ENTRY, source)) }))
+    .filter((item): item is { source: string; router: NonNullable<typeof item.router> } => {
+      if (!item.router) return false;
+      const builder = selectRouterBuilder(item.router);
+      return !!builder && (Object.keys(builder.inlineCommands).length > 0 || builder.addedCommands.length > 0);
+    });
+  if (!cliParsed.length) return false;
+
+  const CLI_ALL = `${CLI_ROUTER_ENTRY}#all`;
+  const CLI_VERSION_NODE = `${CLI_ROUTER_ENTRY}#--version`;
+  add(reverse, CLI_ROUTER_ENTRY, CLI_ALL);
+
+  const subcommandRouters = new Map<string, { moduleFile: string; booleanOptions: Set<string>; subcommands: Set<string> }>();
+  const subcommandRouterFiles = new Set<string>();
+  const wiredSubRouters = new Set<string>();
+
+  const wireSubcommandRouter = (cmdName: string, builderFile: string, exportName: string): boolean => {
+    const fileSources = variantsByFile.get(builderFile) ?? [];
+    const parsed = fileSources.map(source => cliRouters.get(sourceKey(builderFile, source)))
+      .filter((r): r is NonNullable<typeof r> => !!r);
+    if (!parsed.length) return false;
+    // Only split single-builder command modules whose subcommands all resolve statically.
+    if (!parsed.every(r => Object.keys(r.builders).length === 1 && !!r.builders[exportName]
+      && Object.keys(r.builders[exportName]!.inlineCommands).length >= 2 && !r.builders[exportName]!.unresolved)) {
+      return false;
+    }
+    subcommandRouterFiles.add(builderFile);
+    const info = subcommandRouters.get(cmdName) ?? { moduleFile: builderFile, booleanOptions: new Set<string>(), subcommands: new Set<string>() };
+    subcommandRouters.set(cmdName, info);
+    const subAll = `${builderFile}#all`;
+    for (const router of parsed) {
+      const spec = router.builders[exportName]!;
+      for (const flag of spec.booleanOptions) info.booleanOptions.add(flag);
+      for (const subName of Object.keys(spec.inlineCommands)) info.subcommands.add(subName);
+    }
+    if (!wiredSubRouters.has(builderFile)) {
+      wiredSubRouters.add(builderFile);
+      add(reverse, builderFile, subAll);
+      for (const router of parsed) {
+        const spec = router.builders[exportName]!;
+        for (const [subName, specs] of Object.entries(spec.inlineCommands)) {
+          const subNode = `${builderFile}#${subName}`;
+          add(reverse, builderFile, subNode);
+          for (const raw of specs) {
+            for (const dep of resolveLocalCandidates(builderFile, raw, candidates)) {
+              add(reverse, dep, subNode);
+              add(reverse, dep, subAll);
+            }
+          }
+        }
+        for (const raw of spec.sharedSpecifiers) {
+          for (const dep of resolveLocalCandidates(builderFile, raw, candidates)) add(reverse, dep, builderFile);
+        }
+        // Any static import not tracked by the AST router fails closed onto the module node.
+        const tracked = new Set(router.allSpecifiers);
+        for (const source of fileSources) {
+          const imports = new Bun.Transpiler({ loader: builderFile.endsWith('x') ? 'tsx' : 'ts', tsconfig: { compilerOptions: { jsx: 'react' } } })
+            .scanImports(source.replace(/^#![^\n]*$/gm, '')).map(entry => entry.path);
+          for (const raw of imports) {
+            if (!raw.startsWith('.') || tracked.has(raw)) continue;
+            for (const dep of resolveLocalCandidates(builderFile, raw, candidates)) add(reverse, dep, builderFile);
+          }
+        }
+      }
+    }
+    add(reverse, subAll, `${CLI_ROUTER_ENTRY}#${cmdName}`);
+    add(reverse, subAll, CLI_ALL);
+    return true;
+  };
+
+  // Wire incoming edges of `src/cli/index.ts`.
+  for (const { source, router } of cliParsed) {
+    const builder = selectRouterBuilder(router)!;
+    for (const raw of router.versionSpecifiers) {
+      add(reverse, CLI_ROUTER_ENTRY, CLI_VERSION_NODE);
+      for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) {
+        add(reverse, dep, CLI_VERSION_NODE);
+        add(reverse, dep, CLI_ALL);
+      }
+    }
+    for (const [expName, specs] of Object.entries(router.exportSpecifiers)) {
+      const expNode = `${CLI_ROUTER_ENTRY}#export:${expName}`;
+      add(reverse, CLI_ROUTER_ENTRY, expNode);
+      for (const raw of specs) {
+        for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) {
+          add(reverse, dep, expNode);
+          add(reverse, dep, CLI_ALL);
+        }
+      }
+    }
+    for (const [cmdName, specs] of Object.entries(builder.inlineCommands)) {
+      const cmdNode = `${CLI_ROUTER_ENTRY}#${cmdName}`;
+      add(reverse, CLI_ROUTER_ENTRY, cmdNode);
+      for (const raw of specs) {
+        for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) {
+          add(reverse, dep, cmdNode);
+          add(reverse, dep, CLI_ALL);
+        }
+      }
+    }
+    for (const added of builder.addedCommands) {
+      let cmdName: string | null = null;
+      let builderFile: string | null = null;
+      if (added.builder) {
+        builderFile = resolveLocalCandidates(CLI_ROUTER_ENTRY, added.builder.specifier, candidates)[0] ?? null;
+        if (builderFile) {
+          for (const childSource of variantsByFile.get(builderFile) ?? []) {
+            const childRouter = cliRouters.get(sourceKey(builderFile, childSource));
+            const childBuilder = childRouter?.builders[added.builder.exportName];
+            if (childBuilder?.command) { cmdName = childBuilder.command; break; }
+          }
+        }
+      }
+      if (!cmdName) {
+        for (const raw of added.specifiers) {
+          for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) add(reverse, dep, CLI_ROUTER_ENTRY);
+        }
+        continue;
+      }
+      const cmdNode = `${CLI_ROUTER_ENTRY}#${cmdName}`;
+      add(reverse, CLI_ROUTER_ENTRY, cmdNode);
+      if (added.inspectsAll) add(reverse, CLI_ALL, cmdNode);
+      const isSubRouter = !added.inspectsAll && !!builderFile && !!added.builder
+        && wireSubcommandRouter(cmdName, builderFile, added.builder.exportName);
+      for (const raw of added.specifiers) {
+        for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) {
+          if (isSubRouter && dep === builderFile) continue;
+          add(reverse, dep, cmdNode);
+          add(reverse, dep, CLI_ALL);
+          if (isSubRouter) add(reverse, dep, `${CLI_ROUTER_ENTRY}#${cmdName}:ports`);
+        }
+      }
+    }
+    const shared = builder.unresolved ? router.allSpecifiers : builder.sharedSpecifiers;
+    for (const raw of shared) {
+      for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) add(reverse, dep, CLI_ROUTER_ENTRY);
+    }
+    // Fail closed for any static import or path reference in `src/cli/index.ts` not covered above.
+    const tracked = new Set(router.allSpecifiers);
+    const imports = new Bun.Transpiler({ loader: 'ts', tsconfig: { compilerOptions: { jsx: 'react' } } })
+      .scanImports(source.replace(/^#![^\n]*$/gm, '')).map(entry => entry.path);
+    for (const raw of imports) {
+      if (!raw.startsWith('.') || tracked.has(raw)) continue;
+      for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, raw, candidates)) add(reverse, dep, CLI_ROUTER_ENTRY);
+    }
+    for (const entry of pathReferences.get(sourceKey(CLI_ROUTER_ENTRY, source)) ?? []) {
+      const wildcard = entry.path.indexOf('*');
+      const literal = wildcard >= 0 ? entry.path.slice(0, wildcard).replace(/\/$/, '') : entry.path;
+      if (!literal) continue;
+      for (const [dep, directory] of (entry.rooted ? rootedReferences : references).get(literal) ?? []) {
+        if (directory && entry.operation === 'constructed') continue;
+        add(directory && entry.operation !== 'execute' ? data : reverse, dep, CLI_ROUTER_ENTRY);
+      }
+      if (entry.rooted) continue;
+      for (const dep of resolveLocalCandidates(CLI_ROUTER_ENTRY, literal, candidates)) add(reverse, dep, CLI_ROUTER_ENTRY);
+    }
+  }
+
+  // Collect cross-file prefix runners (`startAttentionWatch`, `startAdvisorTimer`) and CLI helper runners (`runStateCli`, `runCliInProcess`, `RULES_CLI_ENTRY`).
+  const prefixRunnersByFile = new Map<string, Map<string, CliPrefixRunner>>();
+  const helperTargets = new Map<string, CliHelperTarget>();
+  for (const [file, sourcesList] of variantsByFile) {
+    for (const source of sourcesList) {
+      const usage = cliUsages.get(sourceKey(file, source));
+      if (!usage) continue;
+      if (usage.exportedPrefixRunners.length) {
+        const map = prefixRunnersByFile.get(file) ?? new Map<string, CliPrefixRunner>();
+        for (const runner of usage.exportedPrefixRunners) map.set(runner.name, runner);
+        prefixRunnersByFile.set(file, map);
+      }
+      if (usage.resolved && (usage.exportedRunners.length || usage.exportedCliVars.length)) {
+        const existing = helperTargets.get(file);
+        helperTargets.set(file, {
+          file,
+          runners: existing ? [...existing.runners, ...usage.exportedRunners] : [...usage.exportedRunners],
+          cliVars: existing ? [...new Set([...existing.cliVars, ...usage.exportedCliVars])] : [...usage.exportedCliVars],
+        });
+      }
+    }
+  }
+
+  type CliConsumerRecord = { hasImport: boolean; hasExecuteRef: boolean; hasNonLiteralRef: boolean; sources: string[] };
+  const cliConsumers = new Map<string, CliConsumerRecord>();
+  const helperCallerEntries = new Map<string, string>();
+  const noteCliConsumer = (file: string, source: string, flags: { imp?: boolean; exec?: boolean; nonLit?: boolean }) => {
+    if (file === CLI_ROUTER_ENTRY) return;
+    const rec = cliConsumers.get(file) ?? { hasImport: false, hasExecuteRef: false, hasNonLiteralRef: false, sources: [] };
+    if (flags.imp) rec.hasImport = true;
+    if (flags.exec) rec.hasExecuteRef = true;
+    if (flags.nonLit) rec.hasNonLiteralRef = true;
+    if (!rec.sources.includes(source)) rec.sources.push(source);
+    cliConsumers.set(file, rec);
+  };
+
+  for (const [file, source] of allEntries) {
+    if (!/\.[cm]?[jt]sx?$/.test(file) || file === CLI_ROUTER_ENTRY) continue;
+    const imports = new Bun.Transpiler({ loader: file.endsWith('x') ? 'tsx' : 'ts', tsconfig: { compilerOptions: { jsx: 'react' } } })
+      .scanImports(source.replace(/^#![^\n]*$/gm, '')).map(entry => entry.path);
+    for (const raw of imports) {
+      for (const dependency of resolveLocalCandidates(file, raw, candidates)) {
+        if (dependency === CLI_ROUTER_ENTRY) {
+          noteCliConsumer(file, source, { imp: true });
+          continue;
+        }
+        if (helperTargets.has(dependency)) helperCallerEntries.set(file, source);
+        if (subcommandRouterFiles.has(file)) continue;
+        add(reverse, dependency, file);
+        if (subcommandRouterFiles.has(dependency)) add(reverse, `${dependency}#all`, file);
+      }
+    }
+    for (const entry of pathReferences.get(sourceKey(file, source)) ?? []) {
+      const wildcard = entry.path.indexOf('*');
+      const literal = wildcard >= 0 ? entry.path.slice(0, wildcard).replace(/\/$/, '') : entry.path;
+      if (!literal) continue;
+      for (const [dependency, directory] of (entry.rooted ? rootedReferences : references).get(literal) ?? []) {
+        if (directory && entry.operation === 'constructed') continue;
+        if (dependency === CLI_ROUTER_ENTRY) {
+          if (directory && entry.operation !== 'execute') add(data, dependency, file);
+          else noteCliConsumer(file, source, { exec: entry.operation === 'execute', nonLit: entry.operation !== 'literal' });
+          continue;
+        }
+        add(directory && entry.operation !== 'execute' ? data : reverse, dependency, file);
+        if (!directory && subcommandRouterFiles.has(dependency)) add(reverse, `${dependency}#all`, file);
+      }
+      if (entry.rooted) continue;
+      for (const dependency of resolveLocalCandidates(file, literal, candidates)) {
+        if (dependency === CLI_ROUTER_ENTRY) {
+          noteCliConsumer(file, source, { exec: entry.operation === 'execute', nonLit: entry.operation !== 'literal' });
+          continue;
+        }
+        add(reverse, dependency, file);
+        if (subcommandRouterFiles.has(dependency)) add(reverse, `${dependency}#all`, file);
+      }
+    }
+  }
+
+  const wireCommandToConsumer = (cmdPath: readonly string[], consumer: string) => {
+    const top = cmdPath[0];
+    if (!top) { add(reverse, CLI_ALL, consumer); return; }
+    if (top === '--version' || top === '-V') { add(reverse, CLI_VERSION_NODE, consumer); return; }
+    const subRouter = subcommandRouters.get(top);
+    if (subRouter) {
+      let sub: string | null = null;
+      if (cmdPath[1] && !cmdPath[1].startsWith('-')) sub = cmdPath[1];
+      else if (cmdPath[1] && subRouter.booleanOptions.has(cmdPath[1]) && cmdPath[2] && !cmdPath[2].startsWith('-')) sub = cmdPath[2];
+      if (sub !== null) {
+        if (subRouter.subcommands.has(sub)) add(reverse, `${subRouter.moduleFile}#${sub}`, consumer);
+        else add(reverse, subRouter.moduleFile, consumer);
+        add(reverse, `${CLI_ROUTER_ENTRY}#${top}:ports`, consumer);
+      } else {
+        add(reverse, `${CLI_ROUTER_ENTRY}#${top}`, consumer);
+      }
+      return;
+    }
+    add(reverse, `${CLI_ROUTER_ENTRY}#${top}`, consumer);
+  };
+
+  for (const [file, rec] of cliConsumers) {
+    // Changing `src/cli/index.ts` itself ALWAYS selects every CLI consumer.
+    add(reverse, CLI_ROUTER_ENTRY, file);
+    let allResolved = true;
+    const routedCommands: Array<{ cmd: string[]; targets: string[] }> = [];
+    const exportsUsed = new Set<string>();
+    const subRouterForFile = subcommandRouterFiles.has(file)
+      ? [...subcommandRouters.values()].find(info => info.moduleFile === file) : undefined;
+    for (const source of rec.sources) {
+      const usage = cliUsages.get(sourceKey(file, source));
+      if (!usage) {
+        // Pure suffix literal or fs-stat/read without static import or launcher execute depends only on `src/cli/index.ts` itself.
+        if (rec.hasImport || rec.hasExecuteRef) allResolved = false;
+        continue;
+      }
+      if (!usage.resolved) { allResolved = false; continue; }
+      for (const cmd of usage.commands) routedCommands.push({ cmd, targets: [file] });
+      for (const exp of usage.exports) exportsUsed.add(exp);
+      for (const delegation of usage.prefixDelegations) {
+        const targetFile = resolveLocalCandidates(file, delegation.specifier, candidates)[0];
+        const runner = targetFile ? prefixRunnersByFile.get(targetFile)?.get(delegation.exportName) : undefined;
+        if (runner && runner.prop === delegation.prop) {
+          const targets = subRouterForFile && delegation.enclosingCommand && subRouterForFile.subcommands.has(delegation.enclosingCommand)
+            ? [`${file}#${delegation.enclosingCommand}`, `${file}#all`]
+            : [file];
+          for (const cmd of runner.commands) routedCommands.push({ cmd, targets });
+        } else {
+          allResolved = false;
+        }
+      }
+    }
+    if (!allResolved) {
+      add(reverse, CLI_ALL, file);
+      continue;
+    }
+    for (const exp of exportsUsed) add(reverse, `${CLI_ROUTER_ENTRY}#export:${exp}`, file);
+    for (const { cmd, targets } of routedCommands) {
+      for (const target of targets) wireCommandToConsumer(cmd, target);
+    }
+  }
+
+  // Wire callers of cross-file CLI runners (`runStateCli`, `runCliInProcess`, `RULES_CLI_ENTRY`).
+  if (helperCallerEntries.size) {
+    const helperOutcomes = await discoverCliHelperCalls([...helperCallerEntries.entries()], helperTargets);
+    for (const [caller, outcome] of helperOutcomes) {
+      if (!outcome.resolved) {
+        add(reverse, CLI_ROUTER_ENTRY, caller);
+        add(reverse, CLI_ALL, caller);
+        continue;
+      }
+      if (outcome.commands.length) add(reverse, CLI_ROUTER_ENTRY, caller);
+      for (const cmd of outcome.commands) wireCommandToConsumer(cmd, caller);
+    }
+  }
+
+  return true;
+}
 
 /** The bunfig test preloads run in every test process. Empty when bunfig.toml is absent or names none. */
 export function configuredTestPreloads(sources: ReadonlyMap<string, string>): string[] {
@@ -98,28 +452,32 @@ export async function analyzeAffectedTests(paths: readonly string[], sources: Re
       if (parts.at(-1)!.includes('.')) reference(references, parts.slice(i).join('/'), dependency, false);
     }
   }
-  const pathReferences = await discoverPathReferences([...sources, ...previousSources]);
-  for (const [file, source] of [...sources, ...previousSources]) {
-    if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
-    const imports = new Bun.Transpiler({ loader: file.endsWith('x') ? 'tsx' : 'ts', tsconfig: { compilerOptions: { jsx: 'react' } } }).scanImports(source.replace(/^#![^\n]*$/gm, '')).map(entry => entry.path);
-    for (const raw of imports) {
-      const relativePath = posix.normalize(posix.join(dirname(file), raw));
-      for (const dependency of [relativePath, `${relativePath}.ts`, `${relativePath}.tsx`, `${relativePath}/index.ts`, `${relativePath}/index.tsx`]) {
-        if (candidates.has(dependency)) add(reverse, dependency, file);
+  const allEntries = [...sources, ...previousSources];
+  const pathReferences = await discoverPathReferences(allEntries);
+  const routerWired = await buildRouterAwareGraph(allEntries, candidates, references, rootedReferences, pathReferences, reverse, data, add);
+  if (!routerWired) {
+    for (const [file, source] of allEntries) {
+      if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+      const imports = new Bun.Transpiler({ loader: file.endsWith('x') ? 'tsx' : 'ts', tsconfig: { compilerOptions: { jsx: 'react' } } }).scanImports(source.replace(/^#![^\n]*$/gm, '')).map(entry => entry.path);
+      for (const raw of imports) {
+        const relativePath = posix.normalize(posix.join(dirname(file), raw));
+        for (const dependency of [relativePath, `${relativePath}.ts`, `${relativePath}.tsx`, `${relativePath}/index.ts`, `${relativePath}/index.tsx`]) {
+          if (candidates.has(dependency)) add(reverse, dependency, file);
+        }
       }
-    }
-    for (const entry of pathReferences.get(sourceKey(file, source)) ?? []) {
-      const wildcard = entry.path.indexOf('*');
-      const literal = wildcard >= 0 ? entry.path.slice(0, wildcard).replace(/\/$/, '') : entry.path;
-      if (!literal) continue;
-      for (const [dependency, directory] of (entry.rooted ? rootedReferences : references).get(literal) ?? []) {
-        if (directory && entry.operation === 'constructed') continue;
-        add(directory && entry.operation !== 'execute' ? data : reverse, dependency, file);
-      }
-      if (entry.rooted) continue;
-      const relativePath = posix.normalize(posix.join(dirname(file), literal));
-      for (const dependency of [relativePath, `${relativePath}.ts`, `${relativePath}.tsx`, `${relativePath}/index.ts`, `${relativePath}/index.tsx`]) {
-        if (candidates.has(dependency)) add(reverse, dependency, file);
+      for (const entry of pathReferences.get(sourceKey(file, source)) ?? []) {
+        const wildcard = entry.path.indexOf('*');
+        const literal = wildcard >= 0 ? entry.path.slice(0, wildcard).replace(/\/$/, '') : entry.path;
+        if (!literal) continue;
+        for (const [dependency, directory] of (entry.rooted ? rootedReferences : references).get(literal) ?? []) {
+          if (directory && entry.operation === 'constructed') continue;
+          add(directory && entry.operation !== 'execute' ? data : reverse, dependency, file);
+        }
+        if (entry.rooted) continue;
+        const relativePath = posix.normalize(posix.join(dirname(file), literal));
+        for (const dependency of [relativePath, `${relativePath}.ts`, `${relativePath}.tsx`, `${relativePath}/index.ts`, `${relativePath}/index.tsx`]) {
+          if (candidates.has(dependency)) add(reverse, dependency, file);
+        }
       }
     }
   }
