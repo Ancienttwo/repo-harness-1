@@ -54,6 +54,56 @@ function failureRecords(cwd: string): Array<Record<string, unknown>> {
 const HOOK_ENTRY = join(import.meta.dir, '../src/cli/hook-entry.ts');
 beforeAll(() => { seedGlobalPackageFixture(); });
 
+function withWindowsAntigravityFixture(check: (fixture: {
+  run: (command: string) => number;
+  source: string;
+  inside: string;
+  outside: string;
+}) => void) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'agy-windows-guard-')));
+  try {
+    const repoRoot = join(root, 'repo');
+    mkdirSync(repoRoot);
+    const [source, inside, outside] = [join(repoRoot, 'README.txt'), join(repoRoot, 'output.txt'), join(root, 'output.txt')];
+    writeFileSync(join(repoRoot, '.env'), 'FAKE=synthetic-fixture\n');
+    for (const file of [source, inside, outside]) writeFileSync(file, 'fixture\n');
+    const run = (command: string) => runBashMutationGuard({
+      repoRoot, payload: { cwd: repoRoot, tool_input: { command } },
+      identity: hookIdentity({ host: 'antigravity' }), env: {},
+    }, 'win32').exitCode;
+    check({ run, source, inside, outside });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe('safety hook: Windows Antigravity commands', () => {
+  test('refuses case aliases of credential stores', () => withWindowsAntigravityFixture(({ run, source }) => {
+    expect(run(`type "${join(dirname(source), '.ENV')}"`)).toBe(2);
+    expect(run(`type "${source}"`)).toBe(0);
+  }));
+
+  test('refuses native wildcard reads', () => withWindowsAntigravityFixture(({ run }) => {
+    for (const command of ['type *', 'Get-Content -Path *']) expect(run(command)).toBe(2);
+  }));
+
+  test('refuses run_command writes outside the checkout', () => withWindowsAntigravityFixture(({ run, inside, outside }) => {
+    for (const command of [
+      `del "${outside}"`, `erase "${outside}"`, `Remove-Item "${outside}"`,
+      `Set-Content "${outside}" fixture`, `Clear-Content "${outside}"`, `echo fixture > "${outside}"`,
+    ]) expect(run(command)).toBe(2);
+    expect(run(`del "${inside}"`)).toBe(0);
+  }));
+
+  test('checks the destination of a native copy', () => withWindowsAntigravityFixture(({ run, source, inside, outside }) => {
+    for (const command of [
+      `copy "${source}" "${outside}"`, `copy /Y "${source}" "${outside}"`,
+      `Copy-Item "${source}" -Destination "${outside}"`,
+    ]) expect(run(command)).toBe(2);
+    expect(run(`copy "${source}" "${inside}"`)).toBe(0);
+  }));
+});
+
 describe('safety hook: Bash host route', () => {
   posixOnly('refuses credential reads, outside overwrites and whole-repository deletes; creates, appends and worktree writes pass', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'bash-safety-')));
