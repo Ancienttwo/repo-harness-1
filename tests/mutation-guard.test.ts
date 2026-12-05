@@ -102,6 +102,23 @@ describe('safety hook: Windows Antigravity commands', () => {
     ]) expect(run(command)).toBe(2);
     expect(run(`copy "${source}" "${inside}"`)).toBe(0);
   }));
+
+  test('allows quoted paths under a non-ASCII profile', () => withWindowsAntigravityFixture(({ run, inside, outside }) => {
+    const profile = join(dirname(outside), "Renée's (QA)~");
+    mkdirSync(profile);
+    const source = join(profile, 'source.txt');
+    writeFileSync(source, 'fixture\n');
+    expect(run(`type "${source}"`)).toBe(0);
+    expect(run(`copy "${source}" "${inside}"`)).toBe(0);
+  }));
+
+  test('refuses a quoted path whose parent resolves outside the checkout', () => withWindowsAntigravityFixture(({ run, source, inside, outside }) => {
+    const alias = join(dirname(inside), "Renée's (QA)~");
+    symlinkSync(dirname(outside), alias, 'junction');
+    const target = join(alias, 'output.txt');
+    expect(run(`type "${target}"`)).toBe(0);
+    expect(run(`copy "${source}" "${target}"`)).toBe(2);
+  }));
 });
 
 describe('safety hook: Bash host route', () => {
