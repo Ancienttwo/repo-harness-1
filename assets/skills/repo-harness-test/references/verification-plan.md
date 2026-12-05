@@ -29,18 +29,11 @@ script such as `bun run check:ci` already runs.
 
 ## Which lane the change will get
 
-`src/core/ci/documentation-path.ts#isDocumentationPath` is the whole documentation
-allowlist:
-
-- `README.md` and `DEBUG.md`
-- `tasks/lessons.md`
-- any `.md` under `docs/` or `examples/`, **except** anything under
-  `docs/reference-configs/`
-
-Every other path is code coverage, including `src/`, `tests/`, `scripts/`,
-`assets/`, `.github/`, `.archcontext/`, `.ai/harness/policy.json`, and
-`docs/reference-configs/`. Such a path selects its import and literal-path
-consumers. A mixed change runs the union of both selections.
+`src/core/ci/documentation-path.ts#isDocumentationPath` owns the documentation
+path predicate (`README.md`, `tasks/lessons.md`, `examples/*.md`, and `docs/**/*.md`
+outside `docs/reference-configs/`). Every other path selects its import and
+literal-path consumers (`scripts/select-ci-coverage.ts`). A mixed change runs
+the union of both selections.
 
 ## Documentation-consumer tests are a derived list
 

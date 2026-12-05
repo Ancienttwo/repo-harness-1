@@ -363,112 +363,13 @@ projection of the ownership answer that state resolution already computed:
 implementation path, an absent registry, an ownership blocker, or capability
 ids that the caller declared.
 
-`agent-notice.ts` selects and formats architecture debt. SessionStart reuses
-Effective State ownership. Claude Stop and Codex UserPromptSubmit make one
-ownership query without resolving workflow state. Notice queries use the hook
-environment. Each archctx call (ownership resolve or checkpoint) has a 3 s
-deadline. The Git calls that build the review subject keep their own timeouts.
-Other ownership callers keep their 10 s default.
-The effect intersects owned paths with Git changes against the
-merge-base of `review_base`, including staged, unstaged and untracked paths.
-No changed owned path means no checkpoint call. The old manifest history subject
-in `state resolve` stays unchanged; it does not set the notice base.
-
-The package-local `checkpoint --changed-path <path>... --json` has a 3 s deadline.
-It needs no CodeGraph index. In practice, only citation debt (`stale-anchor`)
-reaches the session. Checkpoint receives only owned changed paths. An ambiguous
-owner stops the ownership resolve before checkpoint runs. Dependency and flow
-debt stay in the PR lane. Checkpoint has no base classification or severity field. Partial coverage does not prove that
-all architecture debt is absent.
-
-Known limits:
-
-- While owned paths are dirty, each Codex prompt and each Claude Stop pays one
-  ownership resolve and one checkpoint before the dedupe check.
-- Under archcontext, checkpoint receives only owned changed paths, so new
-  unowned files reach the CI lane, not the session.
-- `new` means a new delivery id set, not newly introduced debt.
-
-The text starts with `[ArchitectureDebt] N new in <capability>`. Each item names
-the capability, model field and command. At most three items fit within 800
-UTF-8 bytes. An overflow line gives the remaining count and
-`rh arch debt --json`. A line that cannot fit stays in that
-count; commands are never cut. No debt means no model text.
-
-The marker `.ai/harness/state/agent-notice` must be Git-ignored. Its key is
-SHA-256 of JSON `[branch, sorted item ids, sorted unowned paths]`. archctx calls
-the stable identity field `id`. All delivery points share the marker. A manifest
-refresh does not renew an unchanged set. Hooks never project or apply architecture.
-
-Registry repositories also get `[ArchitectureDebt] N unowned changed path(s)`
-from the registry ownership answer, with no checkpoint call. A branch that is
-not ahead of its review base gets ownership from the last projection manifest
-commit, so that answer can list paths that main changed. Like checkpoint, the
-notice keeps only the paths that differ from the review-base merge-base. Under archcontext,
-the unowned judgment stays with archctx, because it counts only paths inside
-declared source roots. A repository without a declared capability authority gets no
-architecture text.
-
-A setup state gives one `[Architecture] inactive: <cause>` line and one human
-`systemMessage`, also at SessionStart without a diff. The causes are a missing
-`.archcontext/manifest.yaml` (the archctx checkpoint precondition; no checkpoint
-runs), a missing global architecture configuration, and archctx setup errors
-such as `AC_MODEL_ADOPTION_REQUIRED` or `AC_CODE_FACTS_NOT_READY`. An
-explicit `projection_provider=disabled` gives no line. Another failure gives one
-`[Architecture] notice unavailable (<code>)` line and keeps the one-line stderr
-diagnostic at exit 0. A timeout on the notice path (an archctx deadline or
-process, a Git call, or the ownership resolve) gives no notice and one fixed
-stderr line per hook run that names no command; the next hook measures again. A failed unowned-path filter in a setup state keeps the
-setup state, and only stderr gets the error. The Git-ignored marker `.ai/harness/state/agent-notice-status`
-dedupes these lines: once per cause, and once per branch and code for a failure.
-A working notice records an active key, so a returning cause prints again. A
-failure never writes the debt marker. A marker that cannot be written drops only
-its own text and adds to the stderr diagnostic.
-
-When Git does not ignore `.ai/harness/state/`, no marker can record a delivery.
-SessionStart checks both markers in each session, also when it writes none. It
-then gives one `[Architecture] notice unavailable: .ai/harness/state/ is not
-Git-ignored` line and one human `systemMessage`. This line takes the place of
-the notice text, because no marker can deduplicate that text. Claude Stop and
-Codex UserPromptSubmit keep only the stderr diagnostic of a failed marker write.
-Without a marker, the line would repeat at each turn, and each Claude Stop line
-starts one more turn. Run `rh init` to register the repository, then
-`rh update`; it writes the runtime-state block to the repository's
-`.git/info/exclude`.
-
-| Point | Hosts | When |
-| --- | --- | --- |
-| `PreToolUse.edit` | Claude, Codex | Existing `[CapabilityOwner]` line; no debt call |
-| `SessionStart.default` | Claude, Codex | Changed owned paths and a new id set, including worker sessions |
-| `Stop.default` | Claude | Same rule; skip when `stop_hook_active` is true |
-| `UserPromptSubmit.inbox` | Codex | Same rule; the installed tuple stays unchanged |
-
-Claude receives one human `systemMessage` from the same notice: count, first
-capability and one command. Multi-capability notices append `(+K capabilities)`
-to the first capability in both the header and human line. An item without
-capability ids uses the first scope capability, then `unowned`. Codex receives no human line, and Codex Stop emits
-no stdout. The [Codex hooks documentation](https://developers.openai.com/codex/hooks#userpromptsubmit)
-permits `hookSpecificOutput.additionalContext` at UserPromptSubmit.
-
 CI and operators use the full debt comparison:
 
 ```bash
 rh arch debt --json --base origin/main
 ```
 
-ArchContext compares the debt at HEAD and at the resolved base. It reports
-introduced and resolved items when the corresponding check on the other side
-has complete coverage. A valid comparison exits 0, including when CodeGraph
-is unavailable or another check has a coverage gap. The JSON lists the gaps
-in `head.debt.coverageReasonCodes` and `base.coverageReasonCodes`. An unresolvable
-base or a failed comparison exits 1 and reports the reason on stderr.
-
-Agents author semantic snapshots and diagrams. Hooks do not spawn LLM agents or
-long-running commands. Deterministic execution belongs in explicit CLI commands
-such as `rh review round`.
-
-Validate the typed route registry with `bun test` and
-`rh init --repo . --dry-run`.
+Validate the typed route registry with `bun run check:type` and `rh init --repo . --dry-run`.
 
 ## Evidence Retention
 

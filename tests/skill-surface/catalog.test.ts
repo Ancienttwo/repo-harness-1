@@ -620,6 +620,18 @@ describe("skill audiences", () => {
     expect(result.catalog.packages.some((pkg) => pkg.name === "repo-harness-plan")).toBe(false);
     expect(result.catalog.retiredPackages.find((pkg) => pkg.name === "repo-harness-plan")?.replacement).toBe("repo-harness-check");
   });
+
+  test("assets/skill-commands entries remain workflow-level facades without per-verb sibling sprawl", () => {
+    const result = parseSkillSurfaceCatalog(readFileSync(MANIFEST_PATH, "utf-8"), { declared: true });
+    if (result.status !== "valid") throw new Error("invalid real catalog");
+    const commandFacades = result.catalog.packages.filter((pkg) => pkg.source?.startsWith("assets/skill-commands/"));
+    expect(commandFacades.length).toBeGreaterThan(0);
+    for (const pkg of commandFacades) {
+      expect(pkg.kind).toBe("facade");
+      const refsDir = join(ROOT, pkg.source!, "references");
+      expect(existsSync(refsDir), `${pkg.name} must carry domain references beyond a single CLI alias`).toBe(true);
+    }
+  });
 });
 
 

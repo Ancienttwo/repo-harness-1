@@ -2,7 +2,7 @@
 
 `rh install` is the host-runtime authority. It installs core and a
 selection of plugins, and records both in `~/.repo-harness/install-state.json`
-(install state protocol 3). Core is always installed. A plugin is installed
+(`INSTALL_STATE_PROTOCOL = 5` in `src/cli/installer/install-state.ts`). Core is always installed. A plugin is installed
 only when the selection includes it.
 
 ## Core and Plugins
@@ -27,8 +27,8 @@ through `ownerForInstallPath`.
 | `product` | `repo-harness-product`. |
 | `strategy-memory` | `obsidian-memory`, `repo-harness-strategy`, and the explicit-only companions `obsidian-markdown` and `obsidian-cli`. |
 
-Every hook route is core. `src/cli/hook/route-registry.ts` is the authority:
-Claude gets six routes and Codex gets five. Cross-review skills sync when the
+Every hook route is core. `src/cli/hook/route-registry.ts` owns the route list
+and per-host bindings (`routesForHost`). Cross-review skills sync when the
 selection includes `cross-review` or `peer-runtime`.
 
 A plugin is unavailable on this host in three cases:
@@ -390,7 +390,7 @@ global package.
 |---|---|---|
 | `install_state_missing` | `update` found no install state. | `rh install` |
 | `install_state_home_missing` | Neither `HOME` nor `USERPROFILE` is an absolute path, so a command that needs the install selection cannot read it. `--version` and `--help` still run. | Set `HOME` (or `USERPROFILE` on Windows) to an absolute path. |
-| `install_state_protocol_retired` | The state is protocol 1 or 2. | The bridge releases (see below). |
+| `install_state_protocol_retired` | The state is protocol 1, 2, 3, or 4. | `rh update` (protocols 3–4) or the bridge releases (protocols 1–2, see below). |
 | `install_state_invalid` | Malformed state, unknown plugin id, wrong version, or invalid `selection` or `profile`. | `rh install --state` |
 | `install_state_invalid_ownership` | A ledger entry has an unknown path, a malformed shape, or an owner that is not enabled. | `rh install --state` |
 | `install_plugin_unknown` | `--plugins` names an unknown id. | Use an id from the table above. |
@@ -400,9 +400,9 @@ global package.
 
 ## Retired Protocols
 
-The package reads only protocol 3. The strict reader refuses a protocol 1
-or protocol 2 state with `install_state_protocol_retired`, and `install` and
-`update` stop before any write. The message names the bridge releases:
+The strict reader (`parseRecordedInstallState` in `src/cli/installer/install-state.ts`)
+reads only protocol 5. `rh update` migrates protocols 3 and 4 in one shot under
+the runtime lock; protocols 1 and 2 require the historical bridge releases:
 
 | State | Bridge |
 |---|---|

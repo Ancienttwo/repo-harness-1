@@ -179,7 +179,7 @@ sequenceDiagram
 | | |
 | --- | --- |
 | **Session continuity** | The branch names the issue; the issue and PR carry scope and the next step, so any agent resumes without the original chat. |
-| **Typed hook runtime** | 6 public routes (Claude 5, Codex 5), each bound to exactly one in-process handler. |
+| **Typed hook runtime** | Public routes in `src/cli/hook/route-registry.ts`, each bound to one in-process handler. |
 | **Safety hook** | `CredentialGuard` (I1), `UserFileGuard` (I2), `RecursiveDeleteGuard`, `EditScopeGuard`, `ApplyPatchScopeGuard`. |
 | **Progressive context** | Root context plus per-capability contracts, backed by ArchContext and CodeGraph. |
 | **Acceptance review** | A persistent, sandboxed reviewer in a linked checkout, up to three repair rounds per PR. |
@@ -282,9 +282,10 @@ commands. More in the [usage guide](docs/usage.md#skills).
 
 | Host | Hooks | Notes |
 | --- | --- | --- |
-| **Claude** | 5 routes via `~/.claude/settings.json` | Full session, edit, bash, subagent and Stop coverage |
-| **Codex** | 5 routes via `~/.codex/hooks.json` | Mark the hooks file as trusted in Codex Settings |
-| **Pi** | Session, notices, edit/write, bash, Stop | Optional; registered automatically when `pi` is on `PATH` |
+| **Claude** | Adapter via `~/.claude/settings.json` | Session, edit, bash, question, subagent, inbox and Stop routes |
+| **Codex** | Adapter via `~/.codex/hooks.json` | Mark the hooks file as trusted in Codex Settings |
+| **Pi** | Package extension | Optional; registered automatically when `pi` is on `PATH` |
+| **Antigravity** | Adapter via `~/.gemini/antigravity` | Optional; target with `--target antigravity` |
 
 ## What repo-harness is not
 

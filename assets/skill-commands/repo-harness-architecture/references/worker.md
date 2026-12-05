@@ -6,7 +6,7 @@ Worker reference. Use only within the assigned architecture scope.
 
 1. Confirm the target repo path and architecture scope. Run every archctx command as `rh arch <command>` in the target repo. Do not run a bare archctx from PATH: a PATH copy can have another version and can print a help envelope with `"ok": true`.
    Projection diagnostics need CodeGraph code facts. In a linked worktree when the primary checkout has a CodeGraph index, run `rh arch index seed --json` (or `codegraph init -y .` for a new standalone index); when `.codegraph/` exists, run `codegraph sync .`.
-2. Inspect the committed architecture entry for the projection profile (`docs/architecture/index.md`, or the capability pages under `docs/architecture/modules/` for `repo-harness/v1`) and `.archcontext/model/nodes/`. For a coverage or registration scope, follow the coverage procedure below.
+2. Inspect the committed architecture entry (`docs/architecture/archimap.html` and the capability pages under `docs/architecture/modules/` for `repo-harness/v1`) and `.archcontext/model/nodes/`. For a coverage or registration scope, follow the coverage procedure below.
 3. When the scope maps to repo code or config, resolve the capability with:
    - `rh capability resolve match --repo <repo> --path <path> --format json`
 4. Update the model and human-owned prose for the changed responsibility. Generated regions, diagrams and the projection manifest belong to the archctx rolling writer (see "Rolling writer"). Do not apply or commit generated output in a feature PR.

@@ -78,33 +78,10 @@ in any other run as "not covered here" rather than "passed".
   suite and the native matrices.
 
 An invalid or unavailable diff, or a checkout mismatch, fails selection.
-
-`selectAffectedTests` follows imports and AST path values for code paths.
-Exact file references propagate. Directory reads select direct consumers only.
-Directory execution propagates through imports. A constructed directory can be
-omitted only when every use is a known path derivation or inspection. Returned,
-exported and opaque values keep conservative directory edges. Product paths must be anchored
-to the module checkout; `process.cwd()` in product code names the target repo.
-Old changed-file sources retain removed imports. A deleted closure needs evidence
-of a deleted test before it can be retired without a live test.
-Dependency manifests select every test. The configured test preloads, their imports and `scripts/lib/ci-run-tests.sh` also select every test. They do not hide other unknown paths.
-Daily script exceptions come from commands in `check-ci.sh`, not a skip list.
-They report deferred coverage; a PR consumer test does not prove daily execution.
-An unknown path without a consumer fails selection. In a mixed diff, a path that
-passes `isDocumentationPath` selects every test that
-`scripts/ci-documentation-consumers.ts` finds. A documentation-only diff selects
-only the tests that name a changed document; with none, selection outputs mode
-`documentation` and no build or test job runs. Platform jobs have separate outputs: `home_isolation` and `native_oar`.
-The HOME matrix uses its workflow test imports and the configured test preloads.
-The macOS native OAR job uses the full local import closure of its workflow
-tests (tests, src and scripts), configured preloads, shell scripts, and the OAR host bundle inputs. Selection builds the
-hosts with the package scripts and reads their metafiles. CI implementation
-changes trigger both jobs. A job skips only when its output is `false`.
-Required / CI accepts a skip only with that exact output. Daily runs both jobs.
-On a PR, the native job runs only the cases that `darwinTest`
-(`tests/helpers/darwin-test.ts`) names with the `darwin: ` prefix. The daily run
-runs all its cases.
-Documentation paths select scanned consumers and usually skip both platform jobs.
+`scripts/select-ci-coverage.ts#selectAffectedTests` owns the import, directory,
+preload, manifest, documentation-consumer, and platform-matrix (`home_isolation`,
+`native_oar`) selection rules; read the selector directly instead of keeping a
+prose copy.
 
 Replay the selector over recent history before claiming a lane split works:
 

@@ -301,8 +301,8 @@ A local Herdr Bot runs `rh publication merge` in its shell. A cloud-only Bot run
 
 ## Hooks
 
-The installed adapter binds 6 public hook routes: Claude installs 5 and Codex
-installs 5. The route tuple `event + routeId + matcher` is
+The installed adapter binds the public hook routes declared in
+`src/cli/hook/route-registry.ts` (`routesForHost`). The route tuple `event + routeId + matcher` is
 the stable contract; each tuple binds exactly one typed in-process handler. The
 route table, with a Host column, is in
 [`docs/reference-configs/hook-operations.md`](reference-configs/hook-operations.md#hook-authority-map).

@@ -485,7 +485,7 @@ does not inspect legacy command shapes, so there is no dual-read path.
   the edit route uses, and hands one deterministic
   `ArchitectureProjectionSourceEvent` to `drainArchitectureProjectionJobs`. When
   projection is disabled the same path list drives `processArchitectureCascade`.
-  `rh architecture-projection drain --json` reads the same authority;
+  The retired `architecture-projection drain --json` helper read the same authority;
   its output schema is unchanged.
 - P3: the cursor (`.ai/harness/state/architecture-drift-cursor.json`, a single
   slot following `session-run-identity.json`) advances to HEAD only on an
@@ -533,8 +533,8 @@ does not inspect legacy command shapes, so there is no dual-read path.
   helpers then had no automatic trigger. They are deleted, not gated. The
   entries above from 2026-08-12 describe that retired design.
 - P2: the pull request is the architecture update unit. A responsibility change
-  is an archctx model change plus `rh architecture-projection apply`
-  in the same branch.
+  updates the `.archcontext/model/` ChangeSet and human prose; the rolling writer
+  publishes generated outputs via `rh arch projection publish`.
 - P3: this capability's primary flow is now route dispatch:
   `runHook` resolves one typed handler through `getHandlerForRoute`.
 

@@ -16,12 +16,19 @@ const SCANNED = [
   /^assets\/skills\/.+\.md$/,
   /^assets\/skill-commands\/.+\.md$/,
   /^assets\/reference-configs\/.+\.md$/,
+  /^docs\/reference-configs\/.+\.md$/,
+  /^docs\/(?:spec|usage|bot-onboarding|control-bot-boundary|kanban-runtime-status)\.md$/,
+  /^docs\/architecture\/overview\.md$/,
+  /^docs\/architecture\/modules\/.+\.md$/,
+  /^docs\/design\/.+\.md$/,
+  /^\.claude\/.+\.md$/,
   /^references\/.+\.md$/,
   /^README[^/]*\.md$/,
   /^SKILL\.md$/,
   /^AGENTS\.md$/,
   /^CLAUDE\.md$/,
 ];
+const SHELL_FENCES = new Set(["", "sh", "bash", "zsh", "shell"]);
 const PATH_END = /[<[|$…]/;
 const FLAG = /^[[(]*(--?[A-Za-z][\w-]*)/;
 
@@ -136,16 +143,65 @@ export function checkSpan(root: Command, span: string): string[] {
   return findings;
 }
 
+/** Strips an unquoted shell `# ...` comment from a fenced command line. */
+function stripShellComment(line: string): string {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < line.length) i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line;
+}
+
 /** `file:line: finding` lines for one document. */
 export function checkDocument(root: Command, file: string, text: string): string[] {
   const findings: string[] = [];
   let fenced = false;
+  let fenceLang = "";
+  let inGeneratedBlock = false;
   text.split("\n").forEach((line, index) => {
-    if (/^\s*(```|~~~)/.test(line)) {
-      fenced = !fenced;
+    if (/<!--\s*BEGIN (?:ARCHCONTEXT|CAPABILITY CONTEXT)/.test(line)) {
+      inGeneratedBlock = true;
       return;
     }
-    if (fenced) return;
+    if (/<!--\s*END (?:ARCHCONTEXT|CAPABILITY CONTEXT)/.test(line)) {
+      inGeneratedBlock = false;
+      return;
+    }
+    if (inGeneratedBlock) return;
+    const fenceMatch = line.match(/^\s*(```+|~~~+)\s*([A-Za-z0-9_-]*)/);
+    if (fenceMatch) {
+      if (!fenced) {
+        fenced = true;
+        fenceLang = fenceMatch[2]!.toLowerCase();
+      } else {
+        fenced = false;
+        fenceLang = "";
+      }
+      return;
+    }
+    if (fenced) {
+      if (!SHELL_FENCES.has(fenceLang)) return;
+      const cleaned = stripShellComment(line.trim().replace(/^\$\s+/, ""));
+      if (!/^rh\s/.test(cleaned) || cleaned.endsWith("\\")) return;
+      for (const finding of checkSpan(root, cleaned)) findings.push(`${file}:${index + 1}: ${finding}`);
+      return;
+    }
     for (const match of line.matchAll(/`([^`\n]+)`/g)) {
       if (!/^rh\s/.test(match[1])) continue;
       for (const finding of checkSpan(root, match[1])) findings.push(`${file}:${index + 1}: ${finding}`);

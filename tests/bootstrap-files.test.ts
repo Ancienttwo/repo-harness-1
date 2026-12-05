@@ -126,6 +126,29 @@ describe("Bootstrap Script Contracts", () => {
     expect(agents).toContain("~/.codex/skills");
   });
 
+  test("CI workflow bun-version pins stay aligned with bun-types and retired repo-local docs stay absent", () => {
+    const workflow = read(".github/workflows/ci.yml");
+    const pkg = JSON.parse(read("package.json")) as { devDependencies: Record<string, string> };
+    const expectedBun = pkg.devDependencies["bun-types"];
+    const pins = [...workflow.matchAll(/^\s*bun-version:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+    expect(pins.length).toBeGreaterThan(0);
+    for (const pin of pins) expect(pin).toBe(expectedBun);
+
+    for (const retiredPath of [
+      "DEBUG.md",
+      "tests/README.md",
+      ".claude/skills/verify-boss-command/SKILL.md",
+      ".claude/templates/plan.template.md",
+      ".claude/templates/sprint.template.md",
+      ".claude/templates/prd.template.md",
+      "assets/skill-commands/AGENTS.md",
+      "assets/skill-commands/CLAUDE.md",
+      "docs/plans",
+    ]) {
+      expect(existsSync(join(ROOT, retiredPath)), retiredPath).toBe(false);
+    }
+  });
+
   test("the retired-command detector matches each call and prose, and skips the closed exclusion list", async () => {
     expect(buildProgram().name()).toBe("rh");
     const { PROTOCOL_HEADERS } = await import(join(ROOT, "assets/herdr/github-events/filter.mjs"));

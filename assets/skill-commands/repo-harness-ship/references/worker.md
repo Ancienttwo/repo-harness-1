@@ -24,8 +24,8 @@ If attribution or binding is unavailable, retain and report the unknown state.
 `retained` means inspect the reported uncertainty. Never replay unknown delivery.
 
 The owner checks changes, untracked files and commits outside the merged PR.
-Keep and report remaining content, locks or unknown state. Gitignored files do
-not count as content. Do not auto-commit. Preserve important content on another
+Keep and report remaining content, unallowlisted gitignored local data, locks or unknown state.
+Do not auto-commit. Preserve important content on another
 branch or PR only with existing commit/push authority.
 For merged, clean, unlocked work, hand closeout to the orchestrator in the primary
 checkout. The owner acknowledges inspection, then exits the agent. The orchestrator
@@ -54,7 +54,7 @@ Then run `rh worktrees sweep` from the primary checkout.
 Only merged, clean, unlocked worktrees qualify for automatic cleanup.
 Retain dirty, locked or unmerged work. Never use reset, clean or stash to hide it.
 
-An external PR or a `tasks/lessons.md` change needs the owner's GO. Its
+An external PR needs the owner's GO. Its
 merge uses `gh pr merge <pr> --squash --match-head-commit <reviewed-sha>`.
 Default publication opens a PR. Do not commit to or fast-forward main.
 Find an existing open PR for this branch before creation; reuse it.

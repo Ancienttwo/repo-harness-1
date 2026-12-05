@@ -473,4 +473,28 @@ describe("check-cli-manifest", () => {
   test("files outside the scanned locations are not read", () => {
     expect(run("`rh nosuch`\n", "docs/note.md").status).toBe(0);
   });
+
+  test("fenced shell commands, shell comments, and human architecture sections are checked while generated blocks are skipped", () => {
+    expect(run("```bash\nrh status # trailing comment\n```\n").status).toBe(0);
+    expect(run("```bash\nrh nosuch # trailing comment\n```\n").stdout).toContain('README.md:2: unknown command "rh nosuch"');
+    const archDoc = [
+      "<!-- BEGIN ARCHCONTEXT GENERATED -->",
+      "`rh nosuch`",
+      "<!-- END ARCHCONTEXT GENERATED -->",
+      "Human section: `rh nosuch-human`",
+      "",
+    ].join("\n");
+    const archResult = run(archDoc, "docs/architecture/modules/public-surface/adoption.md");
+    expect(archResult.status).toBe(1);
+    expect(archResult.stdout).toContain('adoption.md:4: unknown command "rh nosuch-human"');
+    expect(archResult.stdout).not.toContain("rh nosuch\"");
+  });
+
+  test("live checkout passes check-cli-manifest and check-context-files", () => {
+    const manifest = spawnSync("bun", [manifestScript, "--repo", ROOT], { encoding: "utf8" });
+    expect(manifest.stdout).toBe("");
+    expect(manifest.status).toBe(0);
+    const contextScan = spawnSync("bash", [join(ROOT, "scripts/check-context-files.sh")], { cwd: ROOT, encoding: "utf8" });
+    expect(contextScan.status).toBe(0);
+  });
 });

@@ -72,8 +72,8 @@ same-family context. Each review records `model_relation` in its receipt.
   `rh review collect --seat <terminal> --pr <n>` from the receipt that a
   read-only review seat prints, or `rh review publish --pr <n> --receipt <path>`
   for a receipt written outside the seat flow. The merge
-  executor refuses an unresolved review thread that a person started. A
-  thread that a review bot (a GitHub App account) started is advisory.
+  executor refuses an unresolved review thread that a person started and any
+  review-bot thread without a reply (`src/core/publication/merge-readiness.ts`).
 - Merge: `rh publication merge` runs only when
   `publication.acceptance_merge` is `on` on the PR base. Otherwise the
   owner merges.
@@ -87,8 +87,8 @@ same-family context. Each review records `model_relation` in its receipt.
 ## Boundaries
 
 - Main merge requires current-task authorization, passing checks on the
-  exact head, no unresolved review threads that a person started and a
-  current base. Review bot threads are advisory.
+  exact head, no unresolved review threads that a person started, replies on
+  every review-bot thread, and a current base.
 - Delete automatically only merged, clean, unowned worktrees and branches.
   Ask the user for every other deletion.
 - Credentials, permissions, sandbox grants and confirmation bypass need
