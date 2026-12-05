@@ -83,6 +83,15 @@ describe('safety hook: Windows Antigravity commands', () => {
     expect(run(`type "${source}"`)).toBe(0);
   }));
 
+  test('refuses quoted paths with an 8.3 short name', () => withWindowsAntigravityFixture(({ run, outside }) => {
+    const alias = join(dirname(outside), 'SSH~1');
+    mkdirSync(alias);
+    const source = join(alias, 'id_rsa');
+    writeFileSync(source, 'fixture\n');
+    expect(run('type "C:\\Users\\Fixture\\SSH~1\\id_rsa"')).toBe(2);
+    expect(run(`type "${source}"`)).toBe(2);
+  }));
+
   test('refuses native wildcard reads', () => withWindowsAntigravityFixture(({ run }) => {
     for (const command of ['type *', 'Get-Content -Path *']) expect(run(command)).toBe(2);
   }));
@@ -104,7 +113,7 @@ describe('safety hook: Windows Antigravity commands', () => {
   }));
 
   test('allows quoted paths under a non-ASCII profile', () => withWindowsAntigravityFixture(({ run, inside, outside }) => {
-    const profile = join(dirname(outside), "Renée's (QA)~");
+    const profile = join(dirname(outside), "Renée's (QA)");
     mkdirSync(profile);
     const source = join(profile, 'source.txt');
     writeFileSync(source, 'fixture\n');
@@ -112,8 +121,16 @@ describe('safety hook: Windows Antigravity commands', () => {
     expect(run(`copy "${source}" "${inside}"`)).toBe(0);
   }));
 
+  test('allows quoted paths with an Arabic-Indic digit', () => withWindowsAntigravityFixture(({ run, outside }) => {
+    const release = join(dirname(outside), 'Release ٢');
+    mkdirSync(release);
+    const source = join(release, 'source.txt');
+    writeFileSync(source, 'fixture\n');
+    expect(run(`type "${source}"`)).toBe(0);
+  }));
+
   test('refuses a quoted path whose parent resolves outside the checkout', () => withWindowsAntigravityFixture(({ run, source, inside, outside }) => {
-    const alias = join(dirname(inside), "Renée's (QA)~");
+    const alias = join(dirname(inside), "Renée's (QA)");
     symlinkSync(dirname(outside), alias, 'junction');
     const target = join(alias, 'output.txt');
     expect(run(`type "${target}"`)).toBe(0);
