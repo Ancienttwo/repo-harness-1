@@ -6389,7 +6389,7 @@ test('watch window --review: the message to a blocked orchestrator waits for it 
   expect(sent.map(record => [record.terminal, record.outcome])).toEqual([['t3', 'sent']]);
 });
 
-test('watch window --review reads the board once per window under the review lock and standalone runReview still reads the board itself (#3893)', async () => {
+test('watcher ticks share one locked board read for findings and review starts, and standalone runReview reads its own board (#3893, #3900)', async () => {
   const createFixture = () => {
     let reviewHead = '';
     const base = replayInput({
@@ -6410,14 +6410,11 @@ test('watch window --review reads the board once per window under the review loc
       },
     });
     const calls: string[][] = [];
+    const markers: { html_url: string; created_at: string; author_association: 'OWNER'; body: string }[] = [];
     const gh_runner: NonNullable<BoardCollectInput['gh_runner']> = (args) => {
       calls.push([...args]);
       if (args.includes('repos/{owner}/{repo}/issues/1491/comments?per_page=20&page=1')) {
-        return { status: 0, stdout: JSON.stringify([{
-          html_url: 'https://github.com/Ancienttwo/repo-harness/pull/1491#issuecomment-98',
-          created_at: REPLAY_NOW.toISOString(), author_association: 'MEMBER', performed_via_github_app: { slug: 'claude' },
-          body: `repo-harness review start\nSubject: ${reviewHead}\nSeat: gatekeeper`,
-        }]) };
+        return { status: 0, stdout: JSON.stringify(markers) };
       }
       if (args.includes('repos/{owner}/{repo}/pulls/1491')) return { status: 0, stdout: JSON.stringify({ body: 'Closes #1475' }) };
       if (args.includes('repos/{owner}/{repo}/issues/1475')) return { status: 0, stdout: JSON.stringify({ title: 'Issue 1475', body: 'Scope' }) };
@@ -6441,7 +6438,7 @@ test('watch window --review reads the board once per window under the review loc
       if (route.id === null) throw new Error('Expected an available review route');
       return { argv: [route.seat.runtime], tab: 'review', runtime: route.seat.runtime };
     };
-    return { base, calls, gh_runner, env, placed, ports, launch };
+    return { base, calls, gh_runner, env, placed, ports, launch, markers };
   };
 
   // 1. Attention watcher window with --review: one board read, taken after the review lock, released before window wait.
@@ -6452,7 +6449,19 @@ test('watch window --review reads the board once per window under the review loc
   const sources = createKeyedSources();
   let lockHeldDuringCollect = false;
   let lockHeldDuringSleep = true;
-  await runAttentionWindow({
+  let collectCount = 0;
+  let board!: BoardV1;
+  const review = reviewRunner({ deliver: true, space: 's1' }, 1474, watched.base.host, {
+    repo_root: watched.base.repo_root,
+    gh_runner: watched.gh_runner,
+    readiness: watched.base.readiness,
+    archctx: watched.base.archctx,
+    now: watched.base.now,
+    env: watched.env,
+    launch: watched.launch,
+    ports: watched.ports,
+  });
+  const input: Parameters<typeof runAttentionWindow>[0] = {
     parent: 1474,
     repository_id: 1186405141,
     deliver: true,
@@ -6462,20 +6471,18 @@ test('watch window --review reads the board once per window under the review loc
     now: () => REPLAY_NOW,
     sleep: async () => { lockHeldDuringSleep = existsSync(lockPath); },
     collect: () => {
+      collectCount += 1;
       lockHeldDuringCollect = existsSync(lockPath);
-      return collectBoardThrough({ ...watched.base, gh_runner: watched.gh_runner }, sources);
+      board = collectBoardThrough({ ...watched.base, gh_runner: watched.gh_runner }, sources);
+      return board;
     },
-    review: reviewRunner({ deliver: true, space: 's1' }, 1474, watched.base.host, {
-      repo_root: watched.base.repo_root,
-      gh_runner: watched.gh_runner,
-      readiness: watched.base.readiness,
-      archctx: watched.base.archctx,
-      now: watched.base.now,
-      env: watched.env,
-      launch: watched.launch,
-      ports: watched.ports,
-    }),
-  });
+    review: (observe, lockedBoard) => {
+      expect(lockedBoard.board).toBe(board);
+      return review(observe, lockedBoard);
+    },
+  };
+  const sent = await runAttentionWindow(input);
+  expect(collectCount).toBe(1);
   expect(lockHeldDuringCollect).toBe(true);
   expect(lockHeldDuringSleep).toBe(false);
   expect(existsSync(lockPath)).toBe(false);
@@ -6486,12 +6493,35 @@ test('watch window --review reads the board once per window under the review loc
   expect(watched.calls.filter(args => args.includes('repos/Ancienttwo/repo-harness/branches/main/protection'))).toHaveLength(1);
   expect(watched.calls.filter(args => args[0] === 'pr' && args[1] === 'comment' && args[2] === '1491')).toHaveLength(2);
   const records = readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  expect(records.filter(record => record.kind === 'finding')).not.toHaveLength(0);
   expect(records.filter(record => record.kind === 'review')).toMatchObject([
     { pr: 1491, seat: 'gatekeeper', outcome: 'started' },
     { pr: 1491, seat: 'reviewer', outcome: 'started' },
   ]);
 
-  // 2. Standalone runReview (`rh board review --parent 1474`) still acquires the lock and reads the board itself.
+  // GitHub returns the start markers on the next wake for the same PR head.
+  const head = board.pull_requests.find(pr => pr.number === 1491)!.head_sha;
+  for (const [index, seat] of ['gatekeeper', 'reviewer'].entries()) {
+    watched.markers.push({
+      html_url: `https://github.com/Ancienttwo/repo-harness/pull/1491#issuecomment-${99 + index}`,
+      created_at: REPLAY_NOW.toISOString(),
+      author_association: 'OWNER',
+      body: `repo-harness review start\nSubject: ${head}\nSeat: ${seat}\nRound: 1\nPR: #1491\nReading: full review`,
+    });
+  }
+  const sends = hc.calls().filter(args => args[0] === 'send');
+  expect(sends.some(args => args.at(-1)?.includes('P3 review: PR #1491 started'))).toBe(true);
+  await runAttentionWindow({ ...input, previous: board, sent });
+  expect(collectCount).toBe(2);
+  expect(watched.placed).toHaveLength(2);
+  expect(watched.calls.filter(args => args[0] === 'pr' && args[1] === 'comment' && args[2] === '1491')).toHaveLength(2);
+  expect(hc.calls().filter(args => args[0] === 'send')).toEqual(sends);
+
+  await expect(runAttentionWindow({ ...input, repository_id: undefined, log_path: join(watched.base.repo_root, 'unscoped.jsonl') }))
+    .rejects.toThrow('attention review needs a repository id');
+  expect(collectCount).toBe(2);
+
+  // Standalone runReview (`rh board review --parent 1474`) still acquires the lock and reads the board itself.
   const standalone = createFixture();
   const result = await runReview({
     ...standalone.base,
