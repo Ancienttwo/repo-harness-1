@@ -450,6 +450,52 @@ test.skipIf(process.platform === 'win32')('Antigravity refuses symlinked AGENTS.
   });
 }, 30_000);
 
+test.skipIf(process.platform === 'win32').each(['unrecorded package', 'restored package', 'foreign'])(
+  'Antigravity update checks ownership of a repo-harness link (%s)',
+  (kind) => withTempHome('rh-antigravity-package-link', (home) => {
+    const bunInstall = path.join(home, '.bun');
+    const packageRoot = path.join(bunInstall, 'install/global/node_modules/repo-harness');
+    const skillLink = path.join(home, '.gemini/config/skills/repo-harness');
+    const env = { HOME: home, BUN_INSTALL: bunInstall };
+    const record = () => readLedger(hostConfigPaths(env)).paths[skillLink];
+    recordPluginSelection(env, []);
+    const adapter = { target: 'antigravity', location: 'global' } as const;
+    const setup = runInstall({ ...adapter, syncSkill: false });
+    expect(setup.exitCode, setup.lines.join('\n')).toBe(0);
+    const priorTarget = kind === 'foreign' ? path.join(home, 'foreign-skill') : packageRoot;
+    if (kind === 'foreign') fs.mkdirSync(priorTarget);
+    fs.mkdirSync(path.dirname(skillLink), { recursive: true });
+    if (kind === 'restored package') {
+      openHostConfigGate({ env }).writePaths([{ path: skillLink, owner: 'core', entry: { type: 'symlink', target: packageRoot } }]);
+      fs.renameSync(skillLink, skillLink + '.parked');
+    }
+    fs.symlinkSync(priorTarget, skillLink, 'dir');
+    if (kind === 'restored package') {
+      expect(record()?.identity).not.toBe(observeEntryIdentity(skillLink));
+    } else {
+      expect(record()).toBeUndefined();
+    }
+
+    const before = record();
+    const preview = previewHostConfig('antigravity', NO_OVERRIDES, env, { updateMode: true });
+    expect(record()).toEqual(before);
+    expect(fs.readlinkSync(skillLink)).toBe(priorTarget);
+    const apply = runInstall({ ...adapter, updateMode: true, transaction: fs.mkdtempSync(path.join(home, 'skill-transaction-')) });
+    if (kind !== 'foreign') {
+      expect(apply.exitCode, apply.lines.join('\n')).toBe(0);
+      expect(preview.unplanned).toEqual([]);
+      expect(preview.items).toContainEqual({ path: skillLink, selector: 'symlink', action: 'update' });
+      expect(record()).toMatchObject({ owner: 'core', committed: { type: 'symlink', target: packageRoot }, identity: observeEntryIdentity(skillLink)! });
+    } else {
+      expect(preview.unplanned).toHaveLength(1);
+      expect(apply.exitCode).toBe(1);
+      expect(apply.lines.join('\n')).toContain('rh has no record of it');
+      expect(record()).toBeUndefined();
+    }
+    expect(fs.readlinkSync(skillLink)).toBe(priorTarget);
+  }),
+);
+
 describe('issue 698 host configuration ownership', () => {
   test('issue 698 installs and restores only the top-level TOML key', () => {
     withTempHome('repo-harness-install', (home) => {
