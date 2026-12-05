@@ -1,5 +1,6 @@
 import type { ExecutableInstallation } from '@botiverse/oar/browser';
 import type { antigravityRuntime } from '@botiverse/oar/runtimes/antigravity';
+import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { AGY_DISABLE_AUTO_UPDATE_ENV } from '../../core/board/seat-launch-runtimes';
@@ -29,11 +30,11 @@ const LOCATION_ENV = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'XDG_CONFIG_HOME',
   'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] as const;
 
 /**
- * The raw value only when the scheme is allowed, a host is present, and no raw delimiter can carry a token or a path
- * that `URL` would normalize away.
+ * The raw value only when the scheme is allowed, a host is present, and no raw delimiter or backslash can carry a token
+ * or path that `URL` normalizes differently from Go `net/url`.
  */
 function credentialFreeUrl(value: string, protocols: ReadonlySet<string>, originOnly = false): string | undefined {
-  if (value === '' || /[\s\p{Cc}?#]/u.test(value)) return undefined;
+  if (value === '' || /[\s\p{Cc}?#\\]/u.test(value)) return undefined;
   let url: URL;
   try { url = new URL(value); } catch { return undefined; }
   if (!protocols.has(url.protocol) || url.hostname === '' || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return undefined;
@@ -41,18 +42,33 @@ function credentialFreeUrl(value: string, protocols: ReadonlySet<string>, origin
   if (!afterScheme.startsWith('//')) return undefined;
   const slash = afterScheme.indexOf('/', 2);
   if (afterScheme.slice(2, slash === -1 ? undefined : slash).includes('@')) return undefined;
-  if (originOnly && slash !== -1 && slash !== afterScheme.length - 1) return undefined;
+  if (originOnly && (url.pathname !== '/' || (slash !== -1 && slash !== afterScheme.length - 1))) return undefined;
   return value;
 }
 
+const DNS_OR_IPV4_HOST = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
+function validNoProxyEntry(entry: string): boolean {
+  if (entry === '*') return true;
+  if (entry.startsWith('[')) {
+    const match = /^\[([^\]]+)\](?::([1-9]\d{0,4}))?$/.exec(entry);
+    return match !== null && isIPv6(match[1]!) && (match[2] === undefined || Number(match[2]) <= 65535);
+  }
+  const match = /^([^:]+)(?::([1-9]\d{0,4}))?$/.exec(entry);
+  if (!match || (match[2] !== undefined && Number(match[2]) > 65535)) return false;
+  const host = match[1]!;
+  const labels = host.startsWith('*.') ? host.slice(2) : host.startsWith('.') ? host.slice(1) : host;
+  return DNS_OR_IPV4_HOST.test(labels);
+}
+
 /**
- * `NO_PROXY` is a host list. A comma-separated entry keeps its surrounding ASCII spaces removed, which is what the native
- * proxy parser reads. A raw control character, `@`, `?`, `#`, or internal whitespace means the value is some other URL.
+ * `NO_PROXY` is a host list. Surrounding ASCII spaces are trimmed per entry; URLs, paths, backslashes, dot-only or
+ * malformed host labels, unbracketed IPv6, and invalid ports fail closed.
  */
 function noProxyHosts(value: string): string | undefined {
-  if (value === '' || /[\r\n\t\v\f\p{Cc}@?#]/u.test(value)) return undefined;
+  if (value === '' || /[\r\n\t\v\f\p{Cc}@?#/\\]/u.test(value)) return undefined;
   const entries = value.split(',').map(part => part.replace(/^ +| +$/gu, '')).filter(part => part.length > 0);
-  if (entries.length === 0 || entries.some(entry => /\s/u.test(entry))) return undefined;
+  if (entries.length === 0 || !entries.every(validNoProxyEntry)) return undefined;
   return entries.join(',');
 }
 
