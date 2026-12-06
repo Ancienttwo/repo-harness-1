@@ -34,10 +34,10 @@ function redigest(report: Omit<ArchitectureDebtReportV1, 'digest'> & { digest?: 
 const ok = (value: unknown): ArchctxProcessResult => ({ status: 0, signal: null, stdout: JSON.stringify(value), stderr: '' });
 const failed = (value: unknown): ArchctxProcessResult => ({ status: 1, signal: null, stdout: JSON.stringify(value), stderr: '' });
 const completeEnvelope = (headSha: string, debt: unknown) => ({ ...clone(recorded), data: { ...clone(recorded.data), snapshot: { ...recorded.data.snapshot, headSha }, debt } });
-// The code facts shape comes from package-local archctx@0.8.0 doctor in a disposable repository.
+// The code facts shape comes from package-local archctx doctor in a disposable repository.
 const doctorEnvelope = (state = 'ready', issues: Array<{ code: string; message: string }> = []) => ({
   schemaVersion: 'archcontext.envelope/v1', ok: true, requestId: 'doctor',
-  data: { codeFacts: { schemaVersion: 'archcontext.repository-code-facts/v1', state, indexPresent: state !== 'index-missing', requiredVersion: '1.6.4', codeGraphVersion: '1.6.4', issues } },
+  data: { codeFacts: { schemaVersion: 'archcontext.repository-code-facts/v1', provider: 'builtin', state, indexPresent: state !== 'index-missing', issues } },
 });
 
 function git(cwd: string, args: string[], date?: string): string {
@@ -95,14 +95,14 @@ describe('completeArchitectureDebt', () => {
   test('doctor not-ready stops HEAD-only debt with a typed fix before complete', () => {
     const f = fixture();
     const calls: Array<readonly string[]> = [];
-    const issues = [{ code: 'version-mismatch', message: 'CodeGraph repository status version mismatch' }, { code: 'pending-source-changes', message: 'CodeGraph repository index has pending source changes' }];
+    const issues = [{ code: 'version-mismatch', message: 'Code facts store engine version mismatch' }, { code: 'pending-source-changes', message: 'Code facts store index has pending source changes' }];
     const run: RunArchctxProcess = (_binary, args) => { calls.push(args); return ok(doctorEnvelope('not-ready', issues)); };
     let caught: unknown;
     try { architectureDebtReport(f.repoRoot, undefined, { consumerRoot: f.consumerRoot, policy, run }); } catch (error) { caught = error; }
     expect(caught).toBeInstanceOf(ArchctxClientError);
-    expect(caught).toMatchObject({ code: 'RH_ARCHCTX_CODE_FACTS_NOT_READY', reasonCode: 'code-facts-not-ready', details: { state: 'not-ready', issues } });
+    expect(caught).toMatchObject({ code: 'RH_ARCHCTX_CODE_FACTS_NOT_READY', action: 'rebuild-code-facts', reasonCode: 'code-facts-not-ready', details: { state: 'not-ready', issues } });
     expect((caught as Error).message).toContain('version-mismatch, pending-source-changes');
-    expect((caught as Error).message).toContain('codegraph index .');
+    expect((caught as Error).message).toContain('rh arch index seed');
     expect((caught as Error).message).toContain(f.repoRoot);
     expect(calls).toEqual([['doctor', '--json']]);
   });
@@ -176,18 +176,18 @@ describe('completeArchitectureDebt', () => {
 
   test('doctor index-missing and unavailable use the same typed error without complete', () => {
     const f = fixture();
-    const unavailable = { ...doctorEnvelope(), data: { codeFacts: { schemaVersion: 'archcontext.repository-code-facts/v1', state: 'unavailable', requiredVersion: '1.6.4', reasonCode: 'codegraph-unavailable', message: 'CodeGraph binary is unavailable' } } };
+    const unavailable = { ...doctorEnvelope(), data: { codeFacts: { schemaVersion: 'archcontext.repository-code-facts/v1', provider: 'builtin', state: 'unavailable', reasonCode: 'code-facts-unavailable', message: 'Code facts engine is unavailable' } } };
     for (const envelope of [doctorEnvelope('index-missing'), unavailable]) {
       const calls: Array<readonly string[]> = [];
       const run: RunArchctxProcess = (_binary, args) => { calls.push(args); return ok(envelope); };
       let caught: unknown;
       try { completeArchitectureDebt(f.repoRoot, f.headSha, { consumerRoot: f.consumerRoot, policy, run }); } catch (error) { caught = error; }
       expect(caught).toMatchObject({ code: 'RH_ARCHCTX_CODE_FACTS_NOT_READY', details: { state: envelope.data.codeFacts.state } });
-      expect((caught as Error).message).toContain(envelope.data.codeFacts.state === 'index-missing' ? 'codegraph init -y .' : 'rh update');
-      expect((caught as Error).message).toContain(envelope.data.codeFacts.state === 'unavailable' ? 'codegraph-unavailable' : 'index-missing');
+      expect((caught as Error).message).toContain(envelope.data.codeFacts.state === 'index-missing' ? 'rh arch index seed' : 'rh update');
+      expect((caught as Error).message).toContain(envelope.data.codeFacts.state === 'unavailable' ? 'code-facts-unavailable' : 'index-missing');
       if (envelope.data.codeFacts.state === 'unavailable') {
         expect((caught as ArchctxClientError).action).toBe('update-repo-harness');
-        expect((caught as Error).message).toContain('CodeGraph binary is unavailable');
+        expect((caught as Error).message).toContain('Code facts engine is unavailable');
       }
       expect(calls).toEqual([['doctor', '--json']]);
     }

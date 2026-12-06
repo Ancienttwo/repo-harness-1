@@ -387,7 +387,7 @@ describe('architecture map', () => {
       expect(result.snapshot.nodes.find(entry => entry.id === MODULE_ID)?.summary).toBe('Reads [private path]');
       expect(JSON.stringify(result.snapshot)).not.toContain('/opt/');
       expect(result.snapshot.dependencies).toEqual({ state: 'unavailable', reason: 'code_facts_unavailable' });
-      // The CodeGraph index covers the working tree, so an uncommitted source edit withholds import counts; line counts stay.
+      // Code facts cover the working tree, so an uncommitted source edit withholds import counts; line counts stay.
       fixtureWrite(root, 'src/module/read.ts', 'export const read = () => 2;\nexport const more = 1;\n');
       const edited = collectArchitectureMap('repo_0123456789abcdef', root, '2026-10-27T09:00:00.000Z', '2026-10-27T00:00:00.000Z', pending);
       expect(edited.ok && [edited.snapshot.sizes.state, edited.snapshot.dependencies]).toEqual(['ok', { state: 'unavailable', reason: 'code_facts_worktree_dirty' }]);
@@ -410,7 +410,7 @@ describe('architecture map', () => {
     expect(recheckCheckout(commit, clean, { ...clean, head: 'd'.repeat(40) }, dirty)).toEqual(dirty);
   });
 
-  test('the worker maps a committed model with git line counts and its decisions, and imports fail closed without a CodeGraph index', () => {
+  test('the worker maps a committed model with git line counts and its decisions, and imports fail closed without seeded code facts', () => {
     const root = realpathSync(moduleRepository());
     try {
       fixtureWrite(root, 'docs/adr/ADR-0001-committed-reads.md', `---\nschemaVersion: archcontext.adr/v1\ntitle: Read committed modules\nstatus: accepted\nappliesTo:\n  - ${MODULE_ID}\n---\n\n# ADR-0001\n`);
@@ -503,7 +503,7 @@ describe('architecture map', () => {
       expect(result.snapshot.layer_order).toEqual({ state: 'ok', layers: ['entry', 'core'] });
       // The model declares layers but no layer-direction constraint, so there is nothing to check.
       expect(result.snapshot.layers.violations.layer_direction).toEqual({ state: 'unavailable', reason: 'layer_direction_undeclared' });
-      // A committed layer-direction constraint runs `archctx constraints check`; the fixture has no CodeGraph index.
+      // A committed layer-direction constraint runs `archctx constraints check`; the fixture has no seeded code facts.
       fixtureWrite(root, '.archcontext/model/constraints/constraint.module.layer-direction.yaml', fixtureYaml({
         schemaVersion: 'archcontext.constraint/v1', id: 'constraint.module.layer-direction', name: 'Layer direction', severity: 'warning',
         scope: {}, rule: { type: 'layer-direction' }, rationale: 'Entry may import core; core may not import entry.',
@@ -975,7 +975,7 @@ describe('architecture map', () => {
     // Today's changes read only commits, so the recheck does not take them.
     const read = { pull_requests: layers.pull_requests, violations: layers.violations };
     const changed = { state: 'unavailable', reason: 'checkout_changed' } as const;
-    // Flow proofs and the layer-direction check read the CodeGraph index like the other checks.
+    // Flow proofs and the layer-direction check read code facts like the other checks.
     const allChanged = { debt: changed, flows: changed, anchors: changed, dependencies: changed, layer_direction: changed };
     expect(recheckLayers(commit, clean, clean, read)).toEqual(read);
     expect(recheckLayers(commit, clean, { ...clean, head: 'd'.repeat(40) }, read)).toEqual({ pull_requests: changed, violations: allChanged });
@@ -1029,16 +1029,25 @@ describe('architecture map', () => {
         } },
         { number: 7, title: 'Invalid path', url: 'https://github.com/acme/module/pull/7', head_sha: 'c'.repeat(40), impact: { state: 'unavailable', reason: 'files_invalid' } },
       ] });
-      // The model file is not in any node's footprint; the fixture has no CodeGraph index, so flow steps stay unknown.
+      // The model file is not in any node's footprint; archctx 0.19.1 extracts built-in ref code facts on commit diffs so flow steps are known.
       expect(result.snapshot.layers.changes).toEqual({
         state: 'ok', since: '2026-10-27T00:00:00.000Z', base, commits: [{ sha: today, subject: 'Fixture', nodes: [MODULE_ID] }],
         model: [{ kind: 'nodes', id: MODULE_ID, change: 'changed', fields: ['summary'] }],
         paths: [{ path: MODULE_NODE, added: 1, deleted: 1, owners: [], reason_codes: [] },
           { path: 'src/module/read.ts', added: 2, deleted: 1, owners: [MODULE_ID], reason_codes: [] }],
         unowned_paths: [MODULE_NODE], nodes: [{ id: MODULE_ID, files: 1 }], dependents: [], dependency_coverage: 'complete',
-        flow_steps: { status: 'unknown', reason_codes: ['ref-code-facts-unavailable'], items: null }, truncated: whole,
+        flow_steps: {
+          status: 'known',
+          reason_codes: [],
+          items: [
+            { flow: 'flow.module.primary', step: 'read', outcome: null, reason_codes: ['head-lines-changed', 'base-lines-deleted'] },
+            { flow: 'flow.module.primary', step: 'read', outcome: 'error', reason_codes: ['head-lines-changed', 'base-lines-deleted'] },
+            { flow: 'flow.module.primary', step: 'read', outcome: 'success', reason_codes: ['head-lines-changed', 'base-lines-deleted'] },
+          ],
+        },
+        truncated: whole,
       });
-      // The fixture has no CodeGraph index: each check that reads it says so; nothing is filled in, and no check syncs an index.
+      // The fixture has no seeded code facts: each check that reads them says so; nothing is filled in, and no check syncs an index.
       expect(result.snapshot.layers.violations.anchors).toEqual({ state: 'unavailable', reason: 'code_facts_unavailable' });
       expect(result.snapshot.layers.violations.flows).toEqual({ state: 'unavailable', reason: 'code_facts_unavailable' });
       expect(result.snapshot.layers.violations.dependencies).toEqual({ state: 'unavailable', reason: 'code_facts_unavailable' });
@@ -1152,7 +1161,7 @@ describe('architecture map', () => {
       const { changes } = result.snapshot.layers;
       expect([changes.paths.length, changes.paths.at(-1)?.path, changes.nodes]).toEqual([1000, 'src/module/generated/file-0999.ts', [{ id: MODULE_ID, files: 1000 }]]);
       expect([changes.truncated, changes.dependency_coverage, changes.flow_steps.reason_codes]).toEqual([
-        { paths: true, nodes: false, relations: false, flow_steps: false, dependents: false, model: false }, 'partial', ['impact-truncated', 'ref-code-facts-unavailable']]);
+        { paths: true, nodes: false, relations: false, flow_steps: false, dependents: false, model: false }, 'partial', ['impact-truncated']]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

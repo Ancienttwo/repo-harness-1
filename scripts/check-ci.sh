@@ -59,25 +59,35 @@ with_architecture_selection() {
   return "$status"
 }
 
-# Runs "$@" with a private HOME that selects the architecture plugin and
-# enables the archctx provider without touching the caller's global
-# configuration. It first builds or syncs the CodeGraph index at HEAD, which
-# supplies the code facts. The architecture commands write no repository files.
+architecture_home=""
+architecture_seed_status=0
+
+# Seed the package-local provider once per lane in a job-shared 0700 state dir.
+# The checks share its private facts store and leave the checkout and caller's
+# global configuration alone.
 with_architecture_home() {
-  local arch_home status=0
-  arch_home="$(mktemp -d /tmp/rh-arch-home-XXXXXX)"
-  record_architecture_selection "$arch_home"
-  printf '%s\n' '{"architecture":{"projection_provider":"archctx","projection_apply":"manual","projection_timeout_ms":600000}}' > "$arch_home/.repo-harness/config.json"
-  if [[ -d .codegraph ]]; then
-    HOME="$arch_home" repo_harness_architecture_start "$ROOT" "" "CodeGraph sync" npm exec --no -- codegraph sync -q . </dev/null >/dev/null || status=$?
-  else
-    HOME="$arch_home" repo_harness_architecture_start "$ROOT" "" "CodeGraph init" npm exec --no -- codegraph init -y . </dev/null >/dev/null || status=$?
+  local prepare=false
+  if [[ -z "$architecture_home" ]]; then
+    architecture_home="$(mktemp -d /tmp/rh-arch-home-XXXXXX)" || return 1
+    trap 'rm -rf "$architecture_home"' EXIT
+    architecture_seed_status=1
+    mkdir -m 0700 "$architecture_home/archctx" || return 1
+    record_architecture_selection "$architecture_home" || return 1
+    printf '%s\n' '{"architecture":{"projection_provider":"archctx","projection_apply":"manual","projection_timeout_ms":600000}}' > "$architecture_home/.repo-harness/config.json" || return 1
+    prepare=true
   fi
-  if [[ "$status" -eq 0 ]]; then
-    HOME="$arch_home" "$@" || status=$?
+  local -x HOME="$architecture_home" ARCHCONTEXT_STATE_DIR="$architecture_home/archctx"
+  if [[ "$prepare" == true ]]; then
+    local seed_report
+    if seed_report="$(env -u ARCHCONTEXT_CODE_FACTS_STORE_PATH -u ARCHCONTEXT_LOCAL_STORE_PATH bun src/cli/index.ts arch index seed --timeout-ms 600000 --json)"; then
+      architecture_seed_status=0
+    else
+      architecture_seed_status=$?
+      printf '[ci] archctx index seed failed: %s\n' "$seed_report" >&2
+    fi
   fi
-  rm -rf "$arch_home"
-  return "$status"
+  if [[ "$architecture_seed_status" -ne 0 ]]; then return "$architecture_seed_status"; fi
+  env -u ARCHCONTEXT_CODE_FACTS_STORE_PATH -u ARCHCONTEXT_LOCAL_STORE_PATH "$@"
 }
 
 # Runs the read-only architecture check and writes its JSON result to $1.

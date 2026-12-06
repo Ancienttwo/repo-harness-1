@@ -11,7 +11,7 @@ import { assemble, FRAGMENT_PATH_FORM, fragmentPaths, isFragmentPath, KEPT_FILE,
 import { ARCHITECTURE_JOB, ARCHITECTURE_SUMMARY_PATH } from '../scripts/report-ci';
 import type { ArchitectureDebtOutputV1 } from '../src/cli/commands/architecture-debt-report';
 import { ARCHCTX_REQUIRED_VERSION } from '../src/core/architecture/projection';
-import { ArchctxClient, indexPackageLocalCodeGraph } from '../src/effects/architecture/archctx-provider';
+import { ArchctxClient, runArchctxIndexSeed } from '../src/effects/architecture/archctx-provider';
 import { fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository } from './helpers/module-repository';
 
 const ROOT = resolve(import.meta.dir, '..');
@@ -1209,7 +1209,7 @@ describe('architecture lanes', () => {
     constraintIds: [LAYER_DIRECTION, PLUGIN_INTERNALS], importEdgeCount: 5521, unresolvedImports: [], violations: [constraintViolation(LAYER_DIRECTION)], ...fields } });
 
   // Run the real lane with fixture CLI results, or route its debt command to a real checkout.
-  function runLane(args: string[], fixture: { debt?: string; debtCheckout?: { root: string; env: NodeJS.ProcessEnv }; debtExit?: number; check?: string; checkExit?: number; codegraphExit?: number; constraints?: string; summary?: boolean; history?: Array<{ manifest: boolean; hoursAgo: number }>; clockStart?: number; shallow?: boolean; gitFails?: string; changelog?: string; changelogExit?: number; links?: { dead: string[]; missing: string[] } }) {
+  function runLane(args: string[], fixture: { debt?: string; debtCheckout?: { root: string; env: NodeJS.ProcessEnv }; debtExit?: number; check?: string; checkExit?: number; seedExit?: number; constraints?: string; summary?: boolean; history?: Array<{ manifest: boolean; hoursAgo: number }>; clockStart?: number; shallow?: boolean; gitFails?: string; changelog?: string; changelogExit?: number; links?: { dead: string[]; missing: string[] } }) {
     const root = mkdtempSync(join(tmpdir(), 'rh-ci-architecture-'));
     const bin = join(root, 'bin');
     try {
@@ -1245,12 +1245,17 @@ describe('architecture lanes', () => {
       writeFileSync(join(bin, 'bun'), [
         '#!/bin/bash',
         'if [[ "$1" == install ]]; then exit 0; fi',
+        'if [[ -n "$RH_TEST_DEBT_CHECKOUT" && "$1" == src/cli/index.ts && "$2" == arch && "$3" == index && "$4" == seed ]]; then',
+        '  cd "$RH_TEST_DEBT_CHECKOUT" || exit 1',
+        '  exec "$RH_TEST_DEBT_BUN" "$RH_TEST_DEBT_CLI" "${@:2}"',
+        'fi',
         'if [[ -n "$RH_TEST_DEBT_CHECKOUT" && "$1" == src/cli/index.ts && "$2" == arch && "$3" == debt ]]; then',
         '  cd "$RH_TEST_DEBT_CHECKOUT" || exit 1',
         '  set -o pipefail',
         '  "$RH_TEST_DEBT_BUN" "$RH_TEST_DEBT_CLI" "${@:2}" | tee "$RH_TEST_DEBT_JSON"',
         '  exit $?',
         'fi',
+        `if [[ "$1" == src/cli/index.ts && "$2" == arch && "$3" == index && "$4" == seed ]]; then exit ${fixture.seedExit ?? 0}; fi`,
         `if [[ "$1" == src/cli/index.ts && "$2" == arch && "$3" == constraints ]]; then cat ${JSON.stringify(join(root, 'constraints.json'))}; exit 0; fi`,
         `if [[ "$1" == src/cli/index.ts && "$2" == arch && "$3" == debt ]]; then echo "$*" > ${JSON.stringify(join(root, 'debt-args'))}; cat ${JSON.stringify(join(root, 'debt.json'))}; if [[ ${fixture.debtExit ?? 0} -ne 0 ]]; then echo "$6 does not resolve to a commit" >&2; fi; exit ${fixture.debtExit ?? 0}; fi`,
         // The fixture has no architecture model; the clock rule is covered by the provider test.
@@ -1258,11 +1263,11 @@ describe('architecture lanes', () => {
         `if [[ "$1" == src/cli/index.ts && "$2" == arch && "$3" == projection ]]; then touch ${JSON.stringify(join(root, 'checked'))}; cat ${JSON.stringify(join(root, 'check.json'))}; exit ${fixture.checkExit ?? 1}; fi`,
         `exec ${JSON.stringify(process.execPath)} "$@"`,
       ].join('\n'), { mode: 0o755 });
-      // `rh arch constraints check --json` runs through `bun`; npm exec must never run archctx.
+      // `rh arch` runs through `bun`; npm exec must never run archctx or external code facts binaries.
       writeFileSync(join(bin, 'npm'), [
         '#!/bin/bash',
-        `if [[ "$4" == archctx ]]; then echo "unexpected raw npm exec archctx call" >&2; exit 99; fi`,
-        `exit ${fixture.codegraphExit ?? 0}`,
+        'echo "unexpected npm exec call in architecture lane: $*" >&2',
+        'exit 99',
       ].join('\n'), { mode: 0o755 });
       // The released-CHANGELOG check reads git; this stub records its arguments and reports fixture.results.
       writeFileSync(join(root, 'repo/scripts/check-changelog-released-sections.ts'), [
@@ -1341,7 +1346,6 @@ describe('architecture lanes', () => {
       ...process.env, HOME: home, TMPDIR: temporary, TMP: temporary, TEMP: temporary,
       ARCHCONTEXT_STATE_DIR: join(scratch, 'state'), ARCHCONTEXT_LOCAL_STORE_PATH: undefined,
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TRACE: trace,
-      CODEGRAPH_DIR: undefined, CODEGRAPH_NO_DOWNLOAD: '1', DO_NOT_TRACK: '1',
     };
     const policy = { provider: 'archctx', applyMode: 'manual', requiredVersion: ARCHCTX_REQUIRED_VERSION, timeoutMs: 30_000 } as const;
 
@@ -1364,19 +1368,19 @@ describe('architecture lanes', () => {
     try {
       mkdirSync(temporary);
       mkdirSync(home);
-      fixtureWrite(root, '.gitignore', '.codegraph/\n');
       fixtureWrite(root, constraintPath, constraintBody);
       node(cap + 'operator', undefined, ['src/effects/operator/**']);
       node(cap + 'mcp-sidecar');
       node('capability.organization.task-fleet');
       node('capability.runtime-mcp.general-repo-access');
-      node(cap + 'architecture');
-      node('capability.verification.codegraph-readiness');
-      node(cap + 'task-agent-host', undefined, [deniedImports[0][0]]);
-      node(cap + 'refactor-program', undefined, [deniedImports[1][0]]);
+      const parsedConstraint = Bun.YAML.parse(constraintBody) as { rule?: { targets?: string[] } };
+      for (const target of parsedConstraint.rule?.targets ?? []) {
+        if (target === cap + 'task-agent-host') node(target, undefined, [deniedImports[0][0]]);
+        else if (target === cap + 'refactor-program') node(target, undefined, [deniedImports[1][0]]);
+        else node(target);
+      }
       for (const name of ['architecture-read', 'module-view', 'model-reader']) node('component.architecture.' + name, cap + 'architecture');
       node('component.architecture.archctx-closure-core', cap + 'architecture', [publicPath]);
-      node('component.codegraph-readiness.mcp-adapter', 'capability.verification.codegraph-readiness');
       fixtureWrite(root, publicPath, 'export const value = 1;\n');
       fixtureWrite(root, 'src/effects/operator/architecture.ts', importFrom('../../core/architecture/projection'));
       fixtureWrite(root, 'src/module/read.ts', 'import { project } from "./core";\nexport function read() { return project(); }\n');
@@ -1385,7 +1389,7 @@ describe('architecture lanes', () => {
       const checkout = layout === 'primary' ? root : join(scratch, 'linked');
       if (layout === 'linked') fixtureGit(root, ['worktree', 'add', '--detach', checkout, base]);
       const client = new ArchctxClient(checkout, ARCHCTX_REQUIRED_VERSION, { env });
-      indexPackageLocalCodeGraph(checkout, { env, policy });
+      runArchctxIndexSeed(checkout, { env, policy });
       const constraintReport = () => JSON.stringify(client.json(['constraints', 'check', '--json'], policy.timeoutMs));
       const pass = runLane(['architecture-advisory', '--base', base], { constraints: constraintReport(), debt: debt([]), check: noop, checkExit: 0 });
       expect(pass.status, pass.stdout + pass.stderr).toBe(0);
@@ -1399,10 +1403,9 @@ describe('architecture lanes', () => {
       fixtureWrite(checkout, 'src/module/read.ts', 'export function read() { return 2; }\n');
       rmSync(join(checkout, 'src/to-resolve.ts'));
       const head = fixtureCommit(checkout);
-      execFileSync(join(ROOT, 'node_modules/.bin/codegraph'), ['sync', '-q', '.'], { cwd: checkout, env });
+      runArchctxIndexSeed(checkout, { env, policy });
 
       const worktrees = fixtureGit(root, ['worktree', 'list', '--porcelain']);
-      expect(existsSync(join(root, '.git/archcontext/codegraph'))).toBe(false);
       const ref = 'HEAD^';
       const gated = runLane(['architecture-advisory', '--base', ref], {
         constraints: constraintReport(), debtCheckout: { root: checkout, env }, check: noop, checkExit: 0,
@@ -1493,7 +1496,7 @@ describe('architecture lanes', () => {
     expect(warnings(malformed.stdout)[0]).toContain('not an architecture debt report with a base');
 
     // Without code facts the debt and hand-edit checks only warn; the constraint gate fails.
-    const noFacts = runLane(['architecture-advisory', '--base', 'abc123'], { debt: debt([debtItem(1)]), codegraphExit: 1 });
+    const noFacts = runLane(['architecture-advisory', '--base', 'abc123'], { debt: debt([debtItem(1)]), seedExit: 1 });
     expect(noFacts.status, noFacts.stderr).toBe(1);
     expect(noFacts.debtArgs).toBeNull();
     expect(noFacts.checked).toBe(false);
