@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { commitAll, initGitRepo, run, tmpWorkspace } from './helpers/repo-fixture';
@@ -45,6 +45,7 @@ import { createOwnerQuestionDefaultRunner, executeExpiredOwnerQuestionDefaults, 
 import type { BoardPostPorts } from '../src/effects/board/post';
 import { canAbsorbIntoRunningUnit, clusterIssues, shouldHoldSingleIssueUnit, type ClusterIssue } from '../src/core/board/cluster';
 import { projectBoardRetro, type RetroRunV1 } from '../src/core/board/retro';
+import { writeNodeModulesInstallReceipt } from '../src/effects/state/coordination-worktree-topology';
 import { AUTOPILOT_LOCAL_AUTHORITY, isAutopilotEnabled } from '../src/core/board/autopilot';
 import { readAutopilotState, startAutopilot, stopAutopilot } from '../src/effects/board/autopilot-store';
 import { runBoardCloseout } from '../src/effects/board/closeout';
@@ -9473,6 +9474,14 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   git(root, 'init', '-q', '--bare', '-b', 'main', origin);
   mkdirSync(main); initGitRepo(main);
   writeFileSync(join(main, '.gitignore'), 'dist/\n/node_modules\n.ai/\n.codegraph/\n.ci-affected-tests.json\n');
+  writeFileSync(join(main, 'package.json'), '{"name":"fixture","version":"1.0.0","dependencies":{"pkg":"1.0.0"}}\n');
+  writeFileSync(join(main, 'bun.lock'), `${JSON.stringify({
+    lockfileVersion: 1,
+    workspaces: { '': { name: 'fixture', dependencies: { pkg: '1.0.0' } } },
+    packages: { pkg: ['pkg@1.0.0', '', {}, 'sha512-aaa'] },
+  }, null, 2)}\n`);
+  mkdirSync(join(main, 'packages/ws'), { recursive: true });
+  writeFileSync(join(main, 'packages/ws/package.json'), '{"name":"ws","version":"1.0.0"}\n');
   git(main, 'add', '.'); git(main, 'commit', '-q', '-m', 'base');
   git(main, 'remote', 'add', 'origin', origin); git(main, 'push', '-q', '-u', 'origin', 'main');
 
@@ -9551,6 +9560,85 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   writeFileSync(outsideCodeGraphTarget, outsideCodeGraphBytes);
   mkdirSync(join(withCodeGraphSymlink, '.codegraph'), { recursive: true });
   symlinkSync(outsideCodeGraphTarget, join(withCodeGraphSymlink, '.codegraph/codegraph.db'));
+
+  const withCleanInstall = makeMergedWorktree('nm-clean', 38, 108);
+  mkdirSync(join(withCleanInstall, 'node_modules/pkg'), { recursive: true });
+  mkdirSync(join(withCleanInstall, 'node_modules/.bin'), { recursive: true });
+  writeFileSync(join(withCleanInstall, 'node_modules/pkg/index.js'), 'export const ok = true;\n');
+  symlinkSync('../pkg/index.js', join(withCleanInstall, 'node_modules/.bin/pkg'));
+  expect(writeNodeModulesInstallReceipt(withCleanInstall)).not.toBeNull();
+
+  const withDraftInPkg = makeMergedWorktree('nm-draft', 39, 109);
+  mkdirSync(join(withDraftInPkg, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withDraftInPkg, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withDraftInPkg)).not.toBeNull();
+  const draftInPkgPath = join(withDraftInPkg, 'node_modules/pkg/draft.txt');
+  writeFileSync(draftInPkgPath, 'draft in package dir\n');
+
+  const withChangedInstalledFile = makeMergedWorktree('nm-changed', 40, 110);
+  mkdirSync(join(withChangedInstalledFile, 'node_modules/pkg'), { recursive: true });
+  const changedFilePath = join(withChangedInstalledFile, 'node_modules/pkg/index.js');
+  writeFileSync(changedFilePath, 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withChangedInstalledFile)).not.toBeNull();
+  writeFileSync(changedFilePath, 'edited installed file\n');
+
+  const withClockRollbackDraft = makeMergedWorktree('nm-clock-rollback', 41, 111);
+  mkdirSync(join(withClockRollbackDraft, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withClockRollbackDraft, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withClockRollbackDraft)).not.toBeNull();
+  const backdatedDraftPath = join(withClockRollbackDraft, 'node_modules/pkg/backdated-draft.txt');
+  writeFileSync(backdatedDraftPath, 'backdated draft\n');
+  const beforeInstallSec = (Date.now() - 86_400_000) / 1000;
+  utimesSync(backdatedDraftPath, beforeInstallSec, beforeInstallSec);
+
+  const withHardlinkCtime = makeMergedWorktree('nm-hardlink', 42, 112);
+  mkdirSync(join(withHardlinkCtime, 'node_modules/pkg'), { recursive: true });
+  const hardlinkedFile = join(withHardlinkCtime, 'node_modules/pkg/index.js');
+  writeFileSync(hardlinkedFile, 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withHardlinkCtime)).not.toBeNull();
+  const beforeHardlink = lstatSync(hardlinkedFile);
+  Bun.sleepSync(20);
+  const externalHardlink = join(root, 'shared-cache-hardlink.js');
+  linkSync(hardlinkedFile, externalHardlink);
+  const afterHardlink = lstatSync(hardlinkedFile);
+  expect(afterHardlink.size).toBe(beforeHardlink.size);
+  expect(afterHardlink.mtimeMs).toBe(beforeHardlink.mtimeMs);
+  if (process.platform !== 'win32') expect(afterHardlink.ctimeMs).toBeGreaterThan(beforeHardlink.ctimeMs);
+
+  const outsideTarget = join(root, 'outside-secret.txt');
+  writeFileSync(outsideTarget, 'outside worktree\n');
+  const withOutOfTreeLink = makeMergedWorktree('nm-out-link', 43, 113);
+  mkdirSync(join(withOutOfTreeLink, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withOutOfTreeLink, 'node_modules/pkg/index.js'), 'installed\n');
+  symlinkSync(outsideTarget, join(withOutOfTreeLink, 'node_modules/pkg/escape'));
+  expect(writeNodeModulesInstallReceipt(withOutOfTreeLink)).not.toBeNull();
+
+  const withWorkspaceLink = makeMergedWorktree('nm-workspace-link', 44, 114);
+  mkdirSync(join(withWorkspaceLink, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withWorkspaceLink, 'node_modules/pkg/index.js'), 'installed\n');
+  symlinkSync('../packages/ws', join(withWorkspaceLink, 'node_modules/workspace-pkg'));
+  expect(writeNodeModulesInstallReceipt(withWorkspaceLink)).not.toBeNull();
+
+  // Same-length, same-mtime replacement (e.g. tar -xf preserving mtime) must change content sha256 -> kept (#4044).
+  const withSameMetaReplacement = makeMergedWorktree('nm-same-meta-replace', 45, 115);
+  mkdirSync(join(withSameMetaReplacement, 'node_modules/pkg'), { recursive: true });
+  const sameMetaPath = join(withSameMetaReplacement, 'node_modules/pkg/index.js');
+  writeFileSync(sameMetaPath, 'installed\n');
+  const origMeta = lstatSync(sameMetaPath);
+  expect(writeNodeModulesInstallReceipt(withSameMetaReplacement)).not.toBeNull();
+  writeFileSync(sameMetaPath, 'REPLACED!\n');
+  utimesSync(sameMetaPath, origMeta.atimeMs / 1000, origMeta.mtimeMs / 1000);
+  const replacedMeta = lstatSync(sameMetaPath);
+  expect(replacedMeta.size).toBe(origMeta.size);
+  expect(replacedMeta.mtimeMs).toBe(origMeta.mtimeMs);
+
+  // Permission-only change (file/dir mode bits) must change inventory digest -> kept (#4044).
+  const withModeChange = makeMergedWorktree('nm-mode-change', 46, 116);
+  mkdirSync(join(withModeChange, 'node_modules/pkg'), { recursive: true });
+  const modeFilePath = join(withModeChange, 'node_modules/pkg/index.js');
+  writeFileSync(modeFilePath, 'installed\n', { mode: 0o644 });
+  expect(writeNodeModulesInstallReceipt(withModeChange)).not.toBeNull();
+  if (process.platform !== 'win32') chmodSync(modeFilePath, 0o755);
 
   const closed: string[] = [];
   const terminals: BoardSeatTerminalReadV1[] = [
@@ -9652,13 +9740,68 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   expect(readFileSync(outsideCodeGraphTarget).equals(outsideCodeGraphBytes)).toBe(true);
   expect(existsSync(withCodeGraphSymlink)).toBe(true);
 
-  // Ignored node_modules/ fails closed in unattended mode and preserves files inside it.
+  // Ignored node_modules/ without an install receipt fails closed in unattended mode and preserves files inside it.
   const nmResult = await autoCloseout(34);
   expect(nmResult.worktree).toMatchObject({
     path: withNodeModulesNote, outcome: 'kept', checkout_present: true, branch_present: true,
   });
   expect(nmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
   expect(readFileSync(join(withNodeModulesNote, 'node_modules/pkg/notes.txt'), 'utf8')).toBe('unverified dep file\n');
+
+  // Clean install matching its inventory receipt is removable unattended (#4044).
+  const cleanNmResult = await autoCloseout(38);
+  expect(cleanNmResult.worktree).toEqual({ path: withCleanInstall, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withCleanInstall)).toBe(false);
+
+  // Draft added in a package directory changes inventory and is kept (#4044).
+  const draftNmResult = await autoCloseout(39);
+  expect(draftNmResult.worktree).toMatchObject({ path: withDraftInPkg, outcome: 'kept', checkout_present: true, branch_present: true });
+  expect(draftNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(draftInPkgPath, 'utf8')).toBe('draft in package dir\n');
+
+  // Installed file changed after install changes inventory and is kept (#4044).
+  const changedNmResult = await autoCloseout(40);
+  expect(changedNmResult.worktree).toMatchObject({ path: withChangedInstalledFile, outcome: 'kept', checkout_present: true, branch_present: true });
+  expect(changedNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(changedFilePath, 'utf8')).toBe('edited installed file\n');
+
+  // Clock rollback (draft with timestamps before install) still changes inventory and is kept (#4044).
+  const rollbackNmResult = await autoCloseout(41);
+  expect(rollbackNmResult.worktree).toMatchObject({ path: withClockRollbackDraft, outcome: 'kept', checkout_present: true, branch_present: true });
+  expect(rollbackNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(backdatedDraftPath, 'utf8')).toBe('backdated draft\n');
+
+  // Hardlink ctime change with unchanged content and mtime matches inventory and is removable (#4044).
+  const hardlinkNmResult = await autoCloseout(42);
+  expect(hardlinkNmResult.worktree).toEqual({ path: withHardlinkCtime, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withHardlinkCtime)).toBe(false);
+  expect(readFileSync(externalHardlink, 'utf8')).toBe('installed\n');
+
+  // Out-of-tree symlink inside node_modules/ is kept even with a matching inventory receipt (#4044).
+  const outLinkNmResult = await autoCloseout(43);
+  expect(outLinkNmResult.worktree).toMatchObject({ path: withOutOfTreeLink, outcome: 'kept', checkout_present: true, branch_present: true });
+  expect(outLinkNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(lstatSync(join(withOutOfTreeLink, 'node_modules/pkg/escape')).isSymbolicLink()).toBe(true);
+  expect(readFileSync(outsideTarget, 'utf8')).toBe('outside worktree\n');
+
+  // Workspace symlink staying inside the canonical checkout is allowed and removable (#4044).
+  const workspaceLinkNmResult = await autoCloseout(44);
+  expect(workspaceLinkNmResult.worktree).toEqual({ path: withWorkspaceLink, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withWorkspaceLink)).toBe(false);
+
+  // Same-length, same-mtime content replacement changes content sha256 and is kept (#4044).
+  const sameMetaResult = await autoCloseout(45);
+  expect(sameMetaResult.worktree).toMatchObject({ path: withSameMetaReplacement, outcome: 'kept', checkout_present: true, branch_present: true });
+  expect(sameMetaResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(sameMetaPath, 'utf8')).toBe('REPLACED!\n');
+
+  // Permission-only mode change changes inventory digest and is kept on POSIX (#4044).
+  if (process.platform !== 'win32') {
+    const modeChangeResult = await autoCloseout(46);
+    expect(modeChangeResult.worktree).toMatchObject({ path: withModeChange, outcome: 'kept', checkout_present: true, branch_present: true });
+    expect(modeChangeResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+    expect(lstatSync(modeFilePath).mode & 0o777).toBe(0o755);
+  }
 
   // Removing the ignored dist/ directory lets a later unattended closeout finish removing the worktree.
   rmSync(join(withDistNote, 'dist'), { recursive: true, force: true });
