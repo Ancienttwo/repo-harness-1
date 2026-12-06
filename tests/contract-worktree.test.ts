@@ -1305,8 +1305,9 @@ describe('W2/W3/W4 start and closeout ownership', () => {
         lockfile: 'bun.lock',
         lockfile_sha256: sha256Hex(lockContent),
       });
-      expect(Number.isFinite(Date.parse(receipt.installed_at))).toBe(true);
-      expect(lstatSync(receiptPath).mtimeMs).toBeGreaterThanOrEqual(lstatSync(join(f.target, 'node_modules/pkg/index.js')).mtimeMs);
+      expect(typeof receipt.installedAtMs).toBe('number');
+      expect(Number.isFinite(receipt.installedAtMs) && receipt.installedAtMs > 0).toBe(true);
+      expect(receipt.installedAtMs).toBeGreaterThanOrEqual(lstatSync(join(f.target, 'node_modules/pkg/index.js')).ctimeMs);
     } finally { f.cleanup(); }
   }, 15000);
 });

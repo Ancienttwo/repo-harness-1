@@ -48,7 +48,6 @@ function git(root: string, args: string[], limits: Limits = {}): string {
 const REGENERABLE_TREES = new Set(['node_modules/', 'dist/', 'build/', 'coverage/', '.next/']);
 export const NODE_MODULES_INSTALL_RECEIPT_FILE = '.rh-install-receipt.json';
 const BUN_LOCKFILES = ['bun.lock', 'bun.lockb'] as const;
-const NODE_MODULES_CACHE_DIR = '.cache';
 const BLOCKED_IGNORED_WORKTREE_PREFIX = 'cleanup blocked by ignored worktree data:';
 const UNATTENDED_BLOCKED_IGNORED_WORKTREE_PREFIX = 'unattended closeout blocked by ignored worktree data:';
 const OUTPUT_CONTAINERS = new Set(['.archcontext/', '.codegraph/', '.ai/', '.ai/harness/', '.ai/harness/evidence/',
@@ -117,7 +116,7 @@ export interface NodeModulesInstallReceiptV1 {
   readonly package_manager: 'bun';
   readonly lockfile: 'bun.lock' | 'bun.lockb';
   readonly lockfile_sha256: string;
-  readonly installed_at: string;
+  readonly installedAtMs: number;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -157,13 +156,13 @@ function parseNodeModulesInstallReceipt(raw: string): NodeModulesInstallReceiptV
   if (parsed.version !== 1 || parsed.package_manager !== 'bun') return null;
   if (parsed.lockfile !== 'bun.lock' && parsed.lockfile !== 'bun.lockb') return null;
   if (typeof parsed.lockfile_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(parsed.lockfile_sha256)) return null;
-  if (typeof parsed.installed_at !== 'string' || !Number.isFinite(Date.parse(parsed.installed_at))) return null;
+  if (typeof parsed.installedAtMs !== 'number' || !Number.isFinite(parsed.installedAtMs) || parsed.installedAtMs <= 0) return null;
   return {
     version: 1,
     package_manager: 'bun',
     lockfile: parsed.lockfile,
     lockfile_sha256: parsed.lockfile_sha256,
-    installed_at: parsed.installed_at,
+    installedAtMs: parsed.installedAtMs,
   };
 }
 
@@ -186,13 +185,17 @@ export function writeNodeModulesInstallReceipt(worktree: string, limits: Limits 
     }
   }
   if (!matchedLockfile || !matchedBytes) return null;
+  // Clear sub-millisecond flooring between Date.now() and nanosecond filesystem timestamps before recording installedAtMs.
+  const startMs = Date.now();
+  while (Date.now() === startMs) { /* <=1ms */ }
+  const installedAtMs = Date.now();
   const receiptPath = join(nodeModulesRoot, NODE_MODULES_INSTALL_RECEIPT_FILE);
   const receipt: NodeModulesInstallReceiptV1 = {
     version: 1,
     package_manager: 'bun',
     lockfile: matchedLockfile,
     lockfile_sha256: sha256Hex(matchedBytes),
-    installed_at: new Date().toISOString(),
+    installedAtMs,
   };
   try {
     writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
@@ -206,9 +209,9 @@ export function writeNodeModulesInstallReceipt(worktree: string, limits: Limits 
   return receipt;
 }
 
-function isSymlinkWithinNodeModules(entryPath: string, nodeModulesRoot: string): boolean {
+function isSymlinkWithinWorktree(entryPath: string, canonicalWorktree: string): boolean {
   const resolvedTarget = realpathSync(entryPath);
-  return protectsCwd(nodeModulesRoot, resolvedTarget);
+  return protectsCwd(canonicalWorktree, resolvedTarget);
 }
 
 function verifyNodeModulesInstallReceipt(canonicalWorktree: string, nodeModulesRoot: string, limits: Limits): number | null {
@@ -221,7 +224,7 @@ function verifyNodeModulesInstallReceipt(canonicalWorktree: string, nodeModulesR
   if (!receipt) return null;
   const lockfileBytes = readCleanTrackedLockfile(canonicalWorktree, receipt.lockfile, limits);
   if (!lockfileBytes || sha256Hex(lockfileBytes) !== receipt.lockfile_sha256) return null;
-  return receiptStat.ctimeMs;
+  return receipt.installedAtMs;
 }
 
 function isProvenNodeModules(worktree: string, limits: Limits): boolean {
@@ -229,26 +232,24 @@ function isProvenNodeModules(worktree: string, limits: Limits): boolean {
     if (!isRealPath(worktree, 'node_modules', 'dir')) return false;
     const canonicalWorktree = checkoutPath(worktree);
     const nodeModulesRoot = join(canonicalWorktree, 'node_modules');
-    const receiptCtimeMs = verifyNodeModulesInstallReceipt(canonicalWorktree, nodeModulesRoot, limits);
-    if (receiptCtimeMs === null) return false;
-    const stack: Array<{ dir: string; inCache: boolean }> = [{ dir: nodeModulesRoot, inCache: false }];
+    const installedAtMs = verifyNodeModulesInstallReceipt(canonicalWorktree, nodeModulesRoot, limits);
+    if (installedAtMs === null) return false;
+    const stack: string[] = [nodeModulesRoot];
     while (stack.length > 0) {
       timeout(limits);
-      const { dir, inCache } = stack.pop()!;
+      const dir = stack.pop()!;
       const isTopLevel = dir === nodeModulesRoot;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (isTopLevel && entry.name === NODE_MODULES_INSTALL_RECEIPT_FILE) continue;
         const entryPath = join(dir, entry.name);
         const stat = lstatSync(entryPath);
-        const isCacheDir = !inCache && isTopLevel && entry.name === NODE_MODULES_CACHE_DIR && stat.isDirectory() && !stat.isSymbolicLink();
-        const entryInCache = inCache || isCacheDir;
-        if (!entryInCache && (stat.ctimeMs > receiptCtimeMs || stat.mtimeMs > receiptCtimeMs)) return false;
+        if (stat.ctimeMs > installedAtMs || stat.mtimeMs > installedAtMs) return false;
         if (stat.isSymbolicLink()) {
-          if (!isSymlinkWithinNodeModules(entryPath, nodeModulesRoot)) return false;
+          if (!isSymlinkWithinWorktree(entryPath, canonicalWorktree)) return false;
           continue;
         }
         if (stat.isDirectory()) {
-          stack.push({ dir: entryPath, inCache: entryInCache });
+          stack.push(entryPath);
           continue;
         }
         if (!stat.isFile()) return false;

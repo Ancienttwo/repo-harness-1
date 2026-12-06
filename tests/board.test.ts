@@ -9240,23 +9240,19 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   mkdirSync(join(withProvenBunNodeModules, 'node_modules/.bin'), { recursive: true });
   writeFileSync(join(withProvenBunNodeModules, 'node_modules/pkg/index.js'), 'export const ok = true;\n');
   symlinkSync('../pkg/index.js', join(withProvenBunNodeModules, 'node_modules/.bin/pkg'));
+  // Workspace-style symlink resolving inside the canonical checkout root is allowed (#4044).
+  symlinkSync('../bun.lock', join(withProvenBunNodeModules, 'node_modules/workspace-ref'));
   const provenReceipt = writeNodeModulesInstallReceipt(withProvenBunNodeModules);
   expect(provenReceipt).not.toBeNull();
-  const provenReceiptPath = join(withProvenBunNodeModules, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE);
-  const provenReceiptMtime = lstatSync(provenReceiptPath).mtimeMs;
-  mkdirSync(join(withProvenBunNodeModules, 'node_modules/.cache/bun'), { recursive: true });
-  const cacheFile = join(withProvenBunNodeModules, 'node_modules/.cache/bun/entry.bin');
-  writeFileSync(cacheFile, 'cached\n');
-  utimesSync(cacheFile, (provenReceiptMtime + 5_000) / 1000, (provenReceiptMtime + 5_000) / 1000);
 
   const withNewerFileInNodeModules = makeMergedWorktree('nm-newer-file', 37, 107);
   mkdirSync(join(withNewerFileInNodeModules, 'node_modules/pkg'), { recursive: true });
   writeFileSync(join(withNewerFileInNodeModules, 'node_modules/pkg/index.js'), 'installed\n');
-  expect(writeNodeModulesInstallReceipt(withNewerFileInNodeModules)).not.toBeNull();
-  const newerReceiptMtime = lstatSync(join(withNewerFileInNodeModules, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE)).mtimeMs;
+  const newerReceipt = writeNodeModulesInstallReceipt(withNewerFileInNodeModules);
+  expect(newerReceipt).not.toBeNull();
   const handWrittenInNm = join(withNewerFileInNodeModules, 'node_modules/pkg/handwritten.txt');
   writeFileSync(handWrittenInNm, 'handwritten after install\n');
-  utimesSync(handWrittenInNm, (newerReceiptMtime + 5_000) / 1000, (newerReceiptMtime + 5_000) / 1000);
+  utimesSync(handWrittenInNm, (newerReceipt!.installedAtMs + 5_000) / 1000, (newerReceipt!.installedAtMs + 5_000) / 1000);
 
   const withMismatchedBunReceipt = makeMergedWorktree('nm-hash-mismatch', 38, 108);
   mkdirSync(join(withMismatchedBunReceipt, 'node_modules/pkg'), { recursive: true });
@@ -9266,7 +9262,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
     package_manager: 'bun',
     lockfile: 'bun.lock',
     lockfile_sha256: sha256Hex('different-lockfile'),
-    installed_at: new Date().toISOString(),
+    installedAtMs: Date.now() + 1_000,
   }, null, 2) + '\n');
 
   const outsideTarget = join(root, 'outside-secret.txt');
@@ -9277,7 +9273,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   symlinkSync(outsideTarget, join(withOutOfTreeSymlink, 'node_modules/pkg/escape'));
   expect(writeNodeModulesInstallReceipt(withOutOfTreeSymlink)).not.toBeNull();
 
-  // Moved file with an old mtime still has a newer ctime than the receipt -> kept (#4044).
+  // Moved file with an old mtime still has a newer ctime than installedAtMs -> kept (#4044).
   const withMovedOldMtimeFile = makeMergedWorktree('nm-moved-old-mtime', 40, 110);
   mkdirSync(join(withMovedOldMtimeFile, 'node_modules/pkg'), { recursive: true });
   writeFileSync(join(withMovedOldMtimeFile, 'node_modules/pkg/index.js'), 'installed\n');
@@ -9290,7 +9286,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   const movedTarget = join(withMovedOldMtimeFile, 'node_modules/pkg/old-draft.txt');
   renameSync(preExistingOldFile, movedTarget);
 
-  // Post-install symlink inside node_modules/ has a newer ctime than the receipt -> kept (#4044).
+  // Post-install symlink inside node_modules/ has a newer ctime than installedAtMs -> kept (#4044).
   const withPostInstallSymlink = makeMergedWorktree('nm-post-link', 41, 111);
   mkdirSync(join(withPostInstallSymlink, 'node_modules/pkg'), { recursive: true });
   mkdirSync(join(withPostInstallSymlink, 'node_modules/.bin'), { recursive: true });
@@ -9299,11 +9295,11 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   Bun.sleepSync(20);
   symlinkSync('../pkg/index.js', join(withPostInstallSymlink, 'node_modules/.bin/late-link'));
 
-  // Symlink using dot-dot to escape node_modules/ into the worktree root -> kept (#4044).
+  // Symlink using dot-dot to escape the checkout root -> kept (#4044).
   const withDotDotEscapeSymlink = makeMergedWorktree('nm-dotdot-escape', 42, 112);
   mkdirSync(join(withDotDotEscapeSymlink, 'node_modules/pkg/nested'), { recursive: true });
   writeFileSync(join(withDotDotEscapeSymlink, 'node_modules/pkg/index.js'), 'installed\n');
-  symlinkSync('../../../bun.lock', join(withDotDotEscapeSymlink, 'node_modules/pkg/nested/escape-lock'));
+  symlinkSync('../../../../outside-secret.txt', join(withDotDotEscapeSymlink, 'node_modules/pkg/nested/escape-outside'));
   expect(writeNodeModulesInstallReceipt(withDotDotEscapeSymlink)).not.toBeNull();
 
   // Checkout with core.autocrlf=true converts bun.lock to CRLF; git diff --quiet + worktree hash still proves it -> reaped (#4044).
@@ -9314,6 +9310,29 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   writeFileSync(join(withAutocrlfLock, 'node_modules/pkg/index.js'), 'installed\n');
   expect(writeNodeModulesInstallReceipt(withAutocrlfLock)).not.toBeNull();
   git(main, 'config', '--unset', 'core.autocrlf');
+
+  // Post-install file inside node_modules/.cache/ is no longer exempt and fails closed (#4044).
+  const withCacheDraft = makeMergedWorktree('nm-cache-draft', 44, 114);
+  mkdirSync(join(withCacheDraft, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withCacheDraft, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withCacheDraft)).not.toBeNull();
+  Bun.sleepSync(20);
+  mkdirSync(join(withCacheDraft, 'node_modules/.cache/tool'), { recursive: true });
+  const cacheDraftPath = join(withCacheDraft, 'node_modules/.cache/tool/draft.txt');
+  writeFileSync(cacheDraftPath, 'draft in cache\n');
+
+  // Draft saved after install, then chmod refreshes all ctimes including receipt -> still refused via recorded installedAtMs (#4044).
+  const withChmodAfterDraft = makeMergedWorktree('nm-chmod-draft', 45, 115);
+  mkdirSync(join(withChmodAfterDraft, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withChmodAfterDraft, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withChmodAfterDraft)).not.toBeNull();
+  Bun.sleepSync(20);
+  const chmodDraftPath = join(withChmodAfterDraft, 'node_modules/pkg/draft.txt');
+  writeFileSync(chmodDraftPath, 'draft before chmod\n');
+  Bun.sleepSync(20);
+  chmodSync(join(withChmodAfterDraft, 'node_modules/pkg'), 0o755);
+  chmodSync(chmodDraftPath, 0o644);
+  chmodSync(join(withChmodAfterDraft, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE), 0o600);
 
   const closed: string[] = [];
   const terminals: BoardSeatTerminalReadV1[] = [
@@ -9387,7 +9406,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   expect(nmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
   expect(readFileSync(join(withNodeModulesNote, 'node_modules/pkg/notes.txt'), 'utf8')).toBe('unverified dep file\n');
 
-  // Proven Bun install receipt (with in-tree symlink and newer file inside node_modules/.cache/) is reaped unattended (#4044).
+  // Proven Bun install receipt (including in-checkout workspace symlink) is reaped unattended (#4044).
   const bunProvenResult = await autoCloseout(36);
   expect(bunProvenResult.worktree).toEqual({ path: withProvenBunNodeModules, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
   expect(existsSync(withProvenBunNodeModules)).toBe(false);
@@ -9433,12 +9452,13 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   expect(postLinkResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
   expect(lstatSync(join(withPostInstallSymlink, 'node_modules/.bin/late-link')).isSymbolicLink()).toBe(true);
 
-  // Symlink escaping node_modules/ into the worktree root via dot-dot fails closed (#4044).
+  // Symlink escaping the checkout root via dot-dot fails closed (#4044).
   const dotDotEscapeResult = await autoCloseout(42);
   expect(dotDotEscapeResult.worktree).toMatchObject({
     path: withDotDotEscapeSymlink, outcome: 'kept', checkout_present: true, branch_present: true,
   });
   expect(dotDotEscapeResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(outsideTarget, 'utf8')).toBe('outside worktree\n');
 
   // Proven Bun receipt under core.autocrlf=true checkout conversion is reaped unattended (#4044).
   git(main, 'config', 'core.autocrlf', 'true');
@@ -9446,6 +9466,22 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   git(main, 'config', '--unset', 'core.autocrlf');
   expect(autocrlfResult.worktree).toEqual({ path: withAutocrlfLock, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
   expect(existsSync(withAutocrlfLock)).toBe(false);
+
+  // Post-install file inside node_modules/.cache/ fails closed (#4044).
+  const cacheDraftResult = await autoCloseout(44);
+  expect(cacheDraftResult.worktree).toMatchObject({
+    path: withCacheDraft, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(cacheDraftResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(cacheDraftPath, 'utf8')).toBe('draft in cache\n');
+
+  // Draft saved after install followed by chmod refreshing all ctimes (including receipt) still fails closed via recorded installedAtMs (#4044).
+  const chmodDraftResult = await autoCloseout(45);
+  expect(chmodDraftResult.worktree).toMatchObject({
+    path: withChmodAfterDraft, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(chmodDraftResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(chmodDraftPath, 'utf8')).toBe('draft before chmod\n');
 
   // Removing the ignored dist/ directory lets a later unattended closeout finish removing the worktree.
   rmSync(join(withDistNote, 'dist'), { recursive: true, force: true });
