@@ -713,6 +713,7 @@ exec ${shellQuote(realGit)} "$@"
         fail_closed_on_ignored: true,
         host: {
           closeoutTerminals: () => ({ status: 'observed', terminals: [] }),
+          liveChildParents: () => ({ status: 'observed', parents: new Set() }),
           closeTerminal: () => ({ status: 'closed' }),
         },
         gh_runner: args => ({
