@@ -1169,13 +1169,9 @@ clear, such as `/tmp/`. Do not run a second service with a different state
 root. Inspect
 `rh arch projection publish status` with that same state dir;
 another state dir reports an empty state. For initial setup, run `once`. If
-the archctx result reports missing or stale code facts, read `data.worktreePath`
-from `status`: on a primary checkout or supported fresh linked worktree (after
-the primary checkout has seeded a base index) run `rh arch index seed --json`,
-when linked seeding is unavailable (such as on Windows or for standalone init)
-run the pinned package-local `./node_modules/.bin/codegraph init -y .` in that
-worktree, or to refresh an existing or stale index run
-`./node_modules/.bin/codegraph sync .` in that worktree, then run `once` again.
+the archctx result reports missing code facts, read `data.worktreePath` from
+`status`, run `codegraph init -y <worktreePath>`, then run `once` again. Initialize only that
+writer-owned worktree. Do not index other workspaces.
 Inspect facts again if archctx reports a stale index after the base moves; the
 command does not invent a repair.
 
@@ -1274,17 +1270,18 @@ with `rh arch projection check --json` (or `rh arch sync --check --json`).
 repo-harness keeps no second candidate, receipt or approval store.
 
 Managed install and update verify the exact pinned `archctx` and
-`archctx-contracts` package versions, compatible Node
+`archctx-contracts` package versions, package-local CodeGraph, compatible Node
 runtime and `capabilities --json` handshake. ArchContext runs in-process, so
 install, update and worktree cleanup manage no background service.
 
-Worktree code-facts bootstrap runs `rh arch index seed --timeout-ms <ms> --json`
-on supported primary checkouts and fresh linked worktrees whose primary checkout
-already has a seeded base index; when linked seeding is unavailable (such as on
-Windows or for standalone init) run the pinned package-local
-`./node_modules/.bin/codegraph init -y .`, or to refresh an existing or stale
-index run `./node_modules/.bin/codegraph sync .`. An occupied, symlinked or
-`AC_CODE_FACTS_NOT_READY` destination fails closed without overwriting files.
+Worktree CodeGraph bootstrap runs `rh arch index seed --timeout-ms <ms> --json`.
+In a primary checkout with an existing `.codegraph/codegraph.db`, it refreshes
+the shared base index without initializing a missing primary index. In a linked
+worktree, it seeds from that shared base and falls back to package-local
+CodeGraph init only when `index seed` returns `AC_CODE_FACTS_UNAVAILABLE`
+(`index-missing` or `index-base-building`) on an absent or empty `.codegraph`
+directory. An occupied, symlinked or `AC_CODE_FACTS_NOT_READY` `.codegraph`
+directory fails closed without overwriting files.
 
 The runtime snapshot excludes `.ai/harness/**`, so concurrent harness receipts
 and traces cannot invalidate a provider snapshot.
@@ -1385,14 +1382,9 @@ repo-harness supplies pure-Git refactor evidence on demand through `archctx@0.18
 in-process commands (`scan`, `decide`, `verify`). No hook scans for it and no
 setting enables it. The Bot reads the evidence and decides whether to schedule
 work or ask the user. Incomplete import coverage returns `proof_required` with a
-checkout-specific code-facts repair hint (`rh arch index seed --json` on a
-primary checkout or supported fresh linked worktree whose primary checkout has
-seeded a base index, pinned package-local
-`./node_modules/.bin/codegraph init -y .` when linked seeding is unavailable
-such as on Windows or for standalone init, or
-`./node_modules/.bin/codegraph sync .` to refresh an existing or stale index; or
-a `--import-node-limit` hint on `code-facts-import-limit`). The read commands
-never create an index, model, plan or code edit.
+`codegraph init` hint (or a `--import-node-limit` hint on
+`code-facts-import-limit`). The read commands never create an index, model, plan
+or code edit.
 
 Read evidence, record decisions and verify resolutions with:
 

@@ -33,7 +33,7 @@ export interface RefactorRecommendationResult {
 
 export interface RefactorRecommendationOptions {
   env?: NodeJS.ProcessEnv;
-  /** Raises the code-facts import read cap. Pass the same value to `rh arch refactor decide` and `verify`. */
+  /** Raises the CodeGraph import read cap. Pass the same value to `rh arch refactor decide` and `verify`. */
   importNodeLimit?: number;
   /** Per archctx call limit in ms; the default is 120000. */
   timeoutMs?: number;
@@ -124,13 +124,13 @@ function discoverRefactorRecommendations(
   };
 }
 
-/** A fresh code-facts index cannot fix this: only a larger read limit can. Pass the same limit to decide and verify. */
+/** A new CodeGraph index cannot fix this: only a larger read limit can. Pass the same limit to decide and verify. */
 function importLimitRemedy(importNodeLimit: number | undefined): string {
   const limit = importNodeLimit === undefined ? 'the default limit' : `limit ${importNodeLimit}`;
-  return `the code-facts index exceeded the scan import node cap (${limit}); run \`rh arch refactor recommendations --import-node-limit <n>\` with a larger limit, and pass the same limit to \`rh arch refactor decide\` and \`rh arch refactor verify\``;
+  return `the CodeGraph index exceeded the scan import node cap (${limit}); run \`rh arch refactor recommendations --import-node-limit <n>\` with a larger limit, and pass the same limit to \`rh arch refactor decide\` and \`rh arch refactor verify\``;
 }
 
 function incompleteCoverageRemedy(coverage: RefactorScanCoverage): string {
   const reasons = coverage.reasonCodes.length > 0 ? ` (${coverage.reasonCodes.join(', ')})` : '';
-  return `code facts import coverage is ${coverage.imports}${reasons}; on a primary checkout or supported fresh linked worktree (after the primary checkout has seeded a base index) run \`rh arch index seed --json\`; when linked seeding is unavailable (such as on Windows or for standalone init) run the pinned package-local \`./node_modules/.bin/codegraph init -y .\`, or to refresh an existing or stale index run \`./node_modules/.bin/codegraph sync .\`, then scan again`;
+  return `code facts import coverage is ${coverage.imports}${reasons}; run \`codegraph init\` and scan again`;
 }

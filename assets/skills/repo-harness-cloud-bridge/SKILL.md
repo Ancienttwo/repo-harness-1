@@ -34,13 +34,7 @@ The `cloud` profile installs `core` plus the fixed plugins `architecture` and
   `"cloud"`) whose `plugin` is `"core"`, `"architecture"`, or `"product"`, plus
   GitHub REST CLI calls (`gh api` REST endpoints, `gh issue create|edit|comment`,
   `gh pr create|edit|comment`). Use `rg`, `ast-grep`, and host LSP tools for
-  code search. When an ArchContext command needs code facts, run
-  `rh arch index seed --json` on a primary checkout or supported fresh linked
-  worktree (after the primary checkout has seeded a base index); when linked
-  seeding is unavailable (such as on Windows or for standalone init) run the
-  pinned package-local `./node_modules/.bin/codegraph init -y .`, or to refresh
-  an existing or stale index run `./node_modules/.bin/codegraph sync .`.
-  Worktrees created
+  code search. Worktrees created
   in the container are ephemeral and disappear when the container exits.
 - **Fail closed with `remote_only`:** commands with `environment: "local"` fail
   with exit code 1 and `remote_only` in the root `preAction` gate before any
