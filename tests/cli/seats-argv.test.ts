@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync, type SpawnSyncReturns } from "child_process";
 import { createHash } from "crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { basename, delimiter, dirname, join } from "path";
 import { defaultAutopilotState } from "../../src/core/board/autopilot";
@@ -13,9 +13,11 @@ import { migrateSeatsConfiguration } from "../../src/effects/board/seats-migrati
 import { HANDOFF_SECTIONS, SEAT_RESET_TRANSCRIPT_BYTES, SEAT_SESSION_SOURCES, handoffIdentity, isSeatSessionSource, missingHandoffSections, seatHandoffPath, seatHandoffTemplate, seatResetReason, seatResetRelaunchPath, seatResetRequestPath, seatResetSteps } from "../../src/core/board/seat-reset";
 import { EDIT_GUARD_SCOPE_SECTION } from "../../src/cli/hook/session-context";
 import { SeatResetError, readSeatSession, recordSeatSession, runSeatReset, seatResetRequestState, writeSeatResetRequest, type SeatRelaunch, type SeatResetNotify, type SeatResetOptions } from "../../src/effects/board/seat-reset";
+import { assertBoardPostSeat } from "../../src/cli/commands/board";
 import { seatHandoff, seatResetLaunch, seatResetTarget } from "../../src/cli/commands/seats";
 import { resolveCouncilMemberSeat } from "../../src/cli/commands/seats-runtime";
-import { AGY_ADVISOR_ALLOWED_SEAT_TOOLS, AGY_ADVISOR_SEAT_TOOLS, DEFAULT_SEATS_CONFIG, LAUNCH_SEAT_IDS, NATIVE_SEATS_PRESET, PI_SUB_AGENT_DEFAULTS, WORKER_SEAT_IDS, decodeSeatsConfig, defaultSeatsConfig, isCouncilSeat, isReviewSeat, isWorkerSeat } from "../../src/core/board/seats-settings";
+import { AGY_ADVISOR_ALLOWED_SEAT_TOOLS, AGY_ADVISOR_SEAT_TOOLS, AGY_WORKER_SEAT_TOOLS, DEFAULT_SEATS_CONFIG, LAUNCH_SEAT_IDS, NATIVE_SEATS_PRESET, PI_SUB_AGENT_DEFAULTS, SEAT_IDS, WORKER_SEAT_IDS, decodeSeatsConfig, defaultSeatsConfig, isCouncilSeat, isReviewSeat, isWorkerSeat } from "../../src/core/board/seats-settings";
+import { emptySeatPoolProbe, resolveDefaultSeatRoute, resolveDefaultSeats, type SeatPoolProbe } from "../../src/core/board/seat-pool";
 import { migrateAdvisorTools, stripRetiredAdvisorTools } from "../../src/core/board/seats-settings-migration";
 import { SEAT_RANGES } from "../../src/effects/board/seats-settings-ranges";
 import { repoHarnessRepoIdFor } from "../../src/effects/repo-registry";
@@ -406,6 +408,23 @@ describe.skipIf(process.platform === "win32")("agy multi-seat launch", () => {
     expect(observed.length).toBeGreaterThan(1);
     expect(observed.every(value => value === "true")).toBe(true);
   })());
+
+  test("native agy default advisor probes the agy catalog once across default resolution, launch check, and uncached quota, while seats overrides skips probes (#4031)", withAgySeat(f => {
+    writeFileSync(join(f.home, ".repo-harness", "config.json"), JSON.stringify({
+      agents: { enabled: ["antigravity"], uses: { docs: [], review: [] }, default_docs: null },
+    }));
+    f.catalog([{ id: "gemini-4-neon", efforts: ["xhigh"] }]);
+    const raw = f.run(["argv", "advisor", "--json"]);
+    expect(raw.status, raw.stderr).toBe(0);
+    expect(JSON.parse(raw.stdout)).toMatchObject({ seat: "advisor", runtime: "agy", source: "defaults" });
+    const calls = f.agyInvocations();
+    expect(calls.filter(call => call[0] === "acp")).toHaveLength(1);
+    expect(calls.filter(call => call[0] === "-p" && call[1] === "/usage")).toHaveLength(1);
+
+    const overrides = f.run(["overrides", "--json"]);
+    expect(overrides.status, overrides.stderr).toBe(0);
+    expect(f.agyInvocations()).toHaveLength(calls.length);
+  }));
 
   test("renders the native orchestrator argv, command rules and read-only edit scope", withAgySeat(f => {
     f.configure(AGY_ADVISOR, true, { orchestrator: AGY_ORCHESTRATOR });
@@ -882,7 +901,8 @@ try {
       agents: { enabled: ["claude", "codex", "pi"], uses: { docs: [], review: [] }, default_docs: null },
     }));
     const disabledDry = f.run(["council", "--issue", "3694", "--members", "carbon", "--repository-id", "1186405141", "--dry-run", "--json"]);
-    expect([disabledDry.status, JSON.parse(disabledDry.stderr).error]).toEqual([1, "seat_runtime_not_enabled"]);
+    expect([disabledDry.status, JSON.parse(disabledDry.stderr).error]).toEqual([1, "seat_provider_unavailable"]);
+    expect(JSON.parse(disabledDry.stderr).message).toContain("Antigravity is disabled in Hosts");
     writeFileSync(join(f.home, ".repo-harness", "config.json"), JSON.stringify({
       agents: { enabled: ["claude", "codex", "pi"], uses: { docs: [], review: [] }, default_docs: null },
       seats: { ...DEFAULT_SEATS_CONFIG, council: PI_COUNCIL },
@@ -1382,7 +1402,7 @@ describe("rh seats argv", () => {
   });
 
   test("claude and agy seat launches clear ANTHROPIC_BASE_URL and inherited AGY_LLM_GATEWAY_* vars (#3970)", () => {
-    withHome(undefined, home => {
+    withHome(DEFAULT_SEATS_CONFIG, home => {
       const result = run({
         HOME: home,
         ANTHROPIC_BASE_URL: "http://127.0.0.1:3425",
@@ -1451,6 +1471,9 @@ describe("rh seats argv", () => {
     const { 'gatekeeper-light': light, ...existing } = DEFAULT_SEATS_CONFIG;
     expect(light).toMatchObject({ runtime: 'pi', model: 'magpie/group/deepseek-v4.1-flash', effort: 'high', tools: ['net', 'read', 'shell'], fleet: [] });
     withHome(undefined, home => {
+      mkdirSync(join(home, '.pi', 'agent', 'extensions'), { recursive: true });
+      writeFileSync(join(home, '.pi', 'agent', 'extensions', 'magpie.ts'), '');
+      writeFileSync(join(home, '.quota-bin', 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       const path = join(home, '.repo-harness', 'config.json');
       mkdirSync(dirname(path), { recursive: true });
       const bytes = JSON.stringify({ agents: { enabled: ['pi'], uses: { docs: [], review: [] }, default_docs: null }, ...(source === 'stored section' ? { seats: existing } : {}) });
@@ -1963,10 +1986,11 @@ require('node:fs').writeFileSync(${JSON.stringify(log)}, 'unexpected agy call');
     }));
   });
 
-  test("without a seats section default agy advisor refuses when Antigravity is disabled; explicit Pi ACP and Claude advisors keep fleet and limits", () => {
+  test("without a seats section default advisor fails closed when no host is available; explicit Pi ACP and Claude advisors keep fleet and limits", () => {
     withHome(undefined, (home) => {
       const refused = argv(home, "advisor", "--json");
-      expect([refused.status, JSON.parse(refused.stderr).error]).toEqual([1, "seat_runtime_not_enabled"]);
+      expect([refused.status, JSON.parse(refused.stderr).error]).toEqual([1, "seat_provider_unavailable"]);
+      expect(JSON.parse(refused.stderr).message).toContain("Antigravity is disabled in Hosts");
       withHome(PI_ACP_SEATS, piHome => {
         const advisor = launch(piHome, "advisor");
         expect(advisor.source).toBe("seats");
@@ -1996,7 +2020,7 @@ require('node:fs').writeFileSync(${JSON.stringify(log)}, 'unexpected agy call');
   });
 
   test("the Claude opus worker blocks retired roles and the evaluator by name", () => {
-    withHome(undefined, home => {
+    withHome(DEFAULT_SEATS_CONFIG, home => {
       const worker = launch(home, "worker-opus");
       expect(tools(worker.argv)).toContain("Agent");
       expect(denied(worker.argv)).toEqual(expect.arrayContaining([
@@ -2024,7 +2048,7 @@ require('node:fs').writeFileSync(${JSON.stringify(log)}, 'unexpected agy call');
   });
 
   test("the orchestrator seat names its triage queue and allows exactly its groups' tools, with explorer Agent", () => {
-    withHome(undefined, (home) => {
+    withHome(DEFAULT_SEATS_CONFIG, (home) => {
       const orchestrator = launch(home, "orchestrator").argv;
       expect(bare(orchestrator).slice(0, 3)).toEqual([
         "CLAUDE_CODE_TASK_LIST_ID=repo-harness-orchestrator",
@@ -2288,7 +2312,7 @@ require('node:fs').writeFileSync(${JSON.stringify(log)}, 'unexpected agy call');
   });
 
   test("the seat labels hold the GitHub repository id and the dispatch numbers, and need --repository-id", () => {
-    withHome(undefined, (home) => {
+    withHome(DEFAULT_SEATS_CONFIG, (home) => {
       // With --repository-id the command also names the pane, so it runs in a registered checkout with a prefix.
       withRepository(home, "rh", (repo) => {
         const worker = JSON.parse(run(registryEnv(home), ["worker", "--repository-id", "1186405141", "--issue", "1473", "--pr", "1521", "--parent", "1000", "--json"], repo).stdout);
@@ -2858,7 +2882,7 @@ if (cmd === 'tab.new') {
   });
 
   test("a name over 32 characters and an entry without a prefix fail closed", () => {
-    withHome(undefined, (home) => {
+    withHome(DEFAULT_SEATS_CONFIG, (home) => {
       withRepository(home, "rhlong", (repo) => {
         const result = run(registryEnv(home), ["worker", "--repository-id", "1", "--issue", "1508", "--qualifier", "averyveryverylongslice", "--json"], repo);
         expect(result.status).toBe(1);
@@ -4473,4 +4497,435 @@ console.log(JSON.stringify({ terminals: [{ address: "t42", name: "rh-w-3958", st
     }
     expect(readFileSync(configPath, "utf8")).toBe(beforeRaw);
   }));
+
+  test("resolveDefaultSeats resolves native-first routes from detected hosts and fails closed without inventing hosts (#4031)", () => {
+    const claudeOk: SeatPoolProbe = {
+      id: "claude", installation: "available", sign_in: "logged_in", models: "ok",
+      listed: [{ id: "opus", disabled: false }, { id: "fable", disabled: false }],
+    };
+    const codexOk: SeatPoolProbe = {
+      id: "codex", installation: "available", sign_in: "logged_in", models: "ok",
+      listed: [{ id: "gpt-6.2-sol", disabled: false }, { id: "gpt-6.2-astra", disabled: false }],
+    };
+    const agyOk: SeatPoolProbe = {
+      id: "agy", installation: "available", sign_in: "logged_in", models: "ok",
+      listed: [
+        { id: "gemini-4-neon-high", disabled: false },
+        { id: "gemini-4-neon-xhigh", disabled: false },
+        { id: "gemini-4-hydrogen-high", disabled: false },
+        { id: "claude-opus-5-5-high", disabled: false },
+      ],
+    };
+    const piMagpieOnly: SeatPoolProbe = {
+      ...emptySeatPoolProbe("pi", "available"),
+      piProviders: { zai: "available", magpie: "available", "antigravity-acp": "provider_missing" },
+    };
+    const piAcpOnly: SeatPoolProbe = {
+      ...emptySeatPoolProbe("pi", "available"),
+      piProviders: { zai: "available", magpie: "provider_missing", "antigravity-acp": "available" },
+    };
+
+    // All four hosts detected with Antigravity enabled -> native-first routes across every seat.
+    const allHosts = resolveDefaultSeats([claudeOk, codexOk, agyOk, piMagpieOnly], {
+      enabledRuntimes: ["antigravity", "claude", "codex", "pi"],
+    });
+    expect(allHosts.unavailable).toEqual({});
+    expect(allHosts.seats.orchestrator).toMatchObject({ runtime: "claude", model: "opus" });
+    expect(allHosts.seats.advisor).toMatchObject({ runtime: "agy", model: "gemini-4-neon-xhigh" });
+    expect(allHosts.seats.worker).toMatchObject({ runtime: "codex", model: "gpt-6.2-sol" });
+    expect(allHosts.seats["worker-light"]).toMatchObject({ runtime: "agy", model: "gemini-4-hydrogen-high" });
+    expect(allHosts.seats["gatekeeper-light"]).toMatchObject({ runtime: "pi", model: "magpie/group/deepseek-v4.1-flash" });
+    expect(allHosts.seats.reviewer).toMatchObject({ runtime: "claude", model: "opus" });
+
+    // Claude + Codex with Antigravity disabled -> advisor falls back to Claude; Neon/light seats fail closed.
+    const claudeCodex = resolveDefaultSeats([claudeOk, codexOk, emptySeatPoolProbe("agy", "not_installed"), emptySeatPoolProbe("pi", "not_installed")], {
+      enabledRuntimes: ["claude", "codex"],
+    });
+    expect(claudeCodex.seats.advisor).toMatchObject({ runtime: "claude", model: "opus" });
+    expect(claudeCodex.seats.worker).toMatchObject({ runtime: "codex", model: "gpt-6.2-sol" });
+    expect(claudeCodex.unavailable.advisor).toBeUndefined();
+    expect(claudeCodex.unavailable["worker-neon"]).toContain("Antigravity is disabled in Hosts");
+    expect(claudeCodex.unavailable["worker-light"]).toContain("No detected host can serve");
+
+    // Pi + Magpie only -> Codex seats route via Magpie, worker-light via zai; Claude & Antigravity never route via Magpie.
+    const piOnly = resolveDefaultSeats([
+      emptySeatPoolProbe("claude", "not_installed"),
+      emptySeatPoolProbe("codex", "not_installed"),
+      emptySeatPoolProbe("agy", "not_installed"),
+      piMagpieOnly,
+    ], { enabledRuntimes: [] });
+    expect(piOnly.seats.worker).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
+    expect(piOnly.seats["worker-deep"]).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
+    expect(piOnly.seats.gatekeeper).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
+    expect(piOnly.seats["worker-light"]).toMatchObject({ runtime: "pi", model: "zai/glm-5.3-flash" });
+    expect(piOnly.seats["gatekeeper-light"]).toMatchObject({ runtime: "pi", model: "magpie/group/deepseek-v4.1-flash" });
+    for (const id of ["orchestrator", "advisor", "worker-opus", "worker-neon", "worker-neon-deep", "reviewer"] as const) {
+      expect(piOnly.unavailable[id], id).toContain("No detected host can serve");
+      expect(piOnly.unavailable[id], id).not.toContain("magpie");
+    }
+
+    // Pi + antigravity-acp only -> Neon/Hydrogen/orchestrator/advisor resolve through antigravity-acp.
+    const acpOnly = resolveDefaultSeats([
+      emptySeatPoolProbe("claude", "not_installed"),
+      emptySeatPoolProbe("codex", "not_installed"),
+      emptySeatPoolProbe("agy", "not_installed"),
+      piAcpOnly,
+    ], { enabledRuntimes: [] });
+    expect(acpOnly.seats.orchestrator).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-neon" });
+    expect(acpOnly.seats.advisor).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-neon" });
+    expect(acpOnly.seats.advisor.tools).toContain("gh");
+    expect(acpOnly.seats["worker-neon"]).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-neon" });
+    expect(acpOnly.seats["worker-light"]).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-hydrogen" });
+    expect(acpOnly.unavailable.worker).toContain("No detected host can serve");
+    expect(acpOnly.unavailable.reviewer).toContain("No detected host can serve");
+
+    // Claude default advisor fallback also carries gh so advisor-plan/decision posts stay permitted.
+    const claudeOnly = resolveDefaultSeats([
+      claudeOk,
+      emptySeatPoolProbe("codex", "not_installed"),
+      emptySeatPoolProbe("agy", "not_installed"),
+      emptySeatPoolProbe("pi", "not_installed"),
+    ], { enabledRuntimes: [] });
+    expect(claudeOnly.seats.advisor).toMatchObject({ runtime: "claude", model: "opus" });
+    expect(claudeOnly.seats.advisor.tools).toContain("gh");
+
+    // Disabled host in agents.enabled is skipped in favor of an enabled detected fallback.
+    const codexDisabled = resolveDefaultSeatRoute("worker", [codexOk, piMagpieOnly], { enabledRuntimes: ["claude", "pi"] });
+    expect(codexDisabled).toEqual({ status: "resolved", seat: expect.objectContaining({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" }) });
+
+    // No hosts detected -> every non-optional built-in seat fails closed; optional seats stay off.
+    const none = resolveDefaultSeats([
+      emptySeatPoolProbe("claude", "not_installed"),
+      emptySeatPoolProbe("codex", "not_installed"),
+      emptySeatPoolProbe("agy", "not_installed"),
+      emptySeatPoolProbe("pi", "not_installed"),
+    ], { enabledRuntimes: [] });
+    for (const id of SEAT_IDS) {
+      if (id === "council" || id === "gatekeeper-fallback") {
+        expect(none.resolved[id]).toEqual({ status: "optional_off", seat: null });
+      } else {
+        expect(none.resolved[id].status, id).toBe("unavailable");
+        expect(none.unavailable[id], id).toContain(`the default ${id} seat`);
+      }
+    }
+  });
+
+  test("seats argv, launch, and council resolve absent seats from detected hosts, fail closed with no hosts, and keep saved seats (#4031)", () => {
+    const home = mkdtempSync(join(tmpdir(), "seats-detected-hosts-"));
+    const bin = join(home, "bin");
+    try {
+      mkdirSync(bin, { recursive: true });
+      const gitBin = Bun.which("git");
+      if (gitBin !== null) symlinkSync(gitBin, join(bin, "git"));
+      mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+      writeFileSync(join(home, ".pi", "agent", "settings.json"), JSON.stringify({ shellPath: stubShell(home, "good-shell", GOOD_PROBE_OUTPUT) }));
+      mkdirSync(join(home, ".bun", "install", "global", "node_modules", "repo-harness", "src", "pi"), { recursive: true });
+      writeFileSync(join(home, ".bun", "install", "global", "node_modules", "repo-harness", "src", "pi", "extension.ts"), "");
+
+      withRepository(home, "rh", cwd => {
+        const runIsolated = (args: string[]) => {
+          const { CLAUDE_CONFIG_DIR: _c, PI_CODING_AGENT_DIR: _p, ...base } = process.env;
+          return spawnSync(process.execPath, [CLI, "seats", ...args], {
+            cwd,
+            env: {
+              ...base,
+              HOME: home,
+              REPO_HARNESS_HOME: join(home, ".repo-harness"),
+              BUN_INSTALL: join(home, ".bun"),
+              PATH: bin,
+            },
+            encoding: "utf8",
+          });
+        };
+
+        // 1) No detected hosts and no saved seats -> argv and launch fail closed without inventing a host.
+        for (const args of [
+          ["argv", "worker", "--json"],
+          ["argv", "orchestrator", "--json"],
+          ["launch", "worker", "--space", "sp1", "--cwd", cwd, "--task", "Check host detection", "--json"],
+        ]) {
+          const res = runIsolated(args);
+          expect([args.join(" "), res.status, JSON.parse(res.stderr).error]).toEqual([args.join(" "), 1, "seat_provider_unavailable"]);
+          expect(JSON.parse(res.stderr).message).toContain("No detected host can serve");
+        }
+
+        // 2) Pi + Magpie only (no claude/codex/agy, no saved seats) -> Codex seats use Pi+Magpie, unauthenticated Z.ai falls through to Magpie, Claude seats fail closed.
+        const magpieExtension = join(home, ".pi", "agent", "extensions", "magpie.ts");
+        const hookExtension = join(home, ".bun", "install", "global", "node_modules", "repo-harness", "src", "pi", "extension.ts");
+        const acpPackageDir = join(home, ".pi", "packages", "pi-antigravity-acp-provider");
+        mkdirSync(join(home, ".pi", "agent", "extensions"), { recursive: true });
+        writeFileSync(magpieExtension, "");
+        const writeFakePi = (opts: { readonly zaiReady: boolean; readonly acpInstalled?: boolean }) => {
+          if (opts.acpInstalled) {
+            mkdirSync(acpPackageDir, { recursive: true });
+            writeFileSync(join(acpPackageDir, "package.json"), JSON.stringify({ name: "pi-antigravity-acp-provider", version: "0.4.0" }));
+          }
+          writeFileSync(join(bin, "pi"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === 'list') {
+  console.log(${JSON.stringify(opts.acpInstalled ? `User packages:\n  npm:pi-antigravity-acp-provider@0.4.0\n    ${acpPackageDir}` : "No packages installed.")});
+  process.exit(0);
+}
+if (args === 'auth check --provider zai --json --no-refresh') {
+  console.log(JSON.stringify(${opts.zaiReady ? "{ status: 'ready', provider: 'zai', authType: 'api_key' }" : "{ status: 'not_ready', provider: 'zai', reason: 'credentials_not_configured' }"}));
+  process.exit(${opts.zaiReady ? 0 : 1});
+}
+process.exit(0);
+`, { mode: 0o755 });
+        };
+        writeFakePi({ zaiReady: false });
+        writeFileSync(join(bin, "herdr-app"), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "ls") { console.log(JSON.stringify({ spaces: [{ id: "sp1", name: "work", tabs: [] }] })); process.exit(0); }
+console.log(JSON.stringify({ tab: "tb1", pane: "pn1", terminal: "t1", space: "sp1" }));
+`, { mode: 0o755 });
+        writeFileSync(join(bin, "hc"), `#!${process.execPath}
+console.log(JSON.stringify({ terminals: [] }));
+`, { mode: 0o755 });
+
+        const piWorker = runIsolated(["argv", "worker", "--json"]);
+        expect(piWorker.status, piWorker.stderr).toBe(0);
+        const piWorkerOut = JSON.parse(piWorker.stdout);
+        expect(piWorkerOut).toMatchObject({ source: "defaults", runtime: "pi" });
+        expect(piWorkerOut.argv).toContain("magpie");
+        expect(piWorkerOut.argv).toContain("codex/gpt-6.2-sol");
+
+        // Pi Magpie gatekeeper keeps review isolation flags AND loads both the hook and Magpie provider extensions via -e.
+        const piGatekeeper = runIsolated(["argv", "gatekeeper", "--pr", "4031", "--json"]);
+        expect(piGatekeeper.status, piGatekeeper.stderr).toBe(0);
+        const piGatekeeperArgs = bare(JSON.parse(piGatekeeper.stdout).argv);
+        expect(piGatekeeperArgs).toEqual(expect.arrayContaining([
+          "--no-extensions", "-e", hookExtension, "-e", magpieExtension,
+          "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp",
+        ]));
+
+        // Unauthenticated Z.ai skips zai/glm-5.3-flash and falls through to Pi+Magpie.
+        const piLightMagpie = runIsolated(["argv", "worker-light", "--json"]);
+        expect(piLightMagpie.status, piLightMagpie.stderr).toBe(0);
+        expect(JSON.parse(piLightMagpie.stdout)).toMatchObject({ source: "defaults", runtime: "pi" });
+        expect(JSON.parse(piLightMagpie.stdout).argv).toContain("group/deepseek-v4.1-flash");
+
+        // Once Pi confirms Z.ai auth, worker-light selects zai/glm-5.3-flash.
+        writeFakePi({ zaiReady: true });
+        const piLightZai = runIsolated(["argv", "worker-light", "--json"]);
+        expect(piLightZai.status, piLightZai.stderr).toBe(0);
+        expect(JSON.parse(piLightZai.stdout).argv).toContain("glm-5.3-flash");
+
+        // Pi with neither Z.ai auth nor Magpie fails closed on worker-light.
+        rmSync(magpieExtension, { force: true });
+        writeFakePi({ zaiReady: false });
+        const piLightMissing = runIsolated(["argv", "worker-light", "--json"]);
+        expect([piLightMissing.status, JSON.parse(piLightMissing.stderr).error]).toEqual([1, "seat_provider_unavailable"]);
+
+        // Pi with antigravity-acp only: gatekeeper-light passes the installed ACP package path via -e while preserving isolation, and advisor includes gh.
+        writeFakePi({ zaiReady: false, acpInstalled: true });
+        mkdirSync(join(home, ".repo-harness"), { recursive: true });
+        writeFileSync(join(home, ".repo-harness", "config.json"), JSON.stringify({
+          agents: { enabled: ["pi"], uses: { docs: [], review: [] }, default_docs: null },
+        }));
+        const piLightAcpReview = runIsolated(["argv", "gatekeeper-light", "--pr", "4031", "--json"]);
+        expect(piLightAcpReview.status, piLightAcpReview.stderr).toBe(0);
+        const piLightAcpArgs = bare(JSON.parse(piLightAcpReview.stdout).argv);
+        expect(piLightAcpArgs).toContain("antigravity-acp");
+        expect(piLightAcpArgs).toEqual(expect.arrayContaining([
+          "--no-extensions", "-e", hookExtension, "-e", acpPackageDir,
+          "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp",
+        ]));
+        const piAdvisor = runIsolated(["argv", "advisor", "--json"]);
+        expect(piAdvisor.status, piAdvisor.stderr).toBe(0);
+        const piAdvisorTools = (JSON.parse(piAdvisor.stdout).argv as string[]).find(arg => arg.startsWith("REPO_HARNESS_SEAT_TOOLS="));
+        expect(piAdvisorTools).toContain("gh");
+        expect(() => assertBoardPostSeat("advisor-plan", {
+          REPO_HARNESS_SEAT: "advisor",
+          REPO_HARNESS_SEAT_TOOLS: piAdvisorTools!.slice("REPO_HARNESS_SEAT_TOOLS=".length),
+        })).not.toThrow();
+
+        // Active owner overrides with absent config.seats apply to DEFAULT_SEATS_CONFIG, not detected defaults:
+        // (a) Claude worker-neon override keeps agy preset tools/empty fleet when Pi ACP is detected.
+        // (b) Pi advisor override succeeds when Claude is detected (no seat_tool_not_allowed), and Claude default advisor carries gh.
+        writeFileSync(join(bin, "claude"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') { console.log('99.0.0 (Claude Code)'); process.exit(0); }
+if (args === 'auth status --json') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (!args.startsWith('-p --input-format stream-json')) process.exit(9);
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.request?.subtype === 'list_models') {
+    console.log(JSON.stringify({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success', response: { models: [{ value: 'opus' }, { value: 'sonnet' }] } } }));
+  }
+});
+`, { mode: 0o755 });
+        writeFileSync(join(home, ".repo-harness", "config.json"), JSON.stringify({
+          agents: { enabled: ["claude", "pi"], uses: { docs: [], review: [] }, default_docs: null },
+        }));
+        const claudeAdvisor = runIsolated(["argv", "advisor", "--json"]);
+        expect(claudeAdvisor.status, claudeAdvisor.stderr).toBe(0);
+        const claudeAdvisorArgs = JSON.parse(claudeAdvisor.stdout).argv as string[];
+        expect(JSON.parse(claudeAdvisor.stdout)).toMatchObject({ source: "defaults", runtime: "claude" });
+        const claudeAdvisorTools = claudeAdvisorArgs.find(arg => arg.startsWith("REPO_HARNESS_SEAT_TOOLS="));
+        expect(claudeAdvisorTools).toContain("gh");
+        expect(() => assertBoardPostSeat("advisor-plan", {
+          REPO_HARNESS_SEAT: "advisor",
+          REPO_HARNESS_SEAT_TOOLS: claudeAdvisorTools!.slice("REPO_HARNESS_SEAT_TOOLS=".length),
+        })).not.toThrow();
+
+        writeFileSync(join(home, ".repo-harness", "config.json"), JSON.stringify({
+          agents: { enabled: ["claude", "pi"], uses: { docs: [], review: [] }, default_docs: null },
+          seat_overrides: {
+            advisor: { runtime: "pi", model: "antigravity-acp/gemini-4-neon", effort: "high", authorized_at: "2026-12-06T00:00:00.000Z", instruction: "Use Pi advisor" },
+            "worker-neon": { runtime: "claude", model: "sonnet", effort: "high", authorized_at: "2026-12-06T00:00:00.000Z", instruction: "Use Claude worker-neon" },
+          },
+        }));
+        const overriddenAdvisor = runIsolated(["argv", "advisor", "--json"]);
+        expect(overriddenAdvisor.status, overriddenAdvisor.stderr).toBe(0);
+        const overriddenAdvisorOut = JSON.parse(overriddenAdvisor.stdout);
+        expect(overriddenAdvisorOut).toMatchObject({ runtime: "pi", ownerOverride: { seat: "advisor", runtime: "pi" } });
+        expect(overriddenAdvisorOut.argv).toContain(`REPO_HARNESS_SEAT_TOOLS=${AGY_ADVISOR_SEAT_TOOLS.join(",")}`);
+
+        const overriddenNeon = runIsolated(["argv", "worker-neon", "--json"]);
+        expect(overriddenNeon.status, overriddenNeon.stderr).toBe(0);
+        const overriddenNeonOut = JSON.parse(overriddenNeon.stdout);
+        const overriddenNeonArgs = overriddenNeonOut.argv as string[];
+        expect(overriddenNeonOut).toMatchObject({ runtime: "claude", ownerOverride: { seat: "worker-neon", runtime: "claude" } });
+        expect(overriddenNeonArgs).toContain("--strict-mcp-config");
+        expect(overriddenNeonArgs).not.toContain("Agent");
+        expect(overriddenNeonArgs).not.toContain("TaskCreate");
+        expect(overriddenNeonOut.brief).toContain("You have no sub-agents.");
+        expect(AGY_WORKER_SEAT_TOOLS).not.toContain("mcp");
+
+        // Restore Pi+Magpie-only state for the remaining assertions.
+        rmSync(join(bin, "claude"), { force: true });
+        rmSync(join(home, ".repo-harness", "config.json"), { force: true });
+        writeFileSync(magpieExtension, "");
+        writeFakePi({ zaiReady: false });
+
+        const missingClaude = runIsolated(["argv", "orchestrator", "--json"]);
+        expect([missingClaude.status, JSON.parse(missingClaude.stderr).error]).toEqual([1, "seat_provider_unavailable"]);
+        expect(JSON.parse(missingClaude.stderr).message).not.toContain("magpie");
+
+        const piLaunch = runIsolated(["launch", "worker", "--space", "sp1", "--cwd", cwd, "--task", "Run on Pi Magpie", "--json"]);
+        expect(piLaunch.status, piLaunch.stderr).toBe(0);
+        const piLaunchOut = JSON.parse(piLaunch.stdout);
+        expect(piLaunchOut).toMatchObject({ ok: true, launch: { seat: "worker", runtime: "pi", source: "defaults" } });
+        expect(piLaunchOut.launch.argv).toContain("magpie");
+        expect(piLaunchOut.launch.argv).toContain("codex/gpt-6.2-sol");
+
+        const astraDry = runIsolated(["council", "--issue", "4031", "--members", "astra", "--repository-id", "1186405141", "--dry-run", "--json"]);
+        expect(astraDry.status, astraDry.stderr).toBe(0);
+        expect(JSON.parse(astraDry.stdout).members[0]).toMatchObject({ member: "astra", runtime: "pi", model: "magpie/codex/gpt-6.2-astra" });
+
+        const fableDry = runIsolated(["council", "--issue", "4031", "--members", "fable", "--repository-id", "1186405141", "--dry-run", "--json"]);
+        expect([fableDry.status, JSON.parse(fableDry.stderr).error]).toEqual([1, "seat_provider_unavailable"]);
+
+        // 3) Explicit saved config.seats stays unchanged even when its configured host is absent.
+        mkdirSync(join(home, ".repo-harness"), { recursive: true });
+        writeFileSync(join(home, ".repo-harness", "config.json"), JSON.stringify({ seats: DEFAULT_SEATS_CONFIG }));
+        const explicitWorker = runIsolated(["argv", "worker", "--json"]);
+        expect(explicitWorker.status, explicitWorker.stderr).toBe(0);
+        expect(JSON.parse(explicitWorker.stdout)).toMatchObject({ source: "seats", runtime: "codex" });
+        expect(JSON.parse(explicitWorker.stdout).argv).toContain("gpt-6.2-sol");
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("rh seats add and set on unsaved seats preserve detected advisor and worker-neon routes instead of writing the static preset (#4031)", () => {
+    const home = mkdtempSync(join(tmpdir(), "seats-add-detected-"));
+    const bin = join(home, "bin");
+    try {
+      mkdirSync(bin, { recursive: true });
+      const gitBin = Bun.which("git");
+      if (gitBin !== null) symlinkSync(gitBin, join(bin, "git"));
+      const acpPackageDir = join(home, ".pi", "packages", "pi-antigravity-acp-provider");
+      mkdirSync(acpPackageDir, { recursive: true });
+      writeFileSync(join(acpPackageDir, "package.json"), JSON.stringify({ name: "pi-antigravity-acp-provider", version: "0.4.0" }));
+      mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+      writeFileSync(join(home, ".pi", "agent", "settings.json"), JSON.stringify({ shellPath: stubShell(home, "good-shell", GOOD_PROBE_OUTPUT) }));
+      writeFileSync(join(bin, "claude"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') { console.log('99.0.0 (Claude Code)'); process.exit(0); }
+if (args === 'auth status --json') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (!args.startsWith('-p --input-format stream-json')) process.exit(9);
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.request?.subtype === 'list_models') {
+    console.log(JSON.stringify({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success', response: { models: [{ value: 'opus' }, { value: 'sonnet' }] } } }));
+  }
+});
+`, { mode: 0o755 });
+      writeFileSync(join(bin, "codex"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === 'app-server --help') { console.log('Usage: codex app-server'); process.exit(0); }
+if (args === '--version') { console.log('codex-cli 99.0.0'); process.exit(0); }
+if (args === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: {} }));
+  if (msg.method === 'model/list') console.log(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-6.2-sol' }], nextCursor: null } }));
+  if (msg.method === 'config/read') console.log(JSON.stringify({ id: msg.id, result: { config: { model: 'gpt-6.2-sol' } } }));
+});
+`, { mode: 0o755 });
+      writeFileSync(join(bin, "pi"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === 'list') {
+  console.log(${JSON.stringify(`User packages:\n  npm:pi-antigravity-acp-provider@0.4.0\n    ${acpPackageDir}`)});
+  process.exit(0);
+}
+if (args === 'auth check --provider zai --json --no-refresh') {
+  console.log(JSON.stringify({ status: 'not_ready', provider: 'zai', reason: 'credentials_not_configured' }));
+  process.exit(1);
+}
+process.exit(0);
+`, { mode: 0o755 });
+      const configPath = join(home, ".repo-harness", "config.json");
+      const writeUnsavedConfig = () => {
+        mkdirSync(dirname(configPath), { recursive: true });
+        writeFileSync(configPath, JSON.stringify({
+          agents: { enabled: ["antigravity", "claude", "codex", "pi"], uses: { docs: [], review: [] }, default_docs: null },
+        }));
+      };
+      writeUnsavedConfig();
+
+      withRepository(home, "rh", cwd => {
+        const runIsolated = (args: string[]) => {
+          const { CLAUDE_CONFIG_DIR: _c, PI_CODING_AGENT_DIR: _p, OAR_ANTIGRAVITY_BIN: _a, ...base } = process.env;
+          return spawnSync(process.execPath, [CLI, "seats", ...args], {
+            cwd,
+            env: {
+              ...base,
+              HOME: home,
+              REPO_HARNESS_HOME: join(home, ".repo-harness"),
+              BUN_INSTALL: join(home, ".bun"),
+              PATH: bin,
+            },
+            encoding: "utf8",
+          });
+        };
+
+        // 1) `rh seats add` on unsaved Seats preserves detected Claude advisor and Pi worker-neon (never saves unavailable agy).
+        const added = runIsolated(["add", "worker-extra", "--runtime", "claude", "--model", "opus", "--json"]);
+        expect(added.status, added.stderr).toBe(0);
+        const afterAdd = JSON.parse(readFileSync(configPath, "utf8")).seats;
+        expect(afterAdd.advisor).toMatchObject({ runtime: "claude", model: "opus" });
+        expect(afterAdd["worker-neon"]).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-neon" });
+        expect(afterAdd.custom["worker-extra"]).toMatchObject({ runtime: "claude", model: "opus" });
+
+        const advisorArgv = runIsolated(["argv", "advisor", "--json"]);
+        expect(advisorArgv.status, advisorArgv.stderr).toBe(0);
+        expect(JSON.parse(advisorArgv.stdout)).toMatchObject({ source: "seats", runtime: "claude" });
+
+        // 2) `rh seats set` on unsaved Seats also seeds from detected routes rather than the static preset.
+        writeUnsavedConfig();
+        const updated = runIsolated(["set", "worker", "--runtime", "claude", "--model", "opus", "--json"]);
+        expect(updated.status, updated.stderr).toBe(0);
+        const afterSet = JSON.parse(readFileSync(configPath, "utf8")).seats;
+        expect(afterSet.worker).toMatchObject({ runtime: "claude", model: "opus" });
+        expect(afterSet.advisor).toMatchObject({ runtime: "claude", model: "opus" });
+        expect(afterSet["worker-neon"]).toMatchObject({ runtime: "pi", model: "antigravity-acp/gemini-4-neon" });
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
