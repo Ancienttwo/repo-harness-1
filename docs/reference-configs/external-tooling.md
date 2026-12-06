@@ -104,7 +104,7 @@ starts no package install.
 
 `rh update` is a reconciliation command, not a best-effort package
 install. It verifies the installed package's exact `archctx` and
-`archctx-contracts` dependencies, compatible ArchContext
+`archctx-contracts` dependencies, package-local CodeGraph, compatible ArchContext
 Node runtime, and capability handshake. A stale Bun global dependency tree is
 reported with explicit remove/install recovery commands; update does not remove
 a working CLI before a replacement is known-good. Mutable third-party
