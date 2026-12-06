@@ -6153,6 +6153,39 @@ test('board closeout: proofs come first; a bound, clean, pushed seat closes and 
   // #31 is the writer worktree of a finished row terminal whose review worktree goes before its own closeout (#2658).
   const withdrawn = worktree('withdrawn', 31, 31), withdrawnReview = join(root, 'withdrawn-review');
   mkdirSync(withdrawnReview);
+  // #32 merged into origin/main with no linked worktree left on feat/nonhead (#4043); its seats ran in another clean worktree and a dirty checkout.
+  const nonheadTmp = join(root, 'nonhead-tmp');
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/nonhead', nonheadTmp);
+  writeFileSync(join(nonheadTmp, 'nonhead.txt'), 'nonhead');
+  git(nonheadTmp, 'add', '.'); git(nonheadTmp, 'commit', '-q', '-m', 'nonhead');
+  const nonheadOid = git(nonheadTmp, 'rev-parse', 'HEAD');
+  git(main, 'merge', '-q', '--no-ff', '-m', 'merge nonhead', 'feat/nonhead'); git(main, 'push', '-q', 'origin', 'main');
+  git(main, 'worktree', 'remove', '--force', nonheadTmp);
+  git(main, 'branch', '-D', 'feat/nonhead');
+  pullRequests['32'] = { number: 32, state: 'MERGED', baseRefName: 'main', headRefName: 'feat/nonhead', headRefOid: nonheadOid,
+    mergeCommit: { oid: git(main, 'rev-parse', 'HEAD') }, closingIssuesReferences: [{ number: 32, repository: { id: 'R_this' } }], body: '' };
+  // #33 has a merge commit that is not in origin/main: merge proof still stops closeout before any pane closes.
+  pullRequests['33'] = { number: 33, state: 'MERGED', baseRefName: 'main', headRefName: 'feat/unfetched', headRefOid: nonheadOid,
+    mergeCommit: { oid: 'f'.repeat(40) }, closingIssuesReferences: [{ number: 33, repository: { id: 'R_this' } }], body: '' };
+  // #34 merged into origin/main and GitHub auto-deleted its remote head branch; seats with HEAD at/under head_oid close while a commit outside head_oid stays kept (#4043).
+  const autodelAnc = join(root, 'autodel-anc');
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/autodel-anc', autodelAnc);
+  writeFileSync(join(autodelAnc, 'a1.txt'), 'one');
+  git(autodelAnc, 'add', '.'); git(autodelAnc, 'commit', '-q', '-m', 'autodel one');
+  const autodelHeadTmp = join(root, 'autodel-head-tmp');
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/autodel', autodelHeadTmp, 'feat/autodel-anc');
+  writeFileSync(join(autodelHeadTmp, 'a2.txt'), 'two');
+  git(autodelHeadTmp, 'add', '.'); git(autodelHeadTmp, 'commit', '-q', '-m', 'autodel two');
+  const autodelHeadOid = git(autodelHeadTmp, 'rev-parse', 'HEAD');
+  git(main, 'merge', '-q', '--no-ff', '-m', 'merge autodel', 'feat/autodel'); git(main, 'push', '-q', 'origin', 'main');
+  git(main, 'worktree', 'remove', '--force', autodelHeadTmp);
+  git(main, 'branch', '-D', 'feat/autodel');
+  const autodelExtra = join(root, 'autodel-extra');
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/autodel-extra', autodelExtra, 'feat/autodel-anc');
+  writeFileSync(join(autodelExtra, 'extra.txt'), 'unmerged');
+  git(autodelExtra, 'add', '.'); git(autodelExtra, 'commit', '-q', '-m', 'extra outside merged head');
+  pullRequests['34'] = { number: 34, state: 'MERGED', baseRefName: 'main', headRefName: 'feat/autodel', headRefOid: autodelHeadOid,
+    mergeCommit: { oid: git(main, 'rev-parse', 'HEAD') }, closingIssuesReferences: [{ number: 34, repository: { id: 'R_this' } }], body: '' };
   // #21 also closes issue 12 of another repository, which binds no local seat.
   pullRequests['21']!.closingIssuesReferences.push({ number: 12, repository: { id: 'R_other' } });
   // A clean checkout of another project under a stale pr label.
@@ -6170,10 +6203,10 @@ test('board closeout: proofs come first; a bound, clean, pushed seat closes and 
     git(main, 'worktree', 'add', '-q', '-b', `review/${name}`, path); git(path, 'push', '-q', '-u', 'origin', `review/${name}`);
     return path;
   };
-  const unpushed = checkout('unpushed'), edited = checkout('edited');
+  const unpushed = checkout('unpushed'), edited = checkout('edited'), cleanOther = checkout('other-clean');
   git(unpushed, 'commit', '-q', '--allow-empty', '-m', 'local only');
   writeFileSync(join(edited, 'note.txt'), 'draft');
-  const terminal = (address: string, cwd: string | null, labels: Record<string, string>, state: 'live' | 'finished' = 'live', seat: string | null = 'worker') => ({ address, name: null, agent: 'claude-code', state, status: 'done',
+  const terminal = (address: string, cwd: string | null, labels: Record<string, string>, state: 'live' | 'finished' = 'live', seat: string | null = 'worker', status: string | null = 'done') => ({ address, name: null, agent: 'claude-code', state, status,
     status_kind: null, status_msg: null, status_ms: null, turn: 1, cwd, where: 'repo-harness / #1474', agent_pid: null, labels: { ...(seat === null ? {} : { seat }), ...labels } });
   const terminals = [terminal('t1', clean, { issue: '11' }), terminal('t2', clean, { seat: 'gatekeeper', pr: '21' }), terminal('t3', join(root, 'gone-caller'), { seat: 'orchestrator' }, 'finished'),
     terminal('t4', kept, { issue: '12' }), terminal('t5', unpushed, { seat: 'reviewer', pr: '22' }), terminal('t6', kept, { issue: '12', pr: '99' }),
@@ -6192,21 +6225,42 @@ test('board closeout: proofs come first; a bound, clean, pushed seat closes and 
     // t30 whose cwd exists, and leaves t32 without a seat label to the runtime cleanup of the task session.
     terminal('t29', join(root, 'gone-review'), { seat: 'reviewer', pr: '40' }, 'finished'), terminal('t30', elsewhere, { seat: 'reviewer', pr: '41' }, 'finished'),
     terminal('t31', join(root, 'gone-other-review'), { seat: 'gatekeeper', pr: '42' }, 'finished'), terminal('t32', join(root, 'gone-task'), {}, 'finished', null),
+    // #4043: seats bound to merged PR #32 (no linked worktree on feat/nonhead) and PR #23 (dirty head worktree):
+    // clean finished seats in another worktree close; running, dirty, live-child, and missing-subdir-of-dirty-checkout seats stay kept.
+    terminal('t33', dirty, { seat: 'worker', issue: '13' }),
+    terminal('t34', cleanOther, { seat: 'worker', issue: '32' }),
+    terminal('t35', cleanOther, { seat: 'reviewer', pr: '32' }, 'live', 'reviewer', 'idle'),
+    terminal('t36', cleanOther, { seat: 'gatekeeper', pr: '32' }, 'live', 'gatekeeper', 'working'),
+    terminal('t37', edited, { seat: 'reviewer', pr: '32' }),
+    terminal('t38', main, { seat: 'reviewer', pr: '33' }),
+    terminal('t39', cleanOther, { seat: 'reviewer', pr: '32' }),
+    terminal('t40', join(edited, 'deleted-sub'), { seat: 'reviewer', pr: '32' }, 'finished'),
+    terminal('t41', join(edited, 'deleted-stale-sub'), { seat: 'reviewer', pr: '43' }, 'finished'),
+    terminal('t42', autodelAnc, { seat: 'worker', pr: '34' }),
+    terminal('t43', autodelExtra, { seat: 'reviewer', pr: '34' }),
+    { ...terminal('t44', autodelAnc, { seat: 'reviewer', pr: '34' }), foreground_cwd: root },
     // Not bound: another issue and no issue label in the Refs-only worktree, an unresolved cwd and another repository with the referenced issue label, all without a pr label.
     terminal('t24', refsonly, { issue: '77' }), terminal('t27', refsonly, {}), terminal('t25', null, { seat: 'reviewer', issue: '19' }), terminal('t26', elsewhere, { seat: 'reviewer', issue: '19' }), terminal('t22', refsconf, { seat: 'reviewer', issue: '21', pr: '99' })];
   // hc rm of t17 fails until the retry; the stale record t31 of another pull request never removes.
   const rmFails = new Set(['t17', 't31']);
   const closed: string[] = [];
+  let childReadUnavailable = false;
   // Closeout keeps the worktree when a live process holds the checkout.
   const holders = [child];
   const closeout = (pr: number) => runBoardCloseout({
     repo_root: main, pr, caller_terminal: 't3',
     processes: () => { if (pr === 24) throw new Error('process probe failed'); return holders.map(cwd => ({ pid: 4242, cwd })); },
     summarizeHooks: () => null,
-    host: { closeoutTerminals: () => ({ status: 'observed', terminals: terminals.filter(row => !closed.includes(row.address)) }), closeTerminal: (address) => {
-      if (rmFails.has(address)) return { status: 'unavailable', reason: 'hc_failed' };
-      closed.push(address); return { status: 'closed' };
-    } },
+    host: {
+      closeoutTerminals: () => ({ status: 'observed', terminals: terminals.filter(row => !closed.includes(row.address)) }),
+      liveChildParents: () => childReadUnavailable
+        ? { status: 'unavailable', reason: 'hc_machine_disconnected' }
+        : { status: 'observed', parents: new Set(['t39']) },
+      closeTerminal: (address) => {
+        if (rmFails.has(address)) return { status: 'unavailable', reason: 'hc_failed' };
+        closed.push(address); return { status: 'closed' };
+      },
+    },
     gh_runner: args => ({ status: 0, stdout: JSON.stringify(args[0] === 'pr' ? pullRequests[args[2]!] : args[0] === 'repo' ? { id: 'R_this' } : { id: 1186405141 }) }),
   });
   const pane = (address: string, seat: string, reason: string | null) => ({ address, seat, outcome: reason === null ? 'closed' as const : 'kept' as const, reason });
@@ -6233,9 +6287,44 @@ test('board closeout: proofs come first; a bound, clean, pushed seat closes and 
   ]);
   expect(readFileSync(join(kept, '.ai/harness/active-worktree'), 'utf8')).toBe(`${kept}\n`);
 
-  // A missing proof (a dirty worktree) stops before the bound, clean t8 closes.
-  await expect(closeout(23)).rejects.toThrow(`closeout of #23 stopped before any side effect: worktree ${dirty} is dirty or unreadable`);
+  // A missing worktree proof (a dirty worktree) skips only worktree removal (#4043): clean bound t8 closes while dirty-checkout t33 and the dirty worktree stay kept.
+  const dirtyWorktree = await closeout(23);
+  expect([dirtyWorktree.panes, dirtyWorktree.worktree]).toEqual([
+    [pane('t8', 'reviewer', null), pane('t33', 'worker', 'dirty')],
+    state(dirty, 'kept', `worktree ${dirty} is dirty or unreadable`),
+  ]);
   expect([existsSync(join(dirty, 'draft.txt')), run('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/dirty'], main).status]).toEqual([true, 0]);
+  // A missing merge proof still stops before any bound clean pane closes.
+  await expect(closeout(33)).rejects.toThrow(`closeout of #33 stopped before any side effect: merge commit ${'f'.repeat(40)} is not in refs/remotes/origin/main`);
+  // #4043: merged PR with no linked worktree on feat/nonhead closes clean finished bound seats in another worktree,
+  // keeps running, dirty, live-child, and missing-subdir-of-dirty-checkout seats, and reports the missing worktree reason.
+  const nonhead = await closeout(32);
+  expect([nonhead.panes, nonhead.worktree]).toEqual([
+    [
+      pane('t34', 'worker', null),
+      pane('t35', 'reviewer', null),
+      pane('t36', 'gatekeeper', 'seat_not_done (working)'),
+      pane('t37', 'reviewer', 'dirty'),
+      pane('t39', 'reviewer', 'live_child'),
+      pane('t40', 'reviewer', 'dirty'),
+    ],
+    { path: null, outcome: 'kept', reason: 'no linked worktree has feat/nonhead', checkout_present: false, branch_present: false },
+  ]);
+  // An unreadable live-child check fails closed and keeps live closeout candidates.
+  childReadUnavailable = true;
+  const childUnreadable = await closeout(32);
+  expect(childUnreadable.panes.find(entry => entry.address === 't39')).toEqual(pane('t39', 'reviewer', 'child_terminals_unreadable'));
+  childReadUnavailable = false;
+  // Unbound finished record t41 under a missing subdir of an existing checkout must not be reaped as a stale terminal.
+  expect(closed).not.toContain('t41');
+  expect(existsSync(cleanOther)).toBe(true);
+  // #4043: deleted origin branch closes clean seat whose HEAD is an ancestor of merged head_oid (t42), keeps commit outside head_oid (t43),
+  // and keeps a live merged-head-fallback seat whose foreground cwd sits outside this repository (t44).
+  const autodel = await closeout(34);
+  expect([autodel.panes, autodel.worktree]).toEqual([
+    [pane('t42', 'worker', null), pane('t43', 'reviewer', 'no_origin_branch origin/feat/autodel-extra'), pane('t44', 'reviewer', 'repository_unproven')],
+    { path: null, outcome: 'kept', reason: 'no linked worktree has feat/autodel', checkout_present: false, branch_present: false },
+  ]);
 
   // A step that fails after the panes closed returns those outcomes and the observed worktree state.
   const failed = await closeout(24);
@@ -6264,7 +6353,7 @@ test('board closeout: proofs come first; a bound, clean, pushed seat closes and 
   rmSync(withdrawnReview, { recursive: true, force: true });
   const lost = await closeout(31);
   expect([lost.panes, lost.worktree]).toEqual([[pane('t28', 'reviewer', null)], state(withdrawn, 'removed', null)]);
-  expect(closed).toEqual(['t1', 't2', 't12', 't29', 't4', 't9', 't11', 't17', 't18', 't20', 't23', 't28']);
+  expect(closed).toEqual(['t1', 't2', 't12', 't29', 't4', 't8', 't34', 't35', 't42', 't9', 't11', 't17', 't18', 't20', 't23', 't28']);
 });
 
 test('watch window --review: each start or refusal is a log line and an orchestrator message; a failed run is a refusal line', async () => {
@@ -7010,6 +7099,33 @@ describe('board reap (#3738)', () => {
       terminal: seatRead('t3', { status: 'idle', labels: { seat: 'reviewer', pr: '42' } }),
       launch_cwd: { status: 'observed', in_worktree_root: true, in_primary_checkout: false, in_other_existing_checkout: false },
     }))).toMatchObject({ selected: true, binding: 'launch_cwd', issue: null, reason: null });
+    // Positive (#4043): finished seat whose bound PR is merged is reapable even when its worktree still exists or sits outside the managed root.
+    expect(evaluateReapSeat(pureInput({
+      terminal: seatRead('t4', { status: 'done', labels: { seat: 'reviewer', pr: '42' } }),
+      foreground: { status: 'managed_worktree', root: '/private/tmp/demo-wt-42-live', slug: '42-live', root_state: 'exists' },
+      merged_pr: { status: 'merged', pr: 42, checkout_safe: true },
+    }))).toEqual({
+      address: 't4', seat: 'reviewer', issue: null, selected: true, binding: 'merged_pr',
+      worktree_root: '/private/tmp/demo-wt-42-live', slug: '42-live', reason: null,
+    });
+    expect(evaluateReapSeat(pureInput({
+      terminal: seatRead('t5', { status: 'idle', labels: { seat: 'worker', issue: '10', pr: '42' } }),
+      foreground: { status: 'outside_managed_worktree' },
+      merged_pr: { status: 'merged', pr: 42, checkout_safe: true },
+    }))).toEqual({
+      address: 't5', seat: 'worker', issue: 10, selected: true, binding: 'merged_pr',
+      worktree_root: null, slug: null, reason: null,
+    });
+    // Positive (#4043): issue-only shell idle at prompt (status null + foreground_is_shell + zero child processes) whose issue closed via a merged PR is reapable.
+    expect(evaluateReapSeat(pureInput({
+      terminal: seatRead('t6', { status: null, foreground_is_shell: true, labels: { seat: 'worker-deep', issue: '3958' } }),
+      foreground: { status: 'outside_managed_worktree' },
+      shell_children: { status: 'observed', has_child_process: false },
+      merged_pr: { status: 'merged', pr: 3998, issue: 3958, checkout_safe: true },
+    }))).toEqual({
+      address: 't6', seat: 'worker-deep', issue: 3958, selected: true, binding: 'merged_pr',
+      worktree_root: null, slug: null, reason: null,
+    });
 
     // Negative: one case per rule branch.
     const negatives: ReadonlyArray<readonly [string, Partial<BoardReapSeatInputV1>, string]> = [
@@ -7019,10 +7135,20 @@ describe('board reap (#3738)', () => {
       ['advisor seat', { terminal: seatRead('t1', { labels: { seat: 'advisor' } }) }, 'seat_not_reapable'],
       ['council seat', { terminal: seatRead('t1', { labels: { seat: 'council' } }) }, 'seat_not_reapable'],
       ['invalid issue label', { terminal: seatRead('t1', { labels: { seat: 'worker', issue: 'abc' } }) }, 'issue_label_invalid'],
+      ['invalid pr label', { terminal: seatRead('t1', { labels: { seat: 'reviewer', pr: 'abc' } }) }, 'pr_label_invalid'],
       ['finished terminal', { terminal: seatRead('t1', { state: 'finished' }) }, 'not_live'],
       ['working status', { terminal: seatRead('t1', { status: 'working' }) }, 'status_not_reapable'],
       ['blocked status', { terminal: seatRead('t1', { status: 'blocked' }) }, 'status_not_reapable'],
       ['null status', { terminal: seatRead('t1', { status: null }) }, 'status_not_reapable'],
+      ['null status with foreground job', { terminal: seatRead('t1', { status: null, foreground_is_shell: false }) }, 'status_not_reapable'],
+      ['null status shell with suspended child process', {
+        terminal: seatRead('t1', { status: null, foreground_is_shell: true }),
+        shell_children: { status: 'observed', has_child_process: true },
+      }, 'status_not_reapable'],
+      ['null status shell with unreadable process table', {
+        terminal: seatRead('t1', { status: null, foreground_is_shell: true }),
+        shell_children: { status: 'unavailable', reason: 'ps_unavailable' },
+      }, 'status_not_reapable'],
       ['unknown status time', { terminal: seatRead('t1', { status_ms: null }) }, 'status_time_unknown'],
       ['exactly 10 minutes old', { terminal: seatRead('t1', { status_ms: NOW - A13_IDLE_MS }) }, 'idle_too_recent'],
       ['less than 10 minutes old', { terminal: seatRead('t1', { status_ms: NOW - A13_IDLE_MS + 1 }) }, 'idle_too_recent'],
@@ -7038,6 +7164,21 @@ describe('board reap (#3738)', () => {
       ['launch cwd in another existing linked worktree', { launch_cwd: { status: 'observed', in_worktree_root: false, in_primary_checkout: false, in_other_existing_checkout: true } }, 'launch_cwd_in_existing_checkout'],
       ['another existing worktree of the same issue', { worktrees: { status: 'observed', primary: '/Users/dev/Projects/demo', linked: ['/private/tmp/demo-wt-3738-new'], slugs: ['3738-new'] } }, 'issue_worktree_exists'],
       ['live child terminal with die_with_parent', { children: { status: 'observed', has_live_child: true } }, 'live_child_terminal'],
+      ['merged PR seat with unsafe checkout', {
+        terminal: seatRead('t1', { labels: { seat: 'reviewer', pr: '42' } }),
+        foreground: { status: 'managed_worktree', root: '/private/tmp/demo-wt-42-live', slug: '42-live', root_state: 'exists' },
+        merged_pr: { status: 'merged', pr: 42, checkout_safe: false },
+      }, 'merged_pr_checkout_unsafe'],
+      ['unmerged PR seat with existing worktree', {
+        terminal: seatRead('t1', { labels: { seat: 'reviewer', pr: '42' } }),
+        foreground: { status: 'managed_worktree', root: '/private/tmp/demo-wt-42-live', slug: '42-live', root_state: 'exists' },
+        merged_pr: { status: 'not_merged', pr: 42 },
+      }, 'worktree_exists'],
+      ['running seat even when PR is merged', {
+        terminal: seatRead('t1', { status: 'working', labels: { seat: 'reviewer', pr: '42' } }),
+        foreground: { status: 'managed_worktree', root: '/private/tmp/demo-wt-42-live', slug: '42-live', root_state: 'exists' },
+        merged_pr: { status: 'merged', pr: 42, checkout_safe: true },
+      }, 'status_not_reapable'],
       ['child terminals unreadable', { children: { status: 'unavailable', reason: 'hc_machine_disconnected' } }, 'child_terminals_unreadable'],
       ['missing child observation', { children: undefined }, 'child_terminals_unreadable'],
     ];
@@ -7050,9 +7191,10 @@ describe('board reap (#3738)', () => {
       children: { status: 'observed', has_live_child: true },
     }))).toMatchObject({ selected: false, reason: 'worktree_exists' });
 
-    // ADR-0002: foreground_cwd never leaks onto BoardTerminalV1 through seatTerminal.
-    const projected = seatTerminal(seatTerminalsWithBranches([seatRead('t1', { cwd: null, foreground_cwd: '/private/tmp/demo-wt-3738-gone' })])[0]!);
+    // ADR-0002: foreground_cwd and foreground_is_shell never leak onto BoardTerminalV1 through seatTerminal.
+    const projected = seatTerminal(seatTerminalsWithBranches([seatRead('t1', { cwd: null, foreground_cwd: '/private/tmp/demo-wt-3738-gone', foreground_is_shell: true })])[0]!);
     expect('foreground_cwd' in projected).toBe(false);
+    expect('foreground_is_shell' in projected).toBe(false);
   });
 
   test('runBoardReap resolves real temp worktrees, symlink aliases, lstat errors, re-read race and close failures', async () => {
@@ -7723,6 +7865,167 @@ process.stdout.write(JSON.stringify({ id: 1186405141 }));
       ['t402', 'kept', 'worktrees_unreadable'],
       ['t406', 'kept', 'worktrees_unreadable'],
     ]);
+  });
+
+  test('runBoardReap closes finished seats whose bound PR is merged while keeping dirty, running, and open-PR seats (#4043)', async () => {
+    const scratch = tmpWorkspace('board-reap-merged-pr'); roots.push(scratch);
+    const origin = join(scratch, 'origin.git');
+    const repo = join(scratch, 'demo');
+    const managed = join(scratch, 'wt-root');
+    const bin = join(scratch, 'bin');
+    for (const dir of [repo, managed, bin]) mkdirSync(dir);
+    expect(run('git', ['init', '-q', '--bare', '-b', 'main', origin], scratch).status).toBe(0);
+    initGitRepo(repo);
+    expect(run('git', ['remote', 'add', 'origin', origin], repo).status).toBe(0);
+    writeFileSync(join(repo, 'README.md'), 'demo\n');
+    commitAll(repo, 'init');
+    expect(run('git', ['push', '-q', '-u', 'origin', 'main'], repo).status).toBe(0);
+
+    const cleanWt = join(realpathSync(managed), 'demo-wt-404-clean');
+    const dirtyWt = join(realpathSync(managed), 'demo-wt-404-dirty');
+    const unpushedWt = join(realpathSync(managed), 'demo-wt-404-unpushed');
+    const raceWt = join(realpathSync(managed), 'demo-wt-404-race');
+    const autodelAncWt = join(realpathSync(managed), 'demo-wt-406-anc');
+    const autodelExtraWt = join(realpathSync(managed), 'demo-wt-406-extra');
+    for (const [wt, branch] of [[cleanWt, 'feat/404-clean'], [dirtyWt, 'feat/404-dirty'], [unpushedWt, 'feat/404-unpushed'], [raceWt, 'feat/404-race']] as const) {
+      expect(run('git', ['worktree', 'add', '-q', '-b', branch, wt, 'HEAD'], repo).status).toBe(0);
+      expect(run('git', ['push', '-q', '-u', 'origin', branch], wt).status).toBe(0);
+    }
+    writeFileSync(join(dirtyWt, 'wip.txt'), 'uncommitted\n');
+    expect(run('git', ['commit', '-q', '--allow-empty', '-m', 'local only'], unpushedWt).status).toBe(0);
+    const pr404HeadOid = run('git', ['rev-parse', 'HEAD'], cleanWt).stdout.trim();
+    // PR #406: remote branch auto-deleted; publish merged head only at refs/pull/406/head in a separate clone so reap must fetch it.
+    expect(run('git', ['worktree', 'add', '-q', '-b', 'feat/406-anc', autodelAncWt, 'HEAD'], repo).status).toBe(0);
+    writeFileSync(join(autodelAncWt, 'p406.txt'), 'c1\n');
+    commitAll(autodelAncWt, 'p406 c1');
+    expect(run('git', ['push', '-q', 'origin', 'HEAD:refs/heads/tmp-406-c1'], autodelAncWt).status).toBe(0);
+    const remoteClone = join(scratch, 'remote-clone');
+    expect(run('git', ['clone', '-q', origin, remoteClone], scratch).status).toBe(0);
+    initGitRepo(remoteClone);
+    expect(run('git', ['checkout', '-q', 'origin/tmp-406-c1'], remoteClone).status).toBe(0);
+    writeFileSync(join(remoteClone, 'p406-2.txt'), 'c2\n');
+    commitAll(remoteClone, 'p406 c2');
+    const pr406HeadOid = run('git', ['rev-parse', 'HEAD'], remoteClone).stdout.trim();
+    expect(run('git', ['push', '-q', 'origin', 'HEAD:refs/pull/406/head'], remoteClone).status).toBe(0);
+    expect(run('git', ['push', '-q', 'origin', ':refs/heads/tmp-406-c1'], remoteClone).status).toBe(0);
+    expect(run('git', ['worktree', 'add', '-q', '-b', 'feat/406-extra', autodelExtraWt, 'feat/406-anc'], repo).status).toBe(0);
+    writeFileSync(join(autodelExtraWt, 'extra.txt'), 'unmerged\n');
+    commitAll(autodelExtraWt, 'p406 extra');
+
+    const env: NodeJS.ProcessEnv = { ...process.env, REPO_HARNESS_WORKTREE_ROOT: managed };
+    const terminals: BoardSeatTerminalReadV1[] = [
+      seatRead('t1', { cwd: cleanWt, foreground_cwd: cleanWt, labels: { seat: 'reviewer', pr: '404' } }),
+      seatRead('t2', { cwd: repo, foreground_cwd: repo, status: 'idle', labels: { seat: 'gatekeeper', pr: '404' } }),
+      seatRead('t3', { cwd: dirtyWt, foreground_cwd: dirtyWt, labels: { seat: 'reviewer', pr: '404' } }),
+      seatRead('t4', { cwd: cleanWt, foreground_cwd: cleanWt, status: 'working', labels: { seat: 'reviewer', pr: '404' } }),
+      seatRead('t5', { cwd: cleanWt, foreground_cwd: cleanWt, labels: { seat: 'reviewer', pr: '405' } }),
+      seatRead('t6', { cwd: raceWt, foreground_cwd: raceWt, labels: { seat: 'worker', issue: '404', pr: '404' } }),
+      // Missing subdirs inside dirty or unpushed checkouts must fail closed for both foreground and launch paths (#4043).
+      seatRead('t7', { cwd: null, foreground_cwd: join(dirtyWt, 'deleted-sub'), labels: { seat: 'reviewer', pr: '404' } }),
+      seatRead('t8', { cwd: join(dirtyWt, 'deleted-launch'), foreground_cwd: cleanWt, labels: { seat: 'reviewer', pr: '404' } }),
+      seatRead('t9', { cwd: join(unpushedWt, 'deleted-sub'), foreground_cwd: join(unpushedWt, 'deleted-sub'), labels: { seat: 'reviewer', pr: '404' } }),
+      // Existing foreground directory outside Git must fail closed even when launch cwd is a clean checkout (#4043).
+      seatRead('t10', { cwd: cleanWt, foreground_cwd: bin, labels: { seat: 'reviewer', pr: '404' } }),
+      // Deleted origin branch: HEAD ancestor of merged head (fetched from refs/pull/406/head) closes; commit outside merged head stays kept (#4043).
+      seatRead('t11', { cwd: autodelAncWt, foreground_cwd: autodelAncWt, labels: { seat: 'worker', pr: '406' } }),
+      seatRead('t12', { cwd: autodelExtraWt, foreground_cwd: autodelExtraWt, labels: { seat: 'worker', pr: '406' } }),
+      // Issue-label shell at prompt (status null + foreground_is_shell + zero child processes): closes when issue closed by merged PR;
+      // foreground job (t14), non-merged closure (t15), or suspended child job under the shell (t16) stays kept (#4043).
+      seatRead('t13', { cwd: bin, foreground_cwd: bin, status: null, foreground_is_shell: true, agent_pid: 1301, labels: { seat: 'worker-deep', issue: '3958' } }),
+      seatRead('t14', { cwd: bin, foreground_cwd: bin, status: null, foreground_is_shell: false, agent_pid: 1401, labels: { seat: 'worker-deep', issue: '3958' } }),
+      seatRead('t15', { cwd: bin, foreground_cwd: bin, status: null, foreground_is_shell: true, agent_pid: 1501, labels: { seat: 'worker-deep', issue: '3959' } }),
+      seatRead('t16', { cwd: bin, foreground_cwd: bin, status: null, foreground_is_shell: true, agent_pid: 1601, labels: { seat: 'worker-deep', issue: '3958' } }),
+    ];
+    const ghCalls: string[][] = [];
+    const ghRunner = (args: readonly string[]) => {
+      ghCalls.push([...args]);
+      if (args[0] === 'repo' && args[1] === 'view') {
+        return { status: 0, stdout: JSON.stringify({ id: 'R_reap' }) };
+      }
+      if (args[0] === 'pr' && args[1] === 'view' && args[2] === '404') {
+        return { status: 0, stdout: JSON.stringify({ number: 404, state: 'MERGED', headRefOid: pr404HeadOid }) };
+      }
+      if (args[0] === 'pr' && args[1] === 'view' && args[2] === '405') {
+        return { status: 0, stdout: JSON.stringify({ number: 405, state: 'OPEN', headRefOid: pr404HeadOid }) };
+      }
+      if (args[0] === 'pr' && args[1] === 'view' && args[2] === '406') {
+        return { status: 0, stdout: JSON.stringify({ number: 406, state: 'MERGED', headRefOid: pr406HeadOid }) };
+      }
+      if (args[0] === 'issue' && args[1] === 'view' && args[2] === '3958') {
+        return { status: 0, stdout: JSON.stringify({ number: 3958, state: 'CLOSED', closedByPullRequestsReferences: [{ number: 404, repository: { id: 'R_reap' } }] }) };
+      }
+      if (args[0] === 'issue' && args[1] === 'view' && args[2] === '3959') {
+        return { status: 0, stdout: JSON.stringify({ number: 3959, state: 'CLOSED', closedByPullRequestsReferences: [{ number: 405, repository: { id: 'R_reap' } }] }) };
+      }
+      return { status: 1, stdout: '', stderr: 'not found' };
+    };
+    const fetchHeadPath = join(repo, '.git', 'worktrees', 'demo-wt-406-anc', 'FETCH_HEAD');
+    writeFileSync(fetchHeadPath, 'sentinel-fetch-head\n');
+    const preview = await runBoardReap({
+      repo_root: repo,
+      repository_id: '1186405141',
+      apply: false,
+      caller_terminal: null,
+      env,
+      now: () => new Date(NOW),
+      gh_runner: ghRunner,
+      host: {
+        seatTerminals: () => ({ status: 'observed', terminals }),
+        liveChildParents: () => ({ status: 'observed', parents: new Set() }),
+        childProcessCounts: () => ({ status: 'observed', counts: new Map([[1601, 1]]) }),
+        closeTerminal: () => { throw new Error('must not close in preview'); },
+      },
+    });
+    expect(preview.seats.find(seat => seat.address === 't11')?.outcome).toBe('would_close');
+    expect(readFileSync(fetchHeadPath, 'utf8')).toBe('sentinel-fetch-head\n');
+
+    const closed: string[] = [];
+    let reads = 0;
+    ghCalls.length = 0;
+    const applied = await runBoardReap({
+      repo_root: repo,
+      repository_id: '1186405141',
+      apply: true,
+      caller_terminal: null,
+      env,
+      now: () => new Date(NOW),
+      gh_runner: ghRunner,
+      host: {
+        seatTerminals: () => {
+          reads += 1;
+          // Between plan (read 1) and t6's re-read, raceWt becomes dirty.
+          if (reads === 2) writeFileSync(join(raceWt, 'late.txt'), 'dirty\n');
+          return { status: 'observed', terminals };
+        },
+        liveChildParents: () => ({ status: 'observed', parents: new Set() }),
+        childProcessCounts: () => ({ status: 'observed', counts: new Map([[1601, 1]]) }),
+        closeTerminal: (address) => { closed.push(address); return { status: 'closed' }; },
+      },
+    });
+    expect(closed).toEqual(['t1', 't2', 't11', 't13']);
+    expect(applied.close_failures).toEqual([]);
+    expect(applied.seats.map(seat => [seat.address, seat.outcome, seat.reason, seat.binding])).toEqual([
+      ['t1', 'closed', null, 'merged_pr'],
+      ['t2', 'closed', null, 'merged_pr'],
+      ['t3', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t4', 'kept', 'status_not_reapable', null],
+      ['t5', 'kept', 'worktree_exists', null],
+      ['t6', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t7', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t8', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t9', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t10', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t11', 'closed', null, 'merged_pr'],
+      ['t12', 'kept', 'merged_pr_checkout_unsafe', null],
+      ['t13', 'closed', null, 'merged_pr'],
+      ['t14', 'kept', 'status_not_reapable', null],
+      ['t15', 'kept', 'checkout_unbound', null],
+      ['t16', 'kept', 'status_not_reapable', null],
+    ]);
+    // Each distinct candidate PR and issue is queried once per run.
+    expect(ghCalls.filter(args => args[0] === 'pr').map(args => args[2]).sort()).toEqual(['404', '405', '406']);
+    expect(ghCalls.filter(args => args[0] === 'issue').map(args => args[2]).sort()).toEqual(['3958', '3959']);
+    expect(formatBoardReapText(applied)).toContain('t2 (gatekeeper) closed: merged PR (merged_pr)');
   });
 });
 
@@ -9230,6 +9533,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
     fail_closed_on_ignored: failClosedOnIgnored,
     host: {
       closeoutTerminals: () => ({ status: 'observed', terminals: terminals.filter(row => !closed.includes(row.address)) }),
+      liveChildParents: () => ({ status: 'observed', parents: new Set() }),
       closeTerminal: (address) => { closed.push(address); return { status: 'closed' }; },
     },
     gh_runner: args => ({ status: 0, stdout: JSON.stringify(args[0] === 'pr' ? pullRequests[args[2]!] : args[0] === 'repo' ? { id: 'R_this' } : { id: 1186405141 }) }),
@@ -9774,6 +10078,103 @@ test('attention engine keeps incomplete closeouts pending across wakes after err
   await explicitPrefixRunner(boardWithA9, evaluateBoardAttention(boardWithA9));
   await explicitPrefixRunner(boardNoA9, evaluateBoardAttention(boardNoA9));
   expect(explicitPrefixAttempts).toBe(2);
+
+  // Closeout with no linked worktree on the PR head branch (#4043) closes bound panes, suppresses A9, and settles without retrying.
+  let noWorktreeAttempts = 0;
+  const noWorktreeRunner = createAttentionEngineRunner({
+    isAutopilotActive: () => true,
+    sendToWorker: () => ({ status: 'sent' }),
+    markPrReady: () => {},
+    mergePr: () => ({ decisions: [], target: null, merge: null, exit_code: 4 }),
+    postIntegrationStatus: () => 'https://example.test/c',
+    closeoutPr: async (pr) => {
+      noWorktreeAttempts += 1;
+      return {
+        kind: 'repo-harness.board-closeout', pr, merge_commit: 'a'.repeat(40),
+        panes: [{ address: 't7', seat: 'worker', outcome: 'closed', reason: null }],
+        stale_terminals: [],
+        worktree: {
+          path: null, outcome: 'kept',
+          reason: 'no linked worktree has feat/merged-pr',
+          checkout_present: false, branch_present: false,
+        },
+        hook_summary: null,
+      };
+    },
+    reapSeats: async () => ({ kind: BOARD_REAP_KIND, repository_id: '1186405141', apply: true, observed_at: REPLAY_NOW.toISOString(), seats: [], close_failures: [] }),
+  });
+  const n1 = await noWorktreeRunner(boardWithA9, evaluateBoardAttention(boardWithA9));
+  expect(n1.acts).toEqual([{ action: 'closeout', pr: 2006, outcome: 'kept', detail: '1 pane(s) closed, worktree kept, no linked worktree has feat/merged-pr' }]);
+  expect(n1.notices).toHaveLength(1);
+  expect(n1.suppressed_finding_keys.size).toBe(1);
+  const n2 = await noWorktreeRunner(boardWithA9, evaluateBoardAttention(boardWithA9));
+  expect(n2.acts).toEqual([]);
+  expect(n2.notices).toEqual([]);
+  expect(n2.suppressed_finding_keys.size).toBe(1);
+  const n3 = await noWorktreeRunner(boardNoA9, evaluateBoardAttention(boardNoA9));
+  expect(n3.acts).toEqual([]);
+  expect(n3.notices).toEqual([]);
+  expect(noWorktreeAttempts).toBe(1);
+
+  // No-linked-worktree closeout that does not cover every A9 seat must not suppress or cache unclosed A9 seats (#4043).
+  const a9Seat2: BoardTerminalV1 = { ...a9Seat, address: 't8' };
+  const boardWithTwoA9: BoardV1 = {
+    ...boardWithA9,
+    execution: { status: 'observed', terminals: [a9Seat, a9Seat2] },
+  };
+  const twoAttention = evaluateBoardAttention(boardWithTwoA9);
+  const a9KeyT7 = attentionFindingKey(twoAttention.findings.find(f => f.rule === 'A9' && f.terminals.includes('t7'))!);
+  const a9KeyT8 = attentionFindingKey(twoAttention.findings.find(f => f.rule === 'A9' && f.terminals.includes('t8'))!);
+  const partialNoWtRunner = createAttentionEngineRunner({
+    isAutopilotActive: () => true,
+    sendToWorker: () => ({ status: 'sent' }),
+    markPrReady: () => {},
+    mergePr: () => ({ decisions: [], target: null, merge: null, exit_code: 4 }),
+    postIntegrationStatus: () => 'https://example.test/c',
+    closeoutPr: async (pr) => ({
+      kind: 'repo-harness.board-closeout', pr, merge_commit: 'a'.repeat(40),
+      panes: [{ address: 't7', seat: 'worker', outcome: 'closed', reason: null }],
+      stale_terminals: [],
+      worktree: {
+        path: null, outcome: 'kept',
+        reason: 'no linked worktree has feat/merged-pr',
+        checkout_present: false, branch_present: false,
+      },
+      hook_summary: null,
+    }),
+    reapSeats: async () => ({ kind: BOARD_REAP_KIND, repository_id: '1186405141', apply: true, observed_at: REPLAY_NOW.toISOString(), seats: [], close_failures: [] }),
+  });
+  const p1 = await partialNoWtRunner(boardWithTwoA9, twoAttention);
+  expect(p1.suppressed_finding_keys.has(a9KeyT7)).toBe(true);
+  expect(p1.suppressed_finding_keys.has(a9KeyT8)).toBe(false);
+  const p2 = await partialNoWtRunner(boardWithTwoA9, twoAttention);
+  expect(p2.suppressed_finding_keys.has(a9KeyT7)).toBe(true);
+  expect(p2.suppressed_finding_keys.has(a9KeyT8)).toBe(false);
+
+  // Zero closed panes with an open A9 seat must not suppress or cache that A9 seat on any wake.
+  const emptyNoWtRunner = createAttentionEngineRunner({
+    isAutopilotActive: () => true,
+    sendToWorker: () => ({ status: 'sent' }),
+    markPrReady: () => {},
+    mergePr: () => ({ decisions: [], target: null, merge: null, exit_code: 4 }),
+    postIntegrationStatus: () => 'https://example.test/c',
+    closeoutPr: async (pr) => ({
+      kind: 'repo-harness.board-closeout', pr, merge_commit: 'a'.repeat(40),
+      panes: [],
+      stale_terminals: [],
+      worktree: {
+        path: null, outcome: 'kept',
+        reason: 'no linked worktree has feat/merged-pr',
+        checkout_present: false, branch_present: false,
+      },
+      hook_summary: null,
+    }),
+    reapSeats: async () => ({ kind: BOARD_REAP_KIND, repository_id: '1186405141', apply: true, observed_at: REPLAY_NOW.toISOString(), seats: [], close_failures: [] }),
+  });
+  const e1 = await emptyNoWtRunner(boardWithA9, evaluateBoardAttention(boardWithA9));
+  const e2 = await emptyNoWtRunner(boardWithA9, evaluateBoardAttention(boardWithA9));
+  expect(e1.suppressed_finding_keys.size).toBe(0);
+  expect(e2.suppressed_finding_keys.size).toBe(0);
 });
 
 test('attention watcher retains undelivered engine pointer notices across missing, replaced, failing, and blocked orchestrators until sent (#3901)', async () => {
