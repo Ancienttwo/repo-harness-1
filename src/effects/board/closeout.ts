@@ -1,7 +1,9 @@
-import { lstatSync, realpathSync } from 'fs';
+import { lstatSync, realpathSync, type Stats } from 'fs';
+import { dirname, isAbsolute, sep } from 'path';
+import { hcStatusClass, isBusyWorkerStatus } from '../../core/board/desk';
 import { parseRefs } from '../../core/board/source';
 import type { BoardWorkerCapacityV1 } from '../../core/board/autopilot';
-import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
+import type { BoardHostPortsV1, BoardReapHostPortsV1, BoardSeatTerminalReadV1 } from '../../core/board/board';
 import { gitSpawnSync, withoutRepositorySelectingGitEnv } from '../git/runner';
 import type { WorktreeProcess } from '../git/worktree-processes';
 import { assertNoOwner, checkoutPath, entries, isBlockedByIgnoredWorktreeReason, protectsCwd, releaseClosedWorktreeMarker, removeExactWorktree } from '../state/coordination-worktree-topology';
@@ -13,10 +15,12 @@ import { readBoardWorkerCapacity } from './attention-autopilot';
 export { isBlockedByIgnoredWorktreeReason };
 
 /**
- * The post-merge closeout of one pull request (#2005). Every merge and worktree proof comes first; a missing one stops
- * before any pane closes. Each seat terminal bound to the PR then closes only when its checkout is clean and has nothing
- * outside `origin/<branch>`. The PR head worktree is removed through the exact closeout path of `contract-worktree
- * cleanup`, only after no process runs in it. Everything that fails a check stays.
+ * The post-merge closeout of one pull request (#2005, #4043). Every merge proof comes first; a missing one stops
+ * before any pane closes. Each finished seat terminal bound to the PR then closes only when it is not the caller,
+ * has no running turn, and its checkout is clean with nothing outside `origin/<branch>` (or its cwd is gone).
+ * A missing worktree proof skips only the worktree removal, reporting the reason, never the pane close.
+ * When the PR head worktree proof holds, it is removed through the exact closeout path of `contract-worktree
+ * cleanup`, only after all bound panes close and no process runs in it. Everything that fails a check stays.
  */
 export const BOARD_CLOSEOUT_KIND = 'repo-harness.board-closeout' as const;
 
@@ -41,7 +45,7 @@ export interface BoardCloseoutV1 {
   readonly stale_terminals: readonly BoardCloseoutPaneV1[];
   /** `partial`: one of the checkout and the local branch is gone; the two flags say which. `unknown`: a flag is null because its readback failed. */
   readonly worktree: {
-    readonly path: string; readonly outcome: 'removed' | 'kept' | 'partial' | 'unknown'; readonly reason: string | null;
+    readonly path: string | null; readonly outcome: 'removed' | 'kept' | 'partial' | 'unknown'; readonly reason: string | null;
     readonly checkout_present: boolean | null; readonly branch_present: boolean | null;
   };
   /** The hook event counts of the PR head worktree, read before the removal step; null when its log is missing or unreadable. */
@@ -50,7 +54,7 @@ export interface BoardCloseoutV1 {
 
 export interface BoardCloseoutInput extends GhInput {
   readonly pr: number;
-  readonly host: Pick<BoardHostPortsV1, 'closeoutTerminals' | 'closeTerminal'>;
+  readonly host: Pick<BoardReapHostPortsV1, 'closeoutTerminals' | 'liveChildParents' | 'closeTerminal'>;
   /** The process inventory (`worktreeProcesses`); null means occupancy is unproven, which keeps the worktree. */
   readonly processes: (deadline: number) => WorktreeProcess[] | null;
   /** `HC_TERMINAL_ID` of the caller: closeout never ends its own terminal. */
@@ -118,24 +122,125 @@ function git(cwd: string, args: readonly string[]): { readonly ok: boolean; read
 }
 
 /** The canonical common Git directory of the checkout at `cwd`, or null when git cannot read it. */
-function commonDirectory(cwd: string): string | null {
+export function commonDirectory(cwd: string): string | null {
   const read = git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (!read.ok) return null;
   try { return realpathSync(read.out); } catch { return null; }
 }
 
+export type NearestExistingPath =
+  | { readonly status: 'existing'; readonly path: string }
+  | { readonly status: 'missing'; readonly ancestor: string }
+  | { readonly status: 'error' };
+
 /**
- * True when `terminal` is finished and its cwd directory is gone. Such a pane has no checkout and no work to protect, so
- * no `paneKeepReason` rule applies to it (#2658). A live pane, and a finished pane whose cwd still exists, keep their rules.
+ * Resolves `rawPath` to either its canonical existing directory (`existing`) or, when `rawPath` is missing
+ * (`ENOENT` / `ENOTDIR`), its nearest existing canonical ancestor directory (`missing`). Relative paths,
+ * `.` / `..` segments, non-directory existing paths, dangling symlinks and non-missing `lstat` errors fail closed.
+ */
+export function nearestExistingDirectory(rawPath: string, lstat: (path: string) => Stats = lstatSync): NearestExistingPath {
+  if (rawPath === '' || rawPath.includes('\0') || !isAbsolute(rawPath)) return { status: 'error' };
+  let target = rawPath;
+  while (target.length > 1 && (target.endsWith('/') || (sep === '\\' && target.endsWith('\\'))) && dirname(target) !== target) {
+    target = target.slice(0, -1);
+  }
+  const parts = sep === '\\' ? target.split(/[\\/]/u) : target.split('/');
+  if (parts.some(part => part === '.' || part === '..')) return { status: 'error' };
+
+  let current = target;
+  let missing = false;
+  for (;;) {
+    try {
+      lstat(current);
+      let resolved: string;
+      try {
+        resolved = realpathSync(current);
+      } catch {
+        return { status: 'error' };
+      }
+      let stat: Stats;
+      try {
+        stat = lstat(resolved);
+      } catch {
+        return { status: 'error' };
+      }
+      if (!missing) return stat.isDirectory() ? { status: 'existing', path: resolved } : { status: 'error' };
+      if (stat.isDirectory()) return { status: 'missing', ancestor: resolved };
+      const parent = dirname(current);
+      if (parent === current) return { status: 'error' };
+      current = parent;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return { status: 'error' };
+      const parent = dirname(current);
+      if (parent === current) return { status: 'error' };
+      missing = true;
+      current = parent;
+    }
+  }
+}
+
+/**
+ * True when `terminal` is finished, its cwd directory is gone, and its nearest existing ancestor directory is not
+ * inside any Git checkout (#2658, #4043). A missing subdir inside an existing checkout is not treated as gone.
  */
 function workGone(terminal: BoardSeatTerminalReadV1): boolean {
   if (terminal.state !== 'finished' || terminal.cwd === null) return false;
-  try { lstatSync(terminal.cwd); return false; }
-  catch (error) { const code = (error as NodeJS.ErrnoException).code; return code === 'ENOENT' || code === 'ENOTDIR'; }
+  const resolved = nearestExistingDirectory(terminal.cwd);
+  return resolved.status === 'missing' && commonDirectory(resolved.ancestor) === null;
 }
 
-/** The reason to keep the pane of `cwd`, or null when its checkout is clean and fully on `origin/<branch>`. */
-function paneKeepReason(cwd: string | null, common: string): string | null {
+export interface MergedPrHeadProof {
+  readonly pr: number;
+  readonly head_oid: string;
+}
+
+/** True when `HEAD` equals or is an ancestor of `mergedPr.head_oid`, fetching `refs/pull/<pr>/head` without touching `FETCH_HEAD` if the commit is not local (#4043). */
+function isReachableFromMergedHead(cwd: string, mergedPr: MergedPrHeadProof): boolean {
+  if (!Number.isSafeInteger(mergedPr.pr) || mergedPr.pr < 1 || !OID.test(mergedPr.head_oid)) return false;
+  if (!git(cwd, ['cat-file', '-e', `${mergedPr.head_oid}^{commit}`]).ok) {
+    if (!git(cwd, ['fetch', '--quiet', '--no-write-fetch-head', 'origin', `refs/pull/${mergedPr.pr}/head`]).ok) return false;
+    if (!git(cwd, ['cat-file', '-e', `${mergedPr.head_oid}^{commit}`]).ok) return false;
+  }
+  return git(cwd, ['merge-base', '--is-ancestor', 'HEAD', mergedPr.head_oid]).ok;
+}
+
+/** Checkout keep reason for a reported `foreground_cwd` on a live pane admitted by the merged-head fallback (#4043). */
+function foregroundKeepReason(foregroundCwd: string, common: string, mergedPr: MergedPrHeadProof): string | null {
+  const resolved = nearestExistingDirectory(foregroundCwd);
+  if (resolved.status === 'error') return 'foreground_cwd_unreadable';
+  if (resolved.status === 'missing') {
+    return commonDirectory(resolved.ancestor) === null ? null : paneKeepReason(resolved.ancestor, common, mergedPr);
+  }
+  return paneKeepReason(resolved.path, common, mergedPr);
+}
+
+/** Checkout keep reason for a bound pane; a finished pane with a missing cwd still checks any enclosing checkout (#4043). */
+function boundPaneKeepReason(terminal: BoardSeatTerminalReadV1, common: string, mergedPr: MergedPrHeadProof): string | null {
+  if (terminal.state === 'finished' && terminal.cwd !== null) {
+    const resolved = nearestExistingDirectory(terminal.cwd);
+    if (resolved.status === 'error') return 'cwd_unreadable';
+    if (resolved.status === 'missing') {
+      return commonDirectory(resolved.ancestor) === null ? null : paneKeepReason(resolved.ancestor, common, mergedPr);
+    }
+    return paneKeepReason(resolved.path, common, mergedPr);
+  }
+  const direct = paneKeepReason(terminal.cwd, common);
+  if (direct === null) return null;
+  const fallback = paneKeepReason(terminal.cwd, common, mergedPr);
+  if (fallback !== null) return fallback;
+  if (terminal.state === 'live' && terminal.foreground_cwd !== undefined && terminal.foreground_cwd !== null && terminal.foreground_cwd !== '') {
+    return foregroundKeepReason(terminal.foreground_cwd, common, mergedPr);
+  }
+  return null;
+}
+
+/**
+ * The reason to keep the pane of `cwd`, or null when its checkout is clean and either fully on `origin/<branch>`
+ * or (when `mergedPr` is given, e.g. after GitHub auto-deletes the merged head branch) its `HEAD` equals or is an
+ * ancestor of `mergedPr.head_oid` (#4043).
+ */
+export function paneKeepReason(cwd: string | null, common: string, mergedPr?: MergedPrHeadProof): string | null {
   if (cwd === null) return 'cwd_unknown';
   // A label can outlive its checkout: the pane must work in a checkout of this repository.
   const own = commonDirectory(cwd);
@@ -145,22 +250,48 @@ function paneKeepReason(cwd: string | null, common: string): string | null {
   if (!status.ok) return 'git_status_failed';
   if (status.out !== '') return 'dirty';
   const branch = git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  if (!branch.ok) return 'no_branch';
+  if (!branch.ok) {
+    return mergedPr !== undefined && isReachableFromMergedHead(cwd, mergedPr) ? null : 'no_branch';
+  }
   const ahead = git(cwd, ['rev-list', '--count', `refs/remotes/origin/${branch.out}..HEAD`]);
-  if (!ahead.ok) return `no_origin_branch origin/${branch.out}`;
-  return ahead.out === '0' ? null : `unpushed ${ahead.out} commit(s) on ${branch.out}`;
+  if (!ahead.ok) {
+    return mergedPr !== undefined && isReachableFromMergedHead(cwd, mergedPr) ? null : `no_origin_branch origin/${branch.out}`;
+  }
+  if (ahead.out === '0') return null;
+  return mergedPr !== undefined && isReachableFromMergedHead(cwd, mergedPr) ? null : `unpushed ${ahead.out} commit(s) on ${branch.out}`;
 }
 
 /** The integration branch that every proof and the exact removal bind to. */
 const TARGET_REF = 'refs/remotes/origin/main';
 
-/** The proofs that every side effect needs. A missing one stops closeout before it closes a pane. */
+type WorktreeProof =
+  | { readonly status: 'proved'; readonly path: string }
+  | { readonly status: 'unproved'; readonly path: string | null; readonly reason: string };
+
+/**
+ * The merge proof that every side effect needs, plus the separate worktree proof (#4043).
+ * A missing merge proof stops closeout before it closes a pane; a missing worktree proof skips only worktree removal.
+ */
 interface CloseoutProof {
   readonly main: string;
   /** The canonical common Git directory of this repository; every pane checkout must share it. */
   readonly common: string;
-  readonly path: string;
   readonly target_oid: string;
+  readonly worktree: WorktreeProof;
+}
+
+function proveWorktree(main: string, topology: ReturnType<typeof entries>, pr: MergedPullRequest): WorktreeProof {
+  const entry = topology.slice(1).find(row => row.branch === `refs/heads/${pr.head_ref}`);
+  if (entry === undefined) return { status: 'unproved', path: null, reason: `no linked worktree has ${pr.head_ref}` };
+  const path = checkoutPath(entry.path);
+  if (entry.head !== pr.head_oid) return { status: 'unproved', path, reason: `worktree HEAD ${entry.head ?? 'unknown'} is not the PR head ${pr.head_oid}` };
+  if (entry.locked) return { status: 'unproved', path, reason: `worktree ${path} is locked` };
+  if (protectsCwd(path, realpathSync(process.cwd()))) return { status: 'unproved', path, reason: `the caller runs inside ${path}` };
+  const status = git(path, ['status', '--porcelain', '--untracked-files=all']);
+  if (!status.ok || status.out !== '') return { status: 'unproved', path, reason: `worktree ${path} is dirty or unreadable` };
+  // The worktree's own marker is the closeout's to drop; any other marker that names it is another owner.
+  try { assertNoOwner(main, path, {}, true); } catch (error) { return { status: 'unproved', path, reason: `worktree ${path}: ${(error as Error).message}` }; }
+  return { status: 'proved', path };
 }
 
 function proveCloseout(input: BoardCloseoutInput, pr: MergedPullRequest): CloseoutProof {
@@ -174,25 +305,15 @@ function proveCloseout(input: BoardCloseoutInput, pr: MergedPullRequest): Closeo
   const target = git(main, ['rev-parse', '--verify', `${TARGET_REF}^{commit}`]);
   if (!target.ok) fail(`${TARGET_REF} is unavailable`);
   if (!git(main, ['merge-base', '--is-ancestor', pr.merge_commit, target.out]).ok) fail(`merge commit ${pr.merge_commit} is not in ${TARGET_REF}`);
-  const entry = topology.slice(1).find(row => row.branch === `refs/heads/${pr.head_ref}`);
-  if (entry === undefined) fail(`no linked worktree has ${pr.head_ref}`);
-  const path = checkoutPath(entry!.path);
-  if (entry!.head !== pr.head_oid) fail(`worktree HEAD ${entry!.head ?? 'unknown'} is not the PR head ${pr.head_oid}`);
-  if (entry!.locked) fail(`worktree ${path} is locked`);
-  if (protectsCwd(path, realpathSync(process.cwd()))) fail(`the caller runs inside ${path}`);
-  const status = git(path, ['status', '--porcelain', '--untracked-files=all']);
-  if (!status.ok || status.out !== '') fail(`worktree ${path} is dirty or unreadable`);
-  // The worktree's own marker is the closeout's to drop; any other marker that names it is another owner.
-  try { assertNoOwner(main, path, {}, true); } catch (error) { fail(`worktree ${path}: ${(error as Error).message}`); }
-  return { main, common: common!, path, target_oid: target.out };
+  return { main, common: common!, target_oid: target.out, worktree: proveWorktree(main, topology, pr) };
 }
 
-/** True when `cwd` is inside the PR head worktree on the PR head branch; the worktree is a linked one, so the primary checkout never matches. */
+/** True when `cwd` is inside the proved PR head worktree on the PR head branch; the worktree is a linked one, so the primary checkout never matches. */
 function inHeadWorktree(cwd: string | null, pr: MergedPullRequest, proof: CloseoutProof): boolean {
-  if (cwd === null || commonDirectory(cwd) !== proof.common) return false;
+  if (proof.worktree.status !== 'proved' || cwd === null || commonDirectory(cwd) !== proof.common) return false;
   const top = git(cwd, ['rev-parse', '--show-toplevel']);
   const branch = git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  try { return top.ok && branch.ok && branch.out === pr.head_ref && realpathSync(top.out) === realpathSync(proof.path); } catch { return false; }
+  try { return top.ok && branch.ok && branch.out === pr.head_ref && realpathSync(top.out) === realpathSync(proof.worktree.path); } catch { return false; }
 }
 
 /**
@@ -220,25 +341,63 @@ function staleTerminal(terminal: BoardSeatTerminalReadV1, removed: ReturnType<Bo
 function closePanes(input: BoardCloseoutInput, pr: MergedPullRequest, proof: CloseoutProof, repositoryId: string): Pick<BoardCloseoutV1, 'panes' | 'stale_terminals'> {
   const read = input.host.closeoutTerminals(repositoryId);
   if (read.status === 'unavailable') throw new BoardCollectError(`the seat terminals are unavailable: ${read.reason}`);
-  const stale_terminals: BoardCloseoutPaneV1[] = [];
-  const panes = read.terminals.flatMap((terminal): BoardCloseoutPaneV1[] => {
+  type PlannedTerminal =
+    | { readonly kind: 'stale'; readonly terminal: BoardSeatTerminalReadV1 }
+    | {
+        readonly kind: 'bound';
+        readonly terminal: BoardSeatTerminalReadV1;
+        readonly pane: { readonly address: string; readonly seat: string | null };
+        readonly keep: string | null;
+      };
+  const planned: PlannedTerminal[] = [];
+  for (const terminal of read.terminals) {
     const binding = paneBinding(terminal, pr, proof);
-    // A finished seat terminal whose cwd directory is gone protects no work of any pull request, so this pass removes its
-    // record also when no merge binds it (#2675). A record without a seat label is a task session that the runtime cleanup owns,
-    // and the caller's own terminal is never removed, as on the bound path.
+    // A finished seat terminal whose cwd directory is gone and has no enclosing checkout protects no work of any pull request,
+    // so this pass removes its record also when no merge binds it (#2675, #4043). A record without a seat label is a task
+    // session that the runtime cleanup owns, and the caller's own terminal is never removed, as on the bound path.
     if (binding === 'none') {
-      if (terminal.labels.seat !== undefined && terminal.address !== input.caller_terminal && workGone(terminal)) stale_terminals.push(staleTerminal(terminal, input.host.closeTerminal(terminal.address)));
-      return [];
+      if (terminal.labels.seat !== undefined && terminal.address !== input.caller_terminal && workGone(terminal)) {
+        planned.push({ kind: 'stale', terminal });
+      }
+      continue;
     }
     const pane = { address: terminal.address, seat: terminal.labels.seat ?? null };
     const keep = binding === 'conflict' ? `conflicting_binding pr ${terminal.labels.pr}`
       : terminal.address === input.caller_terminal ? 'caller_terminal'
-      // A finished pane whose cwd directory is gone protects no work, so the host removes its record (#2658).
-      : workGone(terminal) ? null : paneKeepReason(terminal.cwd, proof.common);
-    if (keep !== null) return [{ ...pane, outcome: 'kept', reason: keep }];
+      : terminal.state === 'live' && isBusyWorkerStatus(terminal.status) ? `seat_not_done (${hcStatusClass(terminal.status)})`
+      : boundPaneKeepReason(terminal, proof.common, { pr: pr.number, head_oid: pr.head_oid });
+    planned.push({ kind: 'bound', terminal, pane, keep });
+  }
+  const liveCandidates = planned
+    .filter((entry): entry is Extract<PlannedTerminal, { readonly kind: 'bound' }> =>
+      entry.kind === 'bound' && entry.keep === null && entry.terminal.state === 'live')
+    .map(entry => entry.terminal.address);
+  const childRead = liveCandidates.length === 0 ? null : input.host.liveChildParents(liveCandidates);
+  const panes: BoardCloseoutPaneV1[] = [];
+  const stale_terminals: BoardCloseoutPaneV1[] = [];
+  for (const entry of planned) {
+    if (entry.kind === 'stale') {
+      stale_terminals.push(staleTerminal(entry.terminal, input.host.closeTerminal(entry.terminal.address)));
+      continue;
+    }
+    const { terminal, pane, keep } = entry;
+    if (keep !== null) {
+      panes.push({ ...pane, outcome: 'kept', reason: keep });
+      continue;
+    }
+    if (terminal.state === 'live' && childRead !== null) {
+      if (childRead.status === 'unavailable') {
+        panes.push({ ...pane, outcome: 'kept', reason: 'child_terminals_unreadable' });
+        continue;
+      }
+      if (childRead.parents.has(terminal.address)) {
+        panes.push({ ...pane, outcome: 'kept', reason: 'live_child' });
+        continue;
+      }
+    }
     const closed = input.host.closeTerminal(terminal.address);
-    return [closed.status === 'closed' ? { ...pane, outcome: 'closed', reason: null } : { ...pane, outcome: 'kept', reason: closed.reason }];
-  });
+    panes.push(closed.status === 'closed' ? { ...pane, outcome: 'closed', reason: null } : { ...pane, outcome: 'kept', reason: closed.reason });
+  }
   return { panes, stale_terminals };
 }
 
@@ -256,37 +415,64 @@ async function processesGone(input: BoardCloseoutInput, path: string): Promise<s
 
 /** The exact closeout path of `contract-worktree cleanup`: runtime cleanup, wait for worktree processes to exit, then the exact removal, which drops only this worktree's own marker. */
 async function removeWorktree(input: BoardCloseoutInput, pr: MergedPullRequest, proof: CloseoutProof, panes: readonly BoardCloseoutPaneV1[]): Promise<WorktreeOutcome> {
-  if (panes.some(pane => pane.outcome === 'kept')) return observed(proof, pr, 'a pane of the pull request is kept');
+  if (proof.worktree.status === 'unproved') return keptUnprovedWorktree(proof, pr, proof.worktree);
+  const path = proof.worktree.path;
+  if (panes.some(pane => pane.outcome === 'kept')) return observed(proof.main, path, pr, 'a pane of the pull request is kept');
   const failClosedOnIgnored = input.fail_closed_on_ignored === true;
   try {
-    const runtime = await cleanupTaskWorktree(proof.main, proof.path, false, undefined,
+    const runtime = await cleanupTaskWorktree(proof.main, path, false, undefined,
       (root, checkout, gitBin) => releaseClosedWorktreeMarker(root, checkout, gitBin, input.processes, failClosedOnIgnored));
     if (runtime.status !== 'closed' && runtime.status !== 'not_registered') {
-      return observed(proof, pr, `runtime ${runtime.status}${'reason' in runtime && runtime.reason ? ` (${runtime.reason})` : ''}`);
+      return observed(proof.main, path, pr, `runtime ${runtime.status}${'reason' in runtime && runtime.reason ? ` (${runtime.reason})` : ''}`);
     }
-    const busy = await processesGone(input, proof.path);
-    if (busy !== null) return observed(proof, pr, busy);
-    removeExactWorktree(proof.main, { worktree: proof.path, branch: pr.head_ref, head_sha: pr.head_oid, target_ref: TARGET_REF, target_oid: proof.target_oid,
+    const busy = await processesGone(input, path);
+    if (busy !== null) return observed(proof.main, path, pr, busy);
+    removeExactWorktree(proof.main, { worktree: path, branch: pr.head_ref, head_sha: pr.head_oid, target_ref: TARGET_REF, target_oid: proof.target_oid,
       merge_commit_sha: pr.merge_commit }, { closeout: true, closeoutMergeFromProvider: true, closeoutProcesses: input.processes, closeoutFailClosedOnIgnored: failClosedOnIgnored });
-    return observed(proof, pr, null);
+    return observed(proof.main, path, pr, null);
   } catch (error) {
-    return observed(proof, pr, (error as Error).message.split('\n')[0]!);
+    return observed(proof.main, path, pr, (error as Error).message.split('\n')[0]!);
   }
 }
 
 type WorktreeOutcome = Pick<BoardCloseoutV1, 'worktree'>;
 
-/** The worktree result as observed after the last step, so a partial removal reports what is left. */
-function observed(proof: CloseoutProof, pr: MergedPullRequest, reason: string | null): WorktreeOutcome {
-  let checkout_present: boolean | null;
-  try { lstatSync(proof.path); checkout_present = true; }
-  catch (error) { checkout_present = (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : null; }
+function checkoutPresent(path: string | null): boolean | null {
+  if (path === null) return false;
+  try { lstatSync(path); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : null; }
+}
+
+function branchPresent(main: string, headRef: string): boolean | null {
   // show-ref exits 1 only for a proven absent ref; any other result leaves the branch state unknown.
-  const ref = git(proof.main, ['show-ref', '--verify', '--quiet', `refs/heads/${pr.head_ref}`]).status;
-  const branch_present = ref === 0 ? true : ref === 1 ? false : null;
+  const ref = git(main, ['show-ref', '--verify', '--quiet', `refs/heads/${headRef}`]).status;
+  return ref === 0 ? true : ref === 1 ? false : null;
+}
+
+/** No removal ran because the worktree proof did not hold (#4043); report the observed state as `kept` with the proof reason. */
+function keptUnprovedWorktree(
+  proof: CloseoutProof,
+  pr: MergedPullRequest,
+  worktree: Extract<WorktreeProof, { readonly status: 'unproved' }>,
+): WorktreeOutcome {
+  return {
+    worktree: {
+      path: worktree.path,
+      outcome: 'kept',
+      reason: worktree.reason,
+      checkout_present: checkoutPresent(worktree.path),
+      branch_present: branchPresent(proof.main, pr.head_ref),
+    },
+  };
+}
+
+/** The worktree result as observed after the last step, so a partial removal reports what is left. */
+function observed(main: string, path: string, pr: MergedPullRequest, reason: string | null): WorktreeOutcome {
+  const checkout_present = checkoutPresent(path);
+  const branch_present = branchPresent(main, pr.head_ref);
   const unknown = checkout_present === null || branch_present === null;
   const outcome = unknown ? 'unknown' : !checkout_present && !branch_present && reason === null ? 'removed' : checkout_present && branch_present ? 'kept' : 'partial';
-  return { worktree: { path: proof.path, outcome, reason: unknown && reason === null ? 'worktree or branch readback failed' : reason, checkout_present, branch_present } };
+  return { worktree: { path, outcome, reason: unknown && reason === null ? 'worktree or branch readback failed' : reason, checkout_present, branch_present } };
 }
 
 export async function runBoardCloseout(input: BoardCloseoutInput): Promise<BoardCloseoutV1> {
@@ -295,7 +481,7 @@ export async function runBoardCloseout(input: BoardCloseoutInput): Promise<Board
   const repositoryId = String(readRepositoryId(input));
   const { panes, stale_terminals } = closePanes(input, pr, proof, repositoryId);
   // The hook log lives in the worktree, so it is read before the removal.
-  const counts = input.summarizeHooks(proof.path);
+  const counts = proof.worktree.status === 'proved' ? input.summarizeHooks(proof.worktree.path) : null;
   const hook_summary = counts === null ? null : { branch: pr.head_ref, counts_by_code: counts };
   const worktree = await removeWorktree(input, pr, proof, panes);
   const capacity = readBoardWorkerCapacity(input.repo_root, repositoryId, input.host.closeoutTerminals);

@@ -53,7 +53,9 @@ import { buildCapacityCommand } from './commands/capacity';
 import { buildRulesCommand } from './commands/rules';
 import { buildArchCommand } from './commands/arch';
 import { buildArchitectureDebtCommand } from './commands/architecture-debt';
+import { buildArchitectureFitnessCommand, buildArchitectureSnapshotDiffCommand } from './commands/architecture-fitness';
 import { buildArchitectureProjectionCommand } from './commands/architecture-projection';
+import { buildArchitectureSliceCommand } from './commands/architecture-slice';
 import { buildModuleCommand } from './commands/module';
 import { buildRefactorCommand } from './commands/refactor';
 import { buildRetentionCommand, type RetentionPorts } from './commands/retention';
@@ -560,7 +562,15 @@ export function buildProgram(): Command {
   program.addCommand(buildRulesCommand(boardHostPorts()));
   const arch = buildArchCommand();
   // addCommand, not command(): a child made by command() copies the settings of `rh arch` and would lose its help and strict options.
-  for (const child of [buildArchitectureProjectionCommand(), buildArchitectureDebtCommand(), buildModuleCommand(), buildRefactorCommand()]) arch.addCommand(child);
+  for (const child of [
+    buildArchitectureProjectionCommand(),
+    buildArchitectureDebtCommand(),
+    buildArchitectureSliceCommand(),
+    buildArchitectureFitnessCommand(),
+    buildArchitectureSnapshotDiffCommand(),
+    buildModuleCommand(),
+    buildRefactorCommand(),
+  ]) arch.addCommand(child);
   program.addCommand(pluginCommand(arch, 'architecture'));
   program.addCommand(pluginCommand(buildStrategyCommand(), 'strategy-memory'));
   program.addCommand(buildCommandsCommand(() => program));

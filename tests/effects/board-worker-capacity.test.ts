@@ -31,7 +31,7 @@ test.each([4, 5])('closeout reports capacity with %i busy workers remaining', as
       status_kind: null, status_msg: null, status_ms: null, turn: 1,
       cwd: repo, where: null, agent_pid: null, labels,
     });
-    const closedWorker = { ...terminal('t10', 'working', { seat: 'worker', pr: '21' }), cwd: worktree };
+    const closedWorker = { ...terminal('t10', 'done', { seat: 'worker', pr: '21' }), cwd: worktree };
     const otherSeats = [
       ...Array.from({ length: remaining }, (_, index) => terminal(`t2${index}`, 'working', { seat: 'worker' })),
       terminal('t30', 'done', { seat: 'worker' }),
@@ -43,6 +43,7 @@ test.each([4, 5])('closeout reports capacity with %i busy workers remaining', as
       repo_root: repo, pr: 21, caller_terminal: null,
       host: {
         closeoutTerminals: () => ({ status: 'observed', terminals }),
+        liveChildParents: () => ({ status: 'observed', parents: new Set() }),
         closeTerminal: address => {
           terminals = terminals.filter(row => row.address !== address);
           return { status: 'closed' };
