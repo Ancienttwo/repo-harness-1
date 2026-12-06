@@ -121,22 +121,22 @@ export function enabledRuntimesOf(config: Record<string, unknown>): readonly str
 }
 
 /** Reads and saves enforce the section contract through this one decoder call; only saves enforce the runtime ranges that can change later. */
-function decodeSeatsSection(value: unknown): SeatsConfigV1 {
-  try { return decodeSeatsConfig(value); } catch (error) {
+function decodeSeatsSection(value: unknown, forEditing = false): SeatsConfigV1 {
+  try { return decodeSeatsConfig(value, forEditing); } catch (error) {
     if (error instanceof SeatsConfigMigrationRequiredError || error instanceof AgySeatSettingsError) throw new SeatsConfigurationError(error.code, error.message);
     throw new SeatsConfigurationError('config_invalid', seatsConfigInvalidMessage(error));
   }
 }
 
-function decodeSeatOverridesSection(value: unknown): SeatOverridesV1 {
-  try { return decodeSeatOverrides(value); } catch (error) {
+function decodeSeatOverridesForEditing(value: unknown): SeatOverridesV1 {
+  try { return decodeSeatOverrides(value, 'seat_overrides_invalid', true); } catch (error) {
     if (error instanceof SeatsConfigMigrationRequiredError || error instanceof AgySeatSettingsError) throw new SeatsConfigurationError(error.code, error.message);
     throw new SeatsConfigurationError('config_invalid', seatOverridesInvalidMessage(error));
   }
 }
 
-function decodeEffectiveSeatsDocument(config: Record<string, unknown>) {
-  try { return decodeEffectiveSeats(config); } catch (error) {
+function decodeEffectiveSeatsDocument(config: Record<string, unknown>, forEditing = false) {
+  try { return decodeEffectiveSeats(config, forEditing); } catch (error) {
     if (error instanceof SeatsConfigMigrationRequiredError || error instanceof AgySeatSettingsError || error instanceof SeatOverrideValidationError) {
       throw new SeatsConfigurationError(error.code, error.message);
     }
@@ -144,13 +144,23 @@ function decodeEffectiveSeatsDocument(config: Record<string, unknown>) {
   }
 }
 
-export function readSeatsConfiguration(env: NodeJS.ProcessEnv = process.env): SeatsConfiguration {
-  let document: ReturnType<typeof readGlobalConfiguration>;
+function readSeatsDocument(env: NodeJS.ProcessEnv) {
   try {
-    document = readGlobalConfiguration(env);
+    return readGlobalConfiguration(env);
   } catch {
     throw new SeatsConfigurationError('config_invalid', 'The repo-harness configuration file is not a valid JSON object.');
   }
+}
+
+/** Return stored routes for editing without exposing effective launch routes. */
+export function readSeatsConfigurationForEditing(env: NodeJS.ProcessEnv = process.env) {
+  const { config, revision } = readSeatsDocument(env);
+  const { base_seats, pool_overrides } = decodeEffectiveSeatsDocument(config, true);
+  return { revision, enabled_runtimes: enabledRuntimesOf(config), base_seats, pool_overrides };
+}
+
+export function readSeatsConfiguration(env: NodeJS.ProcessEnv = process.env): SeatsConfiguration {
+  const document = readSeatsDocument(env);
   const resolved = decodeEffectiveSeatsDocument(document.config);
   return {
     revision: document.revision,
@@ -407,6 +417,8 @@ function assertNoActiveOverrideCleared(next: SeatsConfigV1, overrides: SeatOverr
 
 export interface ApplySeatsSettingsOptions {
   readonly dry_run?: boolean;
+  /** A CLI set edits one seat at a time and can leave other blocked routes for repair. */
+  readonly edit_seat?: SeatId;
   /** Enforce seat model catalog membership on these seats (used by CLI add/set). */
   readonly require_catalog_models?: readonly SeatId[];
   /** Optional test override for live terminal lookup by seat id. */
@@ -499,7 +511,7 @@ export async function applySeatsSettings(
     // fails fast with revision_conflict and never triggers external probes unnecessarily.
     const seatIds = allSeatIds(requested);
     const snapshot = readGlobalConfiguration(env);
-    const stored = snapshot.revision === request.expected_revision ? decodeSeatsSection(snapshot.config.seats) : null;
+    const stored = snapshot.revision === request.expected_revision ? decodeSeatsSection(snapshot.config.seats, true) : null;
     if (stored !== null && selection === undefined) {
       const removed = removedCustomSeats(stored, requested);
       assertRemovedCustomSeatsUnusedInRouting(removed, requested.routing);
@@ -522,22 +534,31 @@ export async function applySeatsSettings(
     });
     const catalog = agyChecks.length === 0 ? null : await readAgyCatalogOffThread(env);
     const prepareWrite = (config: Record<string, unknown>): { readonly next: SeatsConfigV1; readonly changed: string[]; readonly overrides: SeatOverridesV1 } => {
-      const previous = decodeSeatsSection(config.seats);
+      const previous = decodeSeatsSection(config.seats, true);
       assertRemovedCustomSeatsUnusedInRouting(removedCustomSeats(previous, requested), requested.routing);
       const enabled = enabledRuntimesOf(config);
       if (pool !== undefined && selection !== undefined) {
         checkSeat(selection.seat, pool.next, enabled);
       } else {
-        for (const id of seatIds) {
+        for (const id of options.edit_seat === undefined ? seatIds : [options.edit_seat]) {
           const seat = getSeatConfig(requested, id);
           if (seat !== null) checkSeat(id, seat, enabled, requireCatalog.has(id));
         }
       }
       if (catalog !== null) for (const { id, seat } of agyChecks) checkAgyEffort(id, seat, catalog);
       checkSeatRoutingModels(requested.routing);
-      // One decoder for the read path and the save (#2917): a candidate that `rh quota` or `rh seats argv` would refuse is never written.
-      const next = decodeSeatsSection(requested);
-      const overrides = pool?.overrides ?? decodeSeatOverridesSection(config.seat_overrides);
+      let next: SeatsConfigV1;
+      if (options.edit_seat !== undefined) {
+        const id = options.edit_seat;
+        const candidate = getSeatConfig(requested, id);
+        if (candidate !== null && candidate.model !== null && !seatModelShapeValid(candidate.runtime, candidate.model)) {
+          throw new SeatsConfigurationError('seat_model_invalid', `The model at ${seatConfigField(id, 'model')} is not valid for ${candidate.runtime}.`);
+        }
+        next = decodeSeatsSection(withSeatConfig(previous, id, candidate), true);
+      } else {
+        next = decodeSeatsSection(requested);
+      }
+      const overrides = pool?.overrides ?? decodeSeatOverridesForEditing(config.seat_overrides);
       assertNoActiveOverrideCleared(next, overrides);
       applySeatOverrides(next, overrides);
       const changed = changedKeys(previous, next);
@@ -615,14 +636,14 @@ export async function applySeatOverride(
   const instruction = validateOverrideRouteInput(request);
   try {
     const needsAgyCatalog = request.runtime === 'agy' && request.effort !== null
-      && readSeatsConfiguration(env).enabled_runtimes.includes(seatHostId('agy'));
+      && readSeatsConfigurationForEditing(env).enabled_runtimes.includes(seatHostId('agy'));
     const catalog = needsAgyCatalog ? await readAgyCatalogOffThread(env) : null;
     const result = mutateGlobalConfiguration(env, (config) => {
       const enabled = enabledRuntimesOf(config);
       if (!enabled.includes(seatHostId(request.runtime))) {
         throw new SeatsConfigurationError('seat_runtime_not_enabled', `Enable ${request.runtime} under Hosts before authorizing a ${request.seat} override.`);
       }
-      const base = decodeSeatsSection(config.seats);
+      const base = decodeSeatsSection(config.seats, true);
       if (getSeatConfig(base, request.seat) === null) {
         throw new SeatsConfigurationError('seat_not_configured', `Configure the ${request.seat} seat before authorizing a route override.`);
       }
@@ -632,7 +653,7 @@ export async function applySeatOverride(
         }
         checkAgyEffort(request.seat, { model: request.model, effort: request.effort }, catalog, 'seat_overrides');
       }
-      const currentOverrides = decodeSeatOverridesSection(config.seat_overrides);
+      const currentOverrides = decodeSeatOverridesForEditing(config.seat_overrides);
       const override: SeatRouteOverrideV1 = {
         runtime: request.runtime,
         model: request.model,
@@ -640,7 +661,7 @@ export async function applySeatOverride(
         authorized_at: now.toISOString(),
         instruction,
       };
-      const nextOverrides = decodeSeatOverridesSection({ ...currentOverrides, [request.seat]: override });
+      const nextOverrides = decodeSeatOverridesForEditing({ ...currentOverrides, [request.seat]: override });
       applySeatOverrides(base, nextOverrides);
       return { config: { ...config, seat_overrides: nextOverrides }, value: override.authorized_at };
     }, { expectedRevision: request.expected_revision, render: renderJsonObjectUpdate });
@@ -671,8 +692,8 @@ export function revokeSeatOverride(
   }
   try {
     const result = mutateGlobalConfiguration(env, (config) => {
-      decodeSeatsSection(config.seats);
-      const currentOverrides = decodeSeatOverridesSection(config.seat_overrides);
+      decodeSeatsSection(config.seats, true);
+      const currentOverrides = decodeSeatOverridesForEditing(config.seat_overrides);
       if (currentOverrides[request.seat] === undefined) {
         throw new SeatsConfigurationError('seat_override_not_found', `No active owner override exists for the ${request.seat} seat.`);
       }
@@ -681,8 +702,7 @@ export function revokeSeatOverride(
         const { seat_overrides: _removed, ...rest } = config;
         return { config: rest, value: true };
       }
-      const nextOverrides = decodeSeatOverridesSection(Object.fromEntries(remainingEntries));
-      return { config: { ...config, seat_overrides: nextOverrides }, value: true };
+      return { config: { ...config, seat_overrides: Object.fromEntries(remainingEntries) }, value: true };
     }, { expectedRevision: request.expected_revision, render: renderJsonObjectUpdate });
     return decodeSeatOverrideResult({
       config_revision: result.revision,

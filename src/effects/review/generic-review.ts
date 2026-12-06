@@ -8,14 +8,14 @@ import { shellQuote } from '../../core/shell-quote';
 import { REVIEW_MAX_ROUNDS, REVIEW_TIMEOUT_MS, validateReviewOutput, type ReviewOutput } from '../../core/review/generic-review';
 import { composeReviewPacket } from '../../core/review/review-packet';
 import type { ReviewHostSpec, HostRoundObservation } from '../../core/review/runner-port';
-import { HOST_DEADLINE_STOP, REVIEW_HOST_LAUNCH_FILE, type ReviewHostLaunch } from '../../core/review/runner-port';
+import { HOST_DEADLINE_STOP, HOST_NATIVE_CODEX_REFRESH_REQUIRED, NATIVE_CODEX_REFRESH_REQUIRED, REVIEW_HOST_LAUNCH_FILE, type ReviewHostLaunch } from '../../core/review/runner-port';
 import type { ReviewerRunner, TaskClaimReference, TaskCleanupResult, TaskRequest } from '../../core/review/runner-port';
 import { acquireExclusiveDirectoryLock, ExclusiveLockContentionError, withCallerLock } from '../locking/exclusive-directory-lock';
 import { taskRepository } from '../git/task-repository';
 import { ensureSessionDirectory, nextSessionRound, readSessionArtifact, writeSessionArtifact } from '../terminal/task-session-io';
-import { CURRENT_REVIEW_MODEL, reviewIsolationPolicy, prepareReviewLauncher, prepareCodexHome, preparePiAgentDirectory, removeLegacyCredentials,
+import { CURRENT_REVIEW_MODEL, assertNoNativeCodexRefreshRefusal, isNativeCodexRefreshRefusedRound, reviewControlDirectory, reviewIsolationPolicy, prepareReviewLauncher, prepareCodexHome, preparePiAgentDirectory, removeLegacyCredentials,
   type ReviewModelPin } from './review-isolation';
-import { assertMagpieReachable } from './magpie-endpoint';
+import { assertMagpieReachable, MAGPIE_REVIEW_PI_MODEL } from './magpie-endpoint';
 import { acceptanceContext, acceptanceReviewContextDigest, authorityFingerprint, GENERIC_REVIEW_ROLE,
   projectAcceptance, recordAcceptance, verifyAcceptance, type AcceptancePullRequestSelection,
   type AcceptanceReceipt } from './acceptance-receipt';
@@ -80,12 +80,23 @@ function completedModel(session: Pick<ReviewSession<unknown>, 'control_directory
   return observation.actual_model;
 }
 /** Review-owned effects. A fixture may replace each one. */
-const reviewEffects = { model: completedModel, piExecutable, piReviewLaunchBlocker, resolvePiModel, assertMagpieReachable };
+const reviewEffects = { model: completedModel, piExecutable, piReviewLaunchBlocker, resolvePiModel, assertMagpieReachable,
+  nativeCodexHome: () => realpathSync(process.env.CODEX_HOME || join(osAccountHome(), '.codex')) };
 /** The reviewer runner and optional replacements of the review-owned effects. */
 export type ReviewEffects<Session, Endpoint> = ReviewerRunner<Session, Endpoint, TaskSessionAuthority> & Partial<typeof reviewEffects>;
 
-/** Codex and pi reach their model through magpie, so their session pins the model. */
-const usesMagpie = (harness: Harness) => harness === 'codex' || harness === 'pi';
+/**
+ * Codex reviews use native codex when installed; magpie is used only when native codex
+ * is absent or when the harness is pi on a `magpie/*` model (#3970).
+ */
+export function usesMagpie(
+  harness: Harness,
+  options: { readonly nativeCodexAvailable?: boolean; readonly piModel?: string | null } = {},
+): boolean {
+  if (harness === 'pi') return (options.piModel ?? MAGPIE_REVIEW_PI_MODEL).startsWith('magpie/');
+  if (harness === 'codex') return options.nativeCodexAvailable === false;
+  return false;
+}
 /** The exact cancel command of this admission: the selection the round was admitted under and this checkout. */
 function reviewCancelCommand(source: ReviewAdmissionSource): string {
   const selection: [string, string][] = [['--repository-id', source.repository_id], ['--issue-id', source.issue_id],
@@ -106,7 +117,7 @@ export function reviewLocation(repoRoot: string, authority: ReviewAdmissionSourc
   const repository = taskRepository(authority.repoRoot), root = repository.execution_root;
   if (taskRepository(repoRoot).repository_id !== repository.repository_id) throw new Error('review_admission_repository_mismatch');
   const campaign = reviewCampaignKey(authority), key = campaign.slice(7);
-  const dir = join(repository.primary_root, '.ai/harness/runs/generic-review', key);
+  const dir = reviewControlDirectory(repository.primary_root, key);
   ensureSessionDirectory(repository.primary_root, dir);
   return { root, primary: repository.primary_root, campaign, key, dir };
 }
@@ -186,10 +197,11 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
       const requested = options.harness ?? (owner === 'claude' ? 'codex' : 'claude');
       if (!isReviewRuntimeId(requested)) throw new Error('review_harness_unsupported');
       let actual = requested; let reason: string | null = null;
-      const installed = await client.installation(actual, actual === 'pi' ? piCommand() : undefined);
+      let installed = await client.installation(actual, actual === 'pi' ? piCommand() : undefined);
       if (installed.kind !== 'available') {
-        if (installed.kind !== 'not_found' || options.harness || !owner || owner === 'pi'
-          || (await client.installation(owner)).kind !== 'available') throw new Error('review_provider_executable_missing_or_unsupported');
+        if (installed.kind !== 'not_found' || options.harness || !owner || owner === 'pi') throw new Error('review_provider_executable_missing_or_unsupported');
+        installed = await client.installation(owner);
+        if (installed.kind !== 'available') throw new Error('review_provider_executable_missing_or_unsupported');
         actual = owner; reason = `${requested} executable missing before start`;
         console.error(`Review fallback: ${reason}; actual harness=${actual}.`);
       }
@@ -201,21 +213,33 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
         const blocker = client.piReviewLaunchBlocker(piCommand(), process.env, piResolutionOptions);
         if (blocker) throw new Error(`review_pi_launch_not_ready: ${blocker}${blocker === 'PI_HOST_UNSUPPORTED_VERSION' ? `; ${PI_UPGRADE_HINT}` : ''}`);
       }
+      const sessionUsesMagpie = usesMagpie(actual, {
+        nativeCodexAvailable: actual === 'codex' ? installed.kind === 'available' : undefined,
+        piModel: actual === 'pi' ? MAGPIE_REVIEW_PI_MODEL : undefined,
+      });
       options.admitSession();
       session = { protocol: 1, owner_root: root, campaign_sha256: campaign, task_claim: taskClaim, goal_sha256: identity.goal_sha256, task: key, reviewer_repo: reviewerRepo,
         endpoint, parent_pane: parentPane, requested_harness: requested, actual_harness: actual,
         owner_harness: owner, fallback_reason: reason, control_directory: dir, started_at: Date.now(),
-        ...(usesMagpie(actual) ? { review_model: CURRENT_REVIEW_MODEL } : {}) };
+        ...(sessionUsesMagpie ? { review_model: CURRENT_REVIEW_MODEL } : {}) };
       writeSessionArtifact(join(dir, 'session.json'), session);
     }
-    // Codex and pi reach a model only through magpie with the placeholder key; no native credential enters the sandbox.
-    const magpie = usesMagpie(session.actual_harness);
+    const magpie = usesMagpie(session.actual_harness, {
+      nativeCodexAvailable: session.actual_harness === 'codex' ? session.review_model === undefined : undefined,
+      piModel: session.actual_harness === 'pi' ? MAGPIE_REVIEW_PI_MODEL : undefined,
+    });
     const reviewModel = magpie ? pinnedReviewModel(session, options.authority) : undefined;
     // Reconcile only existing positive receipts; never resend an uncertain request.
     client.recoverCompanions(taskAuthority, primary, session.task, GENERIC_REVIEW_ROLE, REVIEW_MAX_ROUNDS);
     const contextDigest = acceptanceReviewContextDigest(context);
-    const round = nextSessionRound<RoundRecord>(dir, REVIEW_MAX_ROUNDS, contextDigest, previous => previous.context_sha256);
-    const previous = round > 1 ? readSessionArtifact<{ output: ReviewOutput }>(join(dir, `accepted-${round - 1}.json`)).output.findings : [];
+    const round = nextSessionRound<RoundRecord>(dir, REVIEW_MAX_ROUNDS, contextDigest,
+      (previous, priorRound) => refusedRefreshRound(dir, priorRound) ? '' : previous.context_sha256,
+      'accepted',
+      priorRound => refusedRefreshRound(dir, priorRound));
+    const lastAccepted = acceptedRounds(dir).at(-1);
+    const previous = lastAccepted !== undefined
+      ? readSessionArtifact<{ output: ReviewOutput }>(join(dir, `accepted-${lastAccepted}.json`)).output.findings
+      : [];
     const packet = composeReviewPacket({ context_sha256: contextDigest, subject_sha256: identity.subject_sha256,
       actual_harness: session.actual_harness, actual_role: GENERIC_REVIEW_ROLE, prior_findings: previous,
       admission: JSON.stringify(context.admission), goal: context.goal.content, verification: context.verification.content,
@@ -241,11 +265,14 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
     const deadline = Date.now() + timeout;
     const pi = session.actual_harness === 'pi'
       ? preparePiAgentDirectory(outbox, reviewModel!, (agentDirectory, reference) => client.resolvePiModel(piCommand(), agentDirectory, reference, process.env, piResolutionOptions)) : undefined;
-    const runtimeHome = session.actual_harness === 'codex' ? prepareCodexHome(outbox, reviewModel!).home : pi?.directory;
+    const runtimeHome = session.actual_harness === 'codex'
+      ? (magpie ? prepareCodexHome(outbox, reviewModel!).home : undefined)
+      : pi?.directory;
     // Isolation admission precedes any SDK/native Session creation.
     const repository = taskRepository(root);
     const isolationPaths = { subject: root, primary, ownerRecord: dir, journal: dir,
       gitCommonDir: repository.repository_id, output: outbox,
+      ...(session.actual_harness === 'codex' && !magpie ? { nativeCodexHome: client.nativeCodexHome() } : {}),
       ...(session.actual_harness === 'pi' ? { piAgentDirectory: runtimeHome } : {}), ...(magpie ? { magpie } : {}) };
     const policy = reviewIsolationPolicy(isolationPaths);
     const profilePath = join(dir, 'isolation.sb');
@@ -281,6 +308,7 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
     const launch: ReviewHostLaunch = { deadline };
     writeSessionArtifact(join(dir, REVIEW_HOST_LAUNCH_FILE), launch, false);
     let binding: Session;
+    assertNoNativeCodexRefreshRefusal(dir);
     if (session.endpoint === null) {
       const bound = await client.bindTerminal(reviewerRepo, { task: session.task, role: GENERIC_REVIEW_ROLE, harness_kind: session.actual_harness,
         max_requests: REVIEW_MAX_ROUNDS }, command, () => client.launched(dir), taskAuthority);
@@ -294,7 +322,11 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
     } else {
       binding = await client.start(reviewerRepo, { task: session.task, role: GENERIC_REVIEW_ROLE, harness_kind: session.actual_harness,
         endpoint: session.endpoint, args: [], max_requests: REVIEW_MAX_ROUNDS },
-        command, () => client.ready(join(dir, 'ready.json')), undefined, taskAuthority);
+        command, () => client.ready(join(dir, 'ready.json')), undefined, taskAuthority).catch(error => {
+        // The generic task launcher records an ambiguous launch when readiness throws.
+        assertNoNativeCodexRefreshRefusal(dir);
+        throw error;
+      });
     }
     client.assertBinding(binding);
     client.bindNative({ repo_root: reviewerRepo, binding, ready_path: join(dir, 'ready.json') });
@@ -320,12 +352,18 @@ export async function runReviewRound<Session, Endpoint>(options: ReviewOptions<E
       // A cancel request wins over a pending Result; the final decision is the
       // re-check below, after the loop, before any acceptance is recorded.
       if (existsSync(join(dir, 'close.request'))) throw new Error('review_round_cancelled; no acceptance recorded');
+      assertNoNativeCodexRefreshRefusal(dir);
       // The host writes observed after the turn ends, and the reviewer writes
       // the Result during the turn. A missing Result at this point is final.
       if (existsSync(join(dir, `observed-${request.round}.json`))) {
+        const observed = readSessionArtifact<HostRoundObservation>(join(dir, `observed-${request.round}.json`));
         // The host stopped the turn at the deadline; a Result from that turn is not accepted.
-        if (readSessionArtifact<HostRoundObservation>(join(dir, `observed-${request.round}.json`)).kind === HOST_DEADLINE_STOP) {
+        if (observed.kind === HOST_DEADLINE_STOP) {
           throw new Error('review_round_timeout; the host stopped the reviewer at the round deadline; cancel the review and start a new one');
+        }
+        if (observed.request_id === request.request_id && observed.kind === HOST_NATIVE_CODEX_REFRESH_REQUIRED) {
+          if (!inboxSettled) commitInbox();
+          throw new Error(NATIVE_CODEX_REFRESH_REQUIRED);
         }
         collected = await client.collect(reviewerRepo, session.task, GENERIC_REVIEW_ROLE, request.round, undefined, taskAuthority);
         if (!collected) throw new Error('review_result_missing; inspect the same request; do not resend');
@@ -379,6 +417,13 @@ export function reviewStatus<Session, Endpoint>(repoRoot: string, authority: Rev
 
 function acceptedRounds(dir: string): number[] {
   return Array.from({ length: REVIEW_MAX_ROUNDS }, (_, index) => index + 1).filter(round => existsSync(join(dir, `accepted-${round}.json`)));
+}
+
+function refusedRefreshRound(dir: string, round: number): boolean {
+  const deliveryPath = join(dir, `delivery-${round}.json`);
+  if (!existsSync(deliveryPath)) return false;
+  const delivery = readSessionArtifact<RoundRecord>(deliveryPath);
+  return isNativeCodexRefreshRefusedRound(dir, round, delivery.task_request?.request_id);
 }
 
 /** Covers the round's 60 s host acknowledgement wait before it sees the

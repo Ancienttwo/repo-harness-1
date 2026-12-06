@@ -23,7 +23,7 @@ import {
   applySeatOverride,
   applySeatsSettings,
   readSeatPoolCache,
-  readSeatsConfiguration,
+  readSeatsConfigurationForEditing,
   revokeSeatOverride,
   seatsRanges,
   type SeatsConfigurationErrorCode,
@@ -69,7 +69,7 @@ export const SEATS_CONFIGURATION_FAILURES: Readonly<Record<SeatsConfigurationErr
 
 /** GET: the stored base catalog section, or the defaults, with its revision, the defaults and the ranges the form may offer. */
 export async function readSeatsSettings(env?: NodeJS.ProcessEnv): Promise<SeatsSettingsV1> {
-  const { revision, base_seats, enabled_runtimes } = readSeatsConfiguration(env);
+  const { revision, base_seats, enabled_runtimes } = readSeatsConfigurationForEditing(env);
   const agyModels = await agyCatalogModels(enabled_runtimes, env);
   const settings = decodeSeatsSettings({ protocol: 1, kind: 'operator_seats_settings', config: { revision, ...base_seats },
     defaults: DEFAULT_SEATS_CONFIG, ranges: seatsRanges(enabled_runtimes, agyModels, base_seats) });
@@ -79,7 +79,7 @@ export async function readSeatsSettings(env?: NodeJS.ProcessEnv): Promise<SeatsS
 
 /** GET: owner-authorized routes and active state at the current configuration revision. */
 export function readSeatOverridesSettings(env?: NodeJS.ProcessEnv): SeatOverridesResponseV1 {
-  const { revision, pool_overrides } = readSeatsConfiguration(env);
+  const { revision, pool_overrides } = readSeatsConfigurationForEditing(env);
   return decodeSeatOverridesResponse({
     protocol: SEAT_OVERRIDES_PROTOCOL,
     kind: SEAT_OVERRIDES_KIND,

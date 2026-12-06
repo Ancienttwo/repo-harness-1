@@ -17,9 +17,9 @@ export const AGENT_TARGET_OVERRIDES: Record<string, AgentTargetOverride> = { ...
 
 const OPUS = catalogEntry('opus', 'native');
 const FABLE = catalogEntry('fable', 'native');
-const NEON = catalogEntry('neon', 'magpie');
-const CARBON = catalogEntry('carbon', 'magpie');
-const PI_HYDROGEN = catalogEntry('hydrogen', 'magpie');
+const NEON = catalogEntry('neon', 'antigravity-acp');
+const CARBON = catalogEntry('carbon', 'antigravity-acp');
+const PI_HYDROGEN = catalogEntry('hydrogen', 'antigravity-acp');
 const PI_SOL = catalogEntry('sol', 'magpie');
 const SOL = catalogEntry('sol', 'native');
 const ASTRA = catalogEntry('astra', 'native');
@@ -95,7 +95,7 @@ const defaults = [...SEAT_IDS.map(id => DEFAULT_SEATS_CONFIG[id]?.model), DEFAUL
 
 /**
  * The model ids that may appear outside the launch argv (#3250): every catalog id, every recommended id,
- * every default id, and each recommended Codex id on the Pi Codex route. Includes retired ids for saved seats and claims.
+ * every default id, each recommended Codex id on the Pi Codex route, and retired IDs kept in saved seats and claims.
  */
 export const SHIPPED_MODEL_IDS: ReadonlySet<string> = new Set([
   ...catalogModelIds(),

@@ -62,7 +62,9 @@ export interface ReviewIsolationPaths {
   readonly gitCommonDir: string;
   readonly output: string;
   readonly piAgentDirectory?: string;
-  /** Set for a codex or pi review: the policy allows the magpie port on loopback and no other local port. */
+  /** The canonical Codex home whose runtime databases and thread locks may be written by a native review. */
+  readonly nativeCodexHome?: string;
+  /** Allows the Magpie port on loopback and no other local port. */
   readonly magpie?: boolean;
 }
 /** The isolation policy as data. The host applies it and refuses a session it cannot isolate. */
@@ -90,12 +92,18 @@ export interface ReviewHostSpec {
  * refuses a native session that starts at or after `deadline`.
  */
 export const REVIEW_HOST_LAUNCH_FILE = 'launch-deadline.json';
+export const NATIVE_CODEX_REFRESH_REQUIRED = 'native Codex login needs a refresh: run any codex command once outside the review, then retry';
 export interface ReviewHostLaunch { deadline: number }
 /**
  * The observation kind of a turn that the host stopped at its round deadline. The host writes it
  * only after the native reviewer process tree has exited; the owner accepts no Result from it.
  */
 export const HOST_DEADLINE_STOP = 'deadline_stop';
+/**
+ * The observation kind of a native Codex turn that failed because Codex needed to refresh its
+ * login. The host stays alive so a retry round starts cleanly after the owner runs codex.
+ */
+export const HOST_NATIVE_CODEX_REFRESH_REQUIRED = 'native_codex_refresh_required';
 /** The host writes one observation for each ended or deadline-stopped turn. */
 export interface HostRoundObservation {
   request_id: string;

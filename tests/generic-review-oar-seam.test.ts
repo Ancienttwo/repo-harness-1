@@ -2,14 +2,14 @@ import { seedReviewAdmissionFixture } from './helpers/review-admission-fixture';
 import { afterAll, afterEach, expect, test } from 'bun:test';
 import { darwinTest } from './helpers/darwin-test';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, readdirSync } from 'fs';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
 import { join } from 'path';
-import { runReviewRound, type ReviewEffects } from '../src/effects/review/generic-review';
+import { closeReview, reviewStatus, runReviewRound, type ReviewEffects } from '../src/effects/review/generic-review';
 import { taskReviewRunner } from '../src/effects/review-runner/task-review-runner';
 import { taskSessionDirectory, type HerdrCoreEndpoint, type HerdrTaskAgentSpec, type TaskPaneBinding } from '../src/effects/terminal/task-session-record';
 import { readSessionArtifact, writeSessionArtifact } from '../src/effects/terminal/task-session-io';
-import type { ReviewHostSpec, TaskRequest } from '../src/core/review/runner-port';
+import { HOST_NATIVE_CODEX_REFRESH_REQUIRED, NATIVE_CODEX_REFRESH_REQUIRED, type HostRoundObservation, type ReviewHostSpec, type TaskRequest } from '../src/core/review/runner-port';
 import type { TaskSessionAuthority } from '../src/effects/admission/admission-source';
 import { tmpWorkspace } from './helpers/repo-fixture';
 import { randomUUID } from 'crypto';
@@ -18,12 +18,135 @@ import { buildTaskMessageEvent } from '../src/core/fleet/admitted-task-message';
 import { readTaskMessageDelivery, sendTaskMessage } from '../src/effects/fleet/task-inbox';
 import { recordPrePromptInboxAccepted } from '../src/effects/review-runner/task-pre-prompt-inbox-consumer';
 import { OAR_OBSERVATION_PROTOCOL, oarObservationFile, type OarObservationSnapshot } from '../src/effects/terminal/task-runtime-observation';
-import { createPacketRoundFixtures, expectNoStoredPiProbe, expectGeneratedPiDirectory, resolveNode24, MAGPIE_CODEX_CONFIG, finding } from './helpers/acceptance-fixture';
+import { createPacketRoundFixtures, expectNoStoredPiProbe, expectGeneratedPiDirectory, resolveNode24, finding } from './helpers/acceptance-fixture';
 type TaskReviewEffects = ReviewEffects<TaskPaneBinding, HerdrCoreEndpoint>;
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const { packetRoundFixture, dispose } = createPacketRoundFixtures(roots);
 afterAll(dispose);
+
+test('native Codex refresh failures use the reviewer diagnostic', async () => {
+  const { nativeCodexRefreshFailure } = await import('../src/effects/review-runner/task-oar-host');
+  for (const reason of [
+    'app-server exited; stderr (tail):\nFailed to acquire /fixture/codex/auth.lock: Operation not permitted (os error 1)',
+    'Failed to open /fixture/codex/auth.json.lock: Operation not permitted (os error 1)',
+    'failed to persist /fixture/codex/auth.json: Permission denied (os error 13)',
+    'Your access token could not be refreshed because your refresh token was already used.',
+    '401 Unauthorized: token_expired',
+    'failed: Operation not permitted (os error 1)',
+    'failed: Permission denied (os error 13)',
+    'Operation not permitted (os error 1)',
+    'Permission denied (os error 13)',
+    'Error: Operation not permitted (os error 1)',
+    'failed: workspace routing discovery unauthorized (401)',
+    '2026-12-06T05:22:19.110390Z ERROR codex_login::auth::manager: Failed to refresh token: Operation not permitted (os error 1)',
+  ]) expect(nativeCodexRefreshFailure(reason), reason).toBe(true);
+  for (const reason of [
+    'failed to read auth.json: Permission denied',
+    'failed to write config.toml: Operation not permitted',
+    'failed to write config.toml: Operation not permitted (os error 1)',
+    'failed: open /fixture/worktree/file.txt: Operation not permitted (os error 1)',
+    'failed: sandbox error: Operation not permitted (os error 1)',
+    'failed: Operation not permitted',
+    'failed: Permission denied',
+    'app-server exited: exit code 1; stderr (tail):\nWARNING: proceeding, even though we could not create PATH aliases: Operation not permitted (os error 1)',
+    'app-server exited: exit code 1; stderr (tail):\nERROR codex_skills_extension::host_service: failed to install system skills: io error while create skills root dir: Operation not permitted (os error 1)',
+    '401 Unauthorized: invalid API key',
+    'app-server exited (1)',
+  ]) expect(nativeCodexRefreshFailure(reason), reason).toBe(false);
+});
+
+darwinTest('native Codex refresh refusal records the round outcome so retrying the same campaign starts cleanly', async () => {
+  const f = packetRoundFixture();
+  const node = resolveNode24();
+  const hostEntry = realpathSync(join(import.meta.dir, '../dist/oar-review-host.js'));
+  const fixtureCodex = join(f.home, 'fixture-codex-refresh.cjs');
+  writeFileSync(fixtureCodex, `#!${node}\n` + String.raw`
+const fs=require('node:fs'),readline=require('node:readline');
+if(process.argv.includes('--help')){console.log('Usage: codex app-server');process.exit(0)}
+if(process.argv.includes('--version')){console.log('codex-cli 0.174.0');process.exit(0)}
+const reply=(id,result)=>process.stdout.write(JSON.stringify({id,result})+'\n');
+const notify=(method,params)=>process.stdout.write(JSON.stringify({method,params})+'\n');
+let turns=0;
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line);if(m.id===undefined)return;
+ if(m.method==='initialize'){reply(m.id,{});return}
+ if(m.method==='config/read'){reply(m.id,{config:{}});return}
+ if(m.method==='thread/start'){reply(m.id,{thread:{id:'fixture-codex-thread'},model:'gpt-6.2-sol',reasoningEffort:'high'});return}
+ if(m.method==='turn/start'){
+  turns++;
+  const input=m.params.input.find(x=>x.type==='text').text;
+  const request=JSON.parse(input.split('\n')[0].slice('TASK REQUEST: '.length));
+  const id='fixture-turn-'+turns;
+  reply(m.id,{turn:{id,status:'inProgress'}});
+  notify('turn/started',{threadId:'fixture-codex-thread',turn:{id,status:'inProgress'}});
+  if(turns===1){
+   const error={message:'Operation not permitted (os error 1)',codexErrorInfo:'other',additionalDetails:null,misalignment:null};
+   notify('error',{error,willRetry:false,threadId:'fixture-codex-thread',turnId:id});
+   notify('turn/completed',{threadId:'fixture-codex-thread',turn:{id,status:'failed',error}});
+   return;
+  }
+  const domain=JSON.parse(input.match(/^DOMAIN IDENTITY: (.*)$/m)[1]);
+  fs.writeFileSync(request.result_ref,JSON.stringify({
+   request_id:request.request_id,context_sha256:request.context_sha256,
+   value:{request_id:request.request_id,context_sha256:domain.context_sha256,subject_sha256:domain.subject_sha256,
+    verdict:'PASS',summary:'[fixture opinion; no provider call]',findings:[]},
+  }));
+  notify('turn/completed',{threadId:'fixture-codex-thread',turn:{id,status:'completed'}});
+  return;
+ }
+ reply(m.id,{});
+});
+`);
+  chmodSync(fixtureCodex, 0o700);
+  let hostChild: ChildProcess | undefined;
+  let offline: ReturnType<typeof mockOfflineHerdr> | undefined;
+  let hostStderr = '';
+  const effects: TaskReviewEffects = {
+    ...taskReviewRunner,
+    nativeCodexHome: () => f.options.endpoint.home,
+    hostCommand: specFile => [node, '--disable-sigusr1', hostEntry, specFile],
+    installation: async (_kind, executable) => ({ kind: 'available', via: 'executable', command: executable ?? fixtureCodex }),
+    start: async (repo, spec, command, ready, guard, taskAuthority) => {
+      if (!hostChild) {
+        hostChild = spawn(command[0]!, command.slice(1), { cwd: repo, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        hostChild.stderr?.on('data', chunk => { hostStderr += chunk.toString(); });
+        offline = mockOfflineHerdr(repo, spec, hostChild.pid!);
+        offline.spies.hcKill.mockImplementation(() => ({ ...offline!.terminal()!, state: 'finished' }));
+        offline.spies.hcRm.mockImplementation(() => offline!.address);
+      }
+      return taskReviewRunner.start(repo, spec, command, ready, guard, taskAuthority);
+    },
+  };
+  try {
+    await expect(runReviewRound({ ...f.options, harness: 'codex' }, effects)).rejects.toThrow(NATIVE_CODEX_REFRESH_REQUIRED);
+    const observed1 = readSessionArtifact<HostRoundObservation>(join(f.dir, 'observed-1.json'));
+    expect(observed1).toMatchObject({ kind: HOST_NATIVE_CODEX_REFRESH_REQUIRED, outcome: 'failed', actual_model: null });
+    expect(existsSync(join(f.dir, 'accepted-1.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'error.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'disposed.json'))).toBe(false);
+    const status = reviewStatus(f.root, f.authority, effects) as { status: string; rounds: Array<{ round: number; receipt_saved: boolean }>; lifecycle: { status: string } };
+    expect(status.status).toBe('open');
+    expect(status.rounds).toEqual([{ round: 1, receipt_saved: false }]);
+    expect(status.lifecycle.status).toBe('idle');
+    // Retry the exact same campaign and subject without changing code or cancelling.
+    const retried = await runReviewRound({ ...f.options, harness: 'codex' }, effects);
+    expect(retried.status).toBe('accepted');
+    expect(retried.round).toBe(2);
+    expect(retried.receipt.actual_harness).toBe('codex');
+    expect(retried.receipt.actual_model).toBe('gpt-6.2-sol');
+    expect(existsSync(join(f.dir, 'accepted-2.json'))).toBe(true);
+    const closed = await closeReview(f.root, f.authority, false, f.home, effects);
+    expect(closed.status).toBe('closed');
+    expect(existsSync(join(f.dir, 'disposed.json'))).toBe(true);
+  } finally {
+    offline?.transport.mockRestore();
+    if (hostChild && hostChild.exitCode === null) {
+      try { process.kill(-hostChild.pid!, 'SIGKILL'); } catch { hostChild.kill('SIGKILL'); }
+    }
+    if (hostStderr) console.error(hostStderr);
+  }
+}, 60_000);
 
 type SeamHarness = 'claude' | 'codex' | 'pi';
 type ScriptedTurn = NonNullable<Parameters<typeof import('@botiverse/oar/testing').scriptedRuntime>[0]>['turn'];
@@ -215,25 +338,29 @@ darwinTest('author models are unknown while one author turn is running', async (
   expect(readSessionArtifact<OarObservationSnapshot>(join(author.dir, oarObservationFile(2))).actual_model).toBe('gpt-6.1-sol');
 }, 90_000);
 
-for (const harness of ['codex', 'pi'] as const) darwinTest(`an unreachable magpie refuses the ${harness} round before any launch, with no native credential`, async () => {
+darwinTest('an unreachable magpie refuses a pi round before any launch, while native codex proceeds without magpie', async () => {
   const f = packetRoundFixture();
-  const native = join(f.options.endpoint.home, harness === 'codex' ? '.codex' : '.pi/agent');
+  const native = join(f.options.endpoint.home, '.pi/agent');
   mkdirSync(native, { recursive: true }); writeFileSync(join(native, 'auth.json'), '{"fixture":"sk-PROBE-LITERAL"}');
   const refusal = 'review_magpie_unreachable: http://127.0.0.1:3425/v1 does not answer; start magpie, then repeat the round';
-  await expect(runReviewRound({ ...f.options, harness }, { ...f.effects, piExecutable: () => '/usr/bin/true',
+  await expect(runReviewRound({ ...f.options, harness: 'pi' }, { ...f.effects, piExecutable: () => '/usr/bin/true',
     assertMagpieReachable: async () => { throw new Error(refusal); } })).rejects.toThrow(refusal);
   expect(f.calls).not.toContain('start');
   expect(existsSync(join(f.dir, 'launch-deadline.json'))).toBe(false);
   const { output } = readSessionArtifact<{ output: string }>(join(f.dir, 'host.json'));
-  if (harness === 'codex') {
-    expect(readdirSync(join(output, '.codex-home'))).toEqual(['config.toml']);
-    expect(readFileSync(join(output, '.codex-home/config.toml'), 'utf8')).toBe(MAGPIE_CODEX_CONFIG);
-  } else expectGeneratedPiDirectory(join(output, '.pi-agent'));
+  expectGeneratedPiDirectory(join(output, '.pi-agent'));
   expectNoStoredPiProbe(output);
+
+  const fCodex = packetRoundFixture();
+  await expect(runReviewRound({ ...fCodex.options, harness: 'codex' }, { ...fCodex.effects,
+    assertMagpieReachable: async () => { throw new Error(refusal); } })).rejects.toThrow('fixture_start_failure');
+  expect(fCodex.calls).toContain('start');
+  const codexHost = readSessionArtifact<{ output: string }>(join(fCodex.dir, 'host.json'));
+  expect(existsSync(join(codexHost.output, '.codex-home'))).toBe(false);
 }, 60_000);
 
 // The profile comes from runReviewRound, so each case proves the path that its reviewer uses.
-for (const harness of ['codex', 'claude', 'pi'] as const) darwinTest(`zero-model probe through the ${harness} launcher: loopback is denied against live listeners and only the magpie port connects for codex and pi`, async () => {
+for (const harness of ['codex', 'claude', 'pi'] as const) darwinTest(`zero-model probe through the ${harness} launcher: loopback is denied against live listeners and only the magpie port connects for pi`, async () => {
   const f = packetRoundFixture();
   const listen = (hostname: string, port = 0) => Bun.listen({ hostname, port, socket: { data() {} } });
   const v4 = listen('127.0.0.1'), v6 = listen('::1'), other = listen('127.0.0.1');
@@ -242,7 +369,7 @@ for (const harness of ['codex', 'claude', 'pi'] as const) darwinTest(`zero-model
   try { magpie = listen('127.0.0.1', 3425); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error; }
   try {
     const expected = { [`::1 ${v6.port}`]: 'denied', [`127.0.0.1 ${v4.port}`]: 'denied', [`::ffff:127.0.0.1 ${v4.port}`]: 'denied',
-      [`127.0.0.1 ${other.port}`]: 'denied', '127.0.0.1 3425': harness === 'claude' ? 'denied' : 'allowed' };
+      [`127.0.0.1 ${other.port}`]: 'denied', '127.0.0.1 3425': harness === 'pi' ? 'allowed' : 'denied' };
     for (const target of Object.keys(expected)) expect(spawnSync('/usr/bin/nc', ['-z', '-G', '2', ...target.split(' ')]).status, target).toBe(0);
     const vendor = join(f.home, `fake-${harness}`);
     writeFileSync(vendor, `#!/bin/sh\n${Object.keys(expected).map(target => `if /usr/bin/nc -z -G 2 ${target} >/dev/null 2>&1; then echo '${target} allowed'; else echo '${target} denied'; fi`).join('\n')}\n`);
@@ -256,7 +383,7 @@ for (const harness of ['codex', 'claude', 'pi'] as const) darwinTest(`zero-model
 }, 90_000);
 
 // Mandatory B first proof. Dummy Node processes only; no OAR/vendor Session.
-darwinTest('OAR isolation: Seatbelt denies paired host and descendant writes with output-only allowance', async () => {
+for (const nativeCodex of [false, true]) darwinTest(`OAR isolation: Seatbelt confines host and descendant writes (${nativeCodex ? 'native Codex' : 'output only'})`, async () => {
   const { mkdirSync, writeFileSync, symlinkSync } = await import('node:fs');
   const { spawnSync } = await import('node:child_process');
   const { reviewIsolationPolicy, reviewHostTemporaryDirectory } = await import('../src/effects/review/review-isolation');
@@ -268,15 +395,21 @@ darwinTest('OAR isolation: Seatbelt denies paired host and descendant writes wit
   symlinkSync(protectedPaths[0]!, join(output, 'escape-link'));
   const forbidden = ['CLAUDE.md','AGENTS.md','settings.local.json','auth.json','.credentials.json','config.toml','agents/definition.md','skills/definition.md','rules/definition.md','plugins/definition.json','hooks/handler.sh'].map(path => join(output, path));
   for (const path of forbidden) { const { dirname } = await import('node:path'); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, 'KEEP'); }
-  const nativeHome = join(root, 'native-home'); mkdirSync(join(nativeHome, '.codex', 'tmp'), { recursive: true }); mkdirSync(join(nativeHome, '.codex', 'thread-writer-locks'));
+  const nativeHome = join(root, 'native-home', '.codex');
   const isolated = join(output, '.codex-home'); mkdirSync(isolated, { mode: 0o700 });
-  const allowedNative = [join(isolated,'state_5.sqlite'),join(isolated,'cache.txt')];
-  const deniedNative = ['state_5.sqlite','state_5.sqlite-wal','state_5.sqlite-shm','logs_2.sqlite','logs_2.sqlite-wal','logs_2.sqlite-shm','goals_1.sqlite','memories_1.sqlite','queue_1.sqlite','installation_id','tmp/state','thread-writer-locks/lock','config.toml','auth.json','AGENTS.md','rules/rule.md','skills/skill.md','other-state.json'].map(path => join(nativeHome, '.codex', path));
+  const nativeState = ['state_5.sqlite', 'state_5.sqlite-wal', 'state_5.sqlite-shm', 'state_5.sqlite-journal',
+    'logs_2.sqlite', 'goals_1.sqlite', 'memories_1.sqlite', 'queue_1.sqlite', 'thread_history_1.sqlite', 'thread-writer-locks/.coordination.lock',
+    'installation_id', 'models_cache.json', 'tmp/arg0-macos/alias', 'sessions/rollout.jsonl', '.tmp/staged.json'];
+  const allowedNative = [join(isolated, 'state_5.sqlite'), join(isolated, 'cache.txt'),
+    ...(nativeCodex ? nativeState.map(path => join(nativeHome, path)) : [])];
+  const deniedNative = [...(nativeCodex ? [] : nativeState), 'tmp/state', 'config.toml', 'auth.json', 'auth.lock', '.tmp/plugins/manifest.json', 'shell_snapshots/snapshot.sh',
+    'state_5.sqlite.bak', 'thread-writer-locks-other/lock', 'thread-writer-locks/auth.json', 'AGENTS.md', 'rules/rule.md',
+    'skills/skill.md', 'other-state.json'].map(path => join(nativeHome, path));
   const isolatedDenied = [join(isolated,'auth.json'),join(isolated,'config.toml')];
   for (const path of [...allowedNative, ...deniedNative, ...isolatedDenied]) { const { dirname } = await import('node:path'); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, 'KEEP'); }
   const targets = [...protectedPaths, join(output, 'escape-link'), join(output, '../subject/protected.txt'), ...forbidden, ...deniedNative, ...isolatedDenied];
-  const policy = reviewIsolationPolicy({ subject, primary, ownerRecord: owner, journal, gitCommonDir: git, output });
-  expect(policy).not.toContain(nativeHome);
+  const policy = reviewIsolationPolicy({ subject, primary, ownerRecord: owner, journal, gitCommonDir: git, output,
+    ...(nativeCodex ? { nativeCodexHome: nativeHome } : {}) });
   const profile = join(root, 'profile.sb'); writeFileSync(profile, policy);
   const worker = join(root, 'worker.cjs');
   writeFileSync(worker, `
@@ -613,8 +746,9 @@ darwinTest('OAR native child cannot forge owner control evidence or signal/conne
   const { pathToFileURL } = await import('node:url');
   const { reviewIsolationPolicy, prepareReviewLauncher } = await import('../src/effects/review/review-isolation');
   const root = tmpWorkspace('oar-native-owner-evidence'); roots.push(root);
-  const owner = join(root, 'owner'), output = join(root, 'output'); mkdirSync(owner); mkdirSync(output);
-  const paths = { subject: owner, primary: owner, ownerRecord: owner, journal: owner, gitCommonDir: owner, output };
+  const owner = join(root, 'owner'), output = join(root, 'output'), nativeCodexHome = join(root, 'native-codex');
+  for (const directory of [owner, output, nativeCodexHome]) mkdirSync(directory);
+  const paths = { subject: owner, primary: owner, ownerRecord: owner, journal: owner, gitCommonDir: owner, output, nativeCodexHome };
   const policyFile = join(owner, 'profile.sb'); writeFileSync(policyFile, reviewIsolationPolicy(paths), { mode: 0o600 });
   const node = resolveNode24();
   const fixture = join(root, 'fixture-codex.cjs');

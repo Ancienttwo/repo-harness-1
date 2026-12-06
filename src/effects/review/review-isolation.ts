@@ -3,12 +3,38 @@ import { spawnSync } from 'node:child_process';
 import { isAbsolute, relative, sep, join } from 'node:path';
 import type { PiModelIdentity } from '../pi-host-probe';
 import { shellQuote } from '../../core/shell-quote';
-import type { ReviewIsolationAdmission, ReviewIsolationPaths } from '../../core/review/runner-port';
+import type { HostRoundObservation, ReviewIsolationAdmission, ReviewIsolationPaths } from '../../core/review/runner-port';
+import { HOST_NATIVE_CODEX_REFRESH_REQUIRED, NATIVE_CODEX_REFRESH_REQUIRED } from '../../core/review/runner-port';
+import { readSessionArtifact } from '../terminal/task-session-io';
 import { MAGPIE_ACTOR_HEADER, MAGPIE_BASE_URL, MAGPIE_CODEX_WIRE_API, MAGPIE_PI_API, MAGPIE_PLACEHOLDER_KEY, MAGPIE_PORT,
   MAGPIE_PROVIDER, MAGPIE_REVIEW_EFFORT, MAGPIE_REVIEW_MODEL } from './magpie-endpoint';
 
 /** `model` is the `provider/model` reference that the review passes to pi as `--model`. */
 export interface PiAgentDirectory { readonly directory: string; readonly model: string }
+
+/** Control directory of one generic review campaign in the primary checkout. */
+export function reviewControlDirectory(primaryRoot: string, task: string): string {
+  return join(primaryRoot, '.ai/harness/runs/generic-review', task);
+}
+
+/** True when the trusted host recorded a terminal native Codex refresh refusal for this exact round request. */
+export function isNativeCodexRefreshRefusedRound(controlDirectory: string, round: number, requestId: string | undefined): boolean {
+  if (!requestId) return false;
+  const path = join(controlDirectory, `observed-${round}.json`);
+  if (!existsSync(path)) return false;
+  const observed = readSessionArtifact<HostRoundObservation>(path);
+  return observed.request_id === requestId
+    && observed.kind === HOST_NATIVE_CODEX_REFRESH_REQUIRED
+    && observed.outcome === 'failed';
+}
+
+/** Surface only the fixed refusal from the trusted host's control directory. */
+export function assertNoNativeCodexRefreshRefusal(controlDirectory: string): void {
+  const path = join(controlDirectory, 'error.json');
+  if (existsSync(path) && readSessionArtifact<{ error: string }>(path).error === `Error: ${NATIVE_CODEX_REFRESH_REQUIRED}`) {
+    throw new Error(NATIVE_CODEX_REFRESH_REQUIRED);
+  }
+}
 
 /**
  * The magpie model id and effort of one review. Round 1 pins it in the review session, and each
@@ -130,6 +156,10 @@ function ownedOutput(output: string): string {
  */
 export type CleanupReviewIsolationPaths = ReviewIsolationPaths & { readonly cleanup?: { readonly readDenied: readonly string[] } };
 
+// Native Codex can write named SQLite files and sidecars, its installation ID and model cache,
+// and the directories for writer locks, PATH aliases, sessions and staging.
+const CODEX_REVIEW_DATABASES = ['state_5', 'logs_1', 'logs_2', 'goals_1', 'memories_1', 'queue_1', 'thread_history_1'] as const;
+
 /** Seatbelt owns enforcement. This emits OS policy, never vendor CLI arguments. */
 export function reviewIsolationPolicy(paths: CleanupReviewIsolationPaths, platform = process.platform): string {
   if (!isAbsolute(paths.output) || lstatSync(paths.output).isSymbolicLink() || !lstatSync(paths.output).isDirectory()) {
@@ -156,6 +186,22 @@ export function reviewIsolationPolicy(paths: CleanupReviewIsolationPaths, platfo
   }
   // Seatbelt matches resolved paths, so a link would leave its target readable.
   if (readDenied.some(path => realpathSync(path) !== path)) throw new Error('OAR_REVIEW_PROTECTED_PATH_UNSAFE');
+  let codexStatePolicy = '';
+  const codexHome = paths.nativeCodexHome;
+  if (codexHome !== undefined) {
+    if (!isAbsolute(codexHome) || realpathSync(codexHome) !== codexHome || !lstatSync(codexHome).isDirectory()
+      || [output, paths.subject, ...protectedEntries].some(path => {
+        const canonical = realpathSync(path);
+        return inside(canonical, codexHome) || inside(codexHome, canonical);
+      })) throw new Error('OAR_REVIEW_CODEX_HOME_UNSAFE');
+    const databases = CODEX_REVIEW_DATABASES.flatMap(name => ['', '-shm', '-wal', '-journal']
+      .map(suffix => `(literal ${JSON.stringify(join(codexHome, `${name}.sqlite${suffix}`))})`));
+    const files = ['installation_id', 'models_cache.json']
+      .map(name => `(literal ${JSON.stringify(join(codexHome, name))})`);
+    const directories = ['thread-writer-locks', 'tmp/arg0-macos', 'sessions', '.tmp']
+      .map(name => `(subpath ${JSON.stringify(join(codexHome, name))})`);
+    codexStatePolicy = `(allow file-write* ${[...databases, ...files, ...directories].join(' ')})\n`;
+  }
   // Every review agent is denied the operator console routes (#1770, M82).
   // Seatbelt "localhost" also matches this host's own addresses. A tcp "localhost"
   // rule lets ::ffff:127.0.0.1 through, so IPv6 TCP is denied whole; remote IPv4 stays open.
@@ -164,15 +210,13 @@ export function reviewIsolationPolicy(paths: CleanupReviewIsolationPaths, platfo
   const modelPortPolicy = paths.magpie ? `(allow network-outbound (remote tcp4 "localhost:${MAGPIE_PORT}"))\n` : '';
   const readPolicy = readDenied.map(path => `(deny file-read* (subpath ${JSON.stringify(path)}))\n`).join('');
   if (platform !== 'darwin') throw new Error('OAR_REVIEW_ISOLATION_UNSUPPORTED_PLATFORM');
-  // Output alone is writable; every real CODEX_HOME state grant is retired.
-  // Definitions, trust, settings/hooks and credentials stay denied even inside
-  // an otherwise writable tree. Nothing in HOME or a native config root opens.
+  // Keep the credential and configuration denies after the native state grant.
   const forbiddenFiles = '/(CLAUDE\\.md|AGENTS\\.md|settings[^/]*\\.json|\\.claude\\.json|config\\.toml|auth\\.json|\\.?credentials\\.json|secrets\\.json|token\\.json)$';
   const forbiddenDirectories = '/(\\.?hooks|\\.?agents|\\.?skills|\\.?rules|\\.?plugins)(/|$)';
   const exceptions = `(require-not (subpath ${JSON.stringify(output)}))`;
   // macOS resolves DNS through this system socket. Other local services remain denied.
   const unixSockets = '(require-all (remote unix-socket) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))))';
-  return `(version 1)\n(allow default)\n(deny file-write* (require-all ${exceptions} (require-not (literal "/dev/null"))))\n(deny file-write* (regex #"${forbiddenFiles}"))\n(deny file-write* (regex #"${forbiddenDirectories}"))\n(deny signal)\n(deny network-outbound ${unixSockets})\n${piPolicy}${networkPolicy}${modelPortPolicy}${readPolicy}`;
+  return `(version 1)\n(allow default)\n(deny file-write* (require-all ${exceptions} (require-not (literal "/dev/null"))))\n${codexStatePolicy}(deny file-write* (regex #"${forbiddenFiles}"))\n(deny file-write* (regex #"${forbiddenDirectories}"))\n(deny signal)\n(deny network-outbound ${unixSockets})\n${piPolicy}${networkPolicy}${modelPortPolicy}${readPolicy}`;
 
 }
 

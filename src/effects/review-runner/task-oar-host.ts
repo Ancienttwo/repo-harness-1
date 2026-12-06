@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parseWindowsFiletime, processIdentity, readSessionArtifact, readSessionProcessIdentity, writeSessionArtifact } from '../terminal/task-session-io';
-import { HOST_DEADLINE_STOP, REVIEW_HOST_LAUNCH_FILE, type HostRoundObservation, type ProcessProof, type ReviewHostLaunch, type ReviewHostSpec, type ReviewIsolationAdmission, type TaskRequest } from '../../core/review/runner-port';
+import { HOST_DEADLINE_STOP, HOST_NATIVE_CODEX_REFRESH_REQUIRED, NATIVE_CODEX_REFRESH_REQUIRED, REVIEW_HOST_LAUNCH_FILE, type HostRoundObservation, type ProcessProof, type ReviewHostLaunch, type ReviewHostSpec, type ReviewIsolationAdmission, type TaskRequest } from '../../core/review/runner-port';
 import { dirname } from 'node:path';
 import { reviewHostTemporaryDirectory, reviewIsolationPolicy, prepareReviewLauncher, assertReviewIsolation } from '../review/review-isolation';
 import { promptWithOarObservation, oarActualModel, oarObservationFile, type OarObservationSink } from '../terminal/task-runtime-observation';
@@ -32,6 +32,32 @@ export function reviewRuntime(kind: string, command?: string) {
     return createRuntimeRegistry([piReviewRuntime(command)]).require(kind);
   }
   return createRuntimeRegistry([codexRuntime, claudeRuntime]).require(kind);
+}
+
+/** Match Codex's refresh errors and filesystem refusals in OAR's reported reason. */
+export function nativeCodexRefreshFailure(reason: string): boolean {
+  const refresh = /\b(?:token_expired|refresh_token_(?:expired|reused|invalidated|revoked)|(?:access|refresh) token (?:(?:has|is) )?expired|token refresh failed|your access token could not be refreshed|failed to refresh (?:the |an? )?(?:(?:access|refresh) )?token)\b|\bworkspace routing discovery unauthorized \(401\)/iu;
+  // Codex 0.174.0 persist_tokens opens auth.lock via OpenOptions::open without a path wrapper;
+  // client.rs surfaces RefreshTokenError::Transient(io_err) as transparent CodexErr::Io.
+  const pathlessLockDenied = /^(?:(?:failed|Error):\s*)?(?:Operation not permitted \(os error 1\)|Permission denied \(os error 13\))$/u;
+  const denied = /\b(?:operation not permitted|permission denied|EACCES|EPERM|read-only file system)\b/iu;
+  const write = /\b(?:writ(?:e|ing)|sav(?:e|ing)|persist(?:ing)?|replac(?:e|ing)|renam(?:e|ing)|stor(?:e|ing)|creat(?:e|ing))\b/iu;
+  return refresh.test(reason)
+    || pathlessLockDenied.test(reason.trim())
+    || reason.split('\n').some(line => {
+      const authWrite = /\bauth\.json\b/iu.test(line) && write.test(line);
+      return (authWrite || /\bauth(?:\.json)?\.lock\b/iu.test(line)) && denied.test(line);
+    });
+}
+
+function isNativeCodexRefresh(spec: ReviewHostSpec, reason: string): boolean {
+  return spec.kind === 'codex' && spec.isolation?.paths.nativeCodexHome !== undefined && nativeCodexRefreshFailure(reason);
+}
+
+function assertNativeCodexRefresh(spec: ReviewHostSpec, reason: string): void {
+  if (isNativeCodexRefresh(spec, reason)) {
+    throw new Error(NATIVE_CODEX_REFRESH_REQUIRED);
+  }
 }
 
 /** Domain lifecycle over OAR's public API; no vendor argv or native-output parser. */
@@ -270,7 +296,10 @@ export async function runHostFileRequest(host: OarReviewHost, spec: ReviewHostSp
     }, {});
   // OAR arms its own limits only after the prompt ack, and the native child can call the model
   // before that ack, so the deadline stops the native process tree itself.
-  const run = await untilDeadline(round.deadline, turn);
+  const run = await untilDeadline(round.deadline, turn).catch(error => {
+    assertNativeCodexRefresh(spec, String(error));
+    throw error;
+  });
   if (run === HOST_DEADLINE_STOP) {
     // The stopped turn's outcome is not the round observation.
     await host.stopAtDeadline(round.deadline, turn);
@@ -278,7 +307,21 @@ export async function runHostFileRequest(host: OarReviewHost, spec: ReviewHostSp
     writeSessionArtifact(join(spec.controlDirectory, `observed-${request.round}.json`), stopped);
     return stopped;
   }
-  if (run.kind !== 'rejected' && run.kind !== 'handled' && run.outcome.kind === 'failed' && run.outcome.failure === 'auth') throw new Error('OAR_REVIEW_AUTH_STOP');
+  if (run.kind === 'rejected' && isNativeCodexRefresh(spec, run.reason)) {
+    if (run.code === 'runtime_exited' || run.code === 'disposed') throw new Error(NATIVE_CODEX_REFRESH_REQUIRED);
+    const refused: HostRoundObservation = { request_id: request.request_id, kind: HOST_NATIVE_CODEX_REFRESH_REQUIRED, outcome: 'failed', actual_model: null };
+    writeSessionArtifact(join(spec.controlDirectory, `observed-${request.round}.json`), refused);
+    return refused;
+  }
+  if (run.kind === 'ended' && run.outcome.kind === 'failed') {
+    if (isNativeCodexRefresh(spec, run.outcome.reason)) {
+      if (run.outcome.failure === 'runtime_exited') throw new Error(NATIVE_CODEX_REFRESH_REQUIRED);
+      const refused: HostRoundObservation = { request_id: request.request_id, kind: HOST_NATIVE_CODEX_REFRESH_REQUIRED, outcome: 'failed', actual_model: null };
+      writeSessionArtifact(join(spec.controlDirectory, `observed-${request.round}.json`), refused);
+      return refused;
+    }
+    if (run.outcome.failure === 'auth') throw new Error('OAR_REVIEW_AUTH_STOP');
+  }
   // Rejected and handled inputs have no turn outcome.
   const observation = { request_id: request.request_id, kind: run.kind,
     outcome: run.kind !== 'rejected' && run.kind !== 'handled' ? run.outcome.kind : null, actual_model: host.model(spec.kind) };
@@ -313,6 +356,7 @@ export async function serveHostFileRequests(host: OarReviewHost, spec: ReviewHos
       const observation = await runHostFileRequest(host, spec, readSessionArtifact<TaskRequest>(path));
       status('idle');
       if (closing()) return;
+      if (observation.kind === HOST_NATIVE_CODEX_REFRESH_REQUIRED) { round++; continue; }
       if (observation.kind !== 'ended' || observation.outcome !== 'completed') throw new Error('OAR_REVIEW_TURN_FAILED');
       round++;
     }
@@ -336,9 +380,11 @@ export function assertHostLaunchAdmitted(spec: ReviewHostSpec, claimed: boolean)
 
 export async function openReviewHost(spec: ReviewHostSpec, print: (event: unknown) => void): Promise<OarReviewHost> {
   assertOarHostNode();
+  const nativeCodexHome = spec.isolation.paths.nativeCodexHome;
   if (spec.controlDirectory !== spec.isolation.paths.journal || spec.output !== spec.isolation.paths.output
     || readFileSync(spec.isolation.policyFile, 'utf8') !== reviewIsolationPolicy(spec.isolation.paths)
     || spec.installation.via !== 'executable' || spec.installation.command !== spec.launcher
+    || (nativeCodexHome !== undefined) !== (spec.kind === 'codex' && !spec.isolation.paths.magpie)
     || (spec.kind === 'pi' && (!spec.isolation.paths.piAgentDirectory
       || spec.options.env?.PI_CODING_AGENT_DIR !== spec.isolation.paths.piAgentDirectory
       || spec.options.env?.OAR_PI_AGENT_DIR !== spec.isolation.paths.piAgentDirectory))
@@ -359,7 +405,13 @@ export async function openReviewHost(spec: ReviewHostSpec, print: (event: unknow
   // From here a native reviewer child can exist until disposal. Cleanup of an
   // unbound host that exits without disposed.json must stay pending.
   writeSessionArtifact(join(spec.controlDirectory, 'session-opening.json'), { pid: process.pid });
-  return new OarReviewHost(await openNativeSession(reviewRuntime(spec.kind, spec.launcher), spec.installation, spec.options, deadline), print);
+  const options = nativeCodexHome === undefined ? spec.options
+    : { ...spec.options, env: { ...spec.options.env, CODEX_HOME: nativeCodexHome } };
+  const session = await openNativeSession(reviewRuntime(spec.kind, spec.launcher), spec.installation, options, deadline).catch(error => {
+    assertNativeCodexRefresh(spec, String(error));
+    throw error;
+  });
+  return new OarReviewHost(session, print);
 }
 
 /**
@@ -400,7 +452,12 @@ async function main(): Promise<void> {
     writeSessionArtifact(join(spec.controlDirectory, 'host-claim.json'), { pid: process.pid, identity: processIdentity(process.pid) });
     // OAR launches the reviewer through the proved child Seatbelt executable.
     delete process.env.OAR_CODEX_SANDBOX;
-    host = await openReviewHost(spec, view => console.log(JSON.stringify({ oar: view })));
+    host = await openReviewHost(spec, view => console.log(JSON.stringify({ oar: view }))).catch(error => {
+      if (error instanceof Error && error.message === NATIVE_CODEX_REFRESH_REQUIRED) {
+        writeSessionArtifact(join(spec.controlDirectory, 'error.json'), { error: String(error) });
+      }
+      throw error;
+    });
   }
   const readyFile = spec.mode === 'scripted' ? spec.readyFile : join(spec.controlDirectory, 'ready.json');
   const closeRequest = spec.mode === 'scripted' ? spec.closeRequest : join(spec.controlDirectory, 'close.request');
