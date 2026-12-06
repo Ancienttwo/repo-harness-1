@@ -694,6 +694,103 @@ test('a whole-path write checks every destination before it writes any: a refusa
   expect(ran).toBe(false);
 });
 
+function withStaleDevice(identity: string): string {
+  return identity.replace(/^\d+:/u, (device) => `${BigInt(device.slice(0, -1)) + 1n}:`);
+}
+
+function onPlatform<T>(value: NodeJS.Platform, run: () => T): T {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value });
+  try { return run(); } finally { Object.defineProperty(process, 'platform', platform); }
+}
+
+test.each(['darwin', 'linux'] as const)('write admission for a recorded skill after a device number change on %s', (platform) => {
+  const f = fixture();
+  const paths = hostConfigPaths({ HOME: f.home });
+  const path = join(f.home, '.claude', 'skills', 'herdr');
+  const source = mkdtempSync(join(f.home, 'src-'));
+  writeFileSync(join(source, 'SKILL.md'), 'herdr manual\n');
+  const gate = f.gate();
+  const write = { path, owner: 'core', entry: { type: 'directory' as const, source } };
+  gate.writePaths([write]);
+  const live = observeEntryIdentity(path)!;
+  const ledger = f.ledger();
+  const before = ledger.paths[path];
+  ledger.paths[path] = { ...before, identity: withStaleDevice(live) };
+  const snapshot = Buffer.from(JSON.stringify(ledger));
+  writeFileSync(paths.ledger, snapshot);
+
+  onPlatform(platform, () => {
+    expect(gate.revertPaths([path])).toEqual([{ path, action: 'kept_edited', code: 'host_config_entry_replaced' }]);
+    if (platform === 'darwin') {
+      const transaction = mkdtempSync(join(f.home, 'tx-'));
+      expect(gate.planPaths([write]).refusals).toEqual([]);
+      gate.writePaths([write], { transaction });
+      expect(f.ledger().paths[path]).toEqual(before);
+      expect(observeEntryIdentity(path)).toBe(live);
+      expect(rollbackHostConfigTransaction(paths, snapshot, transaction).unresolved).toEqual([]);
+    } else {
+      expect(gate.planPaths([write]).refusals).toHaveLength(1);
+      expect(() => gate.writePaths([write])).toThrow(expect.objectContaining({ code: 'host_config_replacement_refused' }));
+    }
+  });
+
+  expect(f.ledger().paths[path]).toEqual(ledger.paths[path]);
+  expect(observeEntryIdentity(path)).toBe(live);
+});
+
+test.each(['unchanged', 'replaced during staging'] as const)('a recorded file with a stale device number is %s on Darwin', (outcome) => {
+  const f = fixture();
+  const path = join(f.home, '.claude', 'rules', 'owned.md');
+  const write = { path, owner: 'core', entry: { type: 'file' as const, bytes: Buffer.from('rh\n') } };
+  const gate = f.gate();
+  gate.writePaths([write]);
+  const ledger = f.ledger();
+  const before = ledger.paths[path];
+  ledger.paths[path] = { ...before, identity: withStaleDevice(before.identity) };
+  writeFileSync(join(f.root, 'ledger.json'), JSON.stringify(ledger));
+
+  onPlatform('darwin', () => {
+    if (outcome === 'unchanged') {
+      expect(gate.writePaths([write])).toEqual([]);
+      expect(f.ledger().paths[path]).toEqual(before);
+      expect(observeEntryIdentity(path)).toBe(before.identity);
+    } else {
+      let replacementIdentity: string | null = null;
+      expect(() => gate.writePaths([write], { stage: () => {
+        renameSync(path, path + '.parked');
+        writeFileSync(path, write.entry.bytes);
+        replacementIdentity = observeEntryIdentity(path);
+        return path + '.stage';
+      } })).toThrow(expect.objectContaining({ code: 'host_config_target_changed' }));
+      expect(observeEntryIdentity(path)).toBe(replacementIdentity);
+      expect(f.ledger().paths[path]).toEqual(ledger.paths[path]);
+    }
+  });
+});
+
+test('a delegated Darwin refresh rolls back the record without rewriting an unchanged file', () => {
+  const f = fixture();
+  const paths = hostConfigPaths({ HOME: f.home });
+  const path = join(f.home, '.claude', 'rules', 'owned.md');
+  const gate = f.gate();
+  gate.writePaths([{ path, owner: 'core', entry: { type: 'file', bytes: Buffer.from('rh\n') } }]);
+  const ledger = f.ledger();
+  const before = ledger.paths[path];
+  ledger.paths[path] = { ...before, identity: withStaleDevice(before.identity) };
+  const snapshot = Buffer.from(JSON.stringify(ledger));
+  writeFileSync(paths.ledger, snapshot);
+  const transaction = mkdtempSync(join(f.home, 'tx-'));
+
+  onPlatform('darwin', () => {
+    gate.delegate([{ path, owner: 'core' }], () => {}, { transaction });
+    expect(f.ledger().paths[path]).toEqual(before);
+    expect(rollbackHostConfigTransaction(paths, snapshot, transaction).unresolved).toEqual([]);
+  });
+  expect(f.ledger().paths[path]).toEqual(ledger.paths[path]);
+  expect(observeEntryIdentity(path)).toBe(before.identity);
+});
+
 test('a whole path is rh\'s only while it is the entry that rh wrote: a same-bytes copy and a re-made directory are the user\'s', () => {
   const f = fixture();
   const claude = join(f.home, '.claude');
@@ -718,6 +815,9 @@ test('a whole path is rh\'s only while it is the entry that rh wrote: a same-byt
   expect({ kind: f.ledger().paths[english].kind, vault: f.vault(f.ledger().paths[english].backup) }).toEqual({ kind: 'replaced', vault: 'rh\n' });
 
   // A copied skill directory with rh's tree is kept; the user moves it aside.
+  const ledger = f.ledger();
+  ledger.paths[skill].identity = withStaleDevice(ledger.paths[skill].identity);
+  writeFileSync(join(f.root, 'ledger.json'), JSON.stringify(ledger));
   renameSync(skill, `${skill}.moved`);
   mkdirSync(skill);
   writeFileSync(join(skill, 'SKILL.md'), 'v1\n');
@@ -1598,18 +1698,22 @@ test.skipIf(process.platform === 'win32')('Antigravity agentsDir enforces root-s
   expect(lstatSync(agentDir).isDirectory()).toBe(true);
   expect(lstatSync(agentsDir).isDirectory()).toBe(true);
 
-  // Clean revert of an untouched file removes agent.md, agentDir, and rh-created empty agentsDir when identities match, preserving ~/.gemini/config.
+  // Clean revert removes the file and its empty parent, and preserves the outer directory with a stale device number.
   rmSync(agentsDir, { recursive: true, force: true });
   writeFileSync(join(f.root, 'ledger.json'), JSON.stringify({ ...f.ledger(), paths: {}, directories: [], directory_identities: undefined }));
   expect(f.gate().writePaths([{ path: agentFile, owner: 'core', entry: { type: 'file', bytes: agentBytes, mode: 0o600 } }])).toEqual([agentFile]);
-  expect(f.gate().revertPaths([agentFile]).map((entry) => entry.action)).toEqual(['removed']);
+  const stale = f.ledger();
+  stale.directory_identities[agentsDir] = withStaleDevice(stale.directory_identities[agentsDir]);
+  writeFileSync(join(f.root, 'ledger.json'), JSON.stringify(stale));
+  expect(onPlatform('darwin', () => f.gate().revertPaths([agentFile])).map((entry) => entry.action)).toEqual(['removed']);
   expect(existsSync(agentFile)).toBe(false);
   expect(existsSync(agentDir)).toBe(false);
-  expect(existsSync(agentsDir)).toBe(false);
+  expect(lstatSync(agentsDir).isDirectory()).toBe(true);
   expect(f.ledger().directory_identities).toBeUndefined();
   expect(lstatSync(configDir).isDirectory()).toBe(true);
 
   // Replacing an rh-created agentsDir with a new empty directory (different identity) keeps the replacement on revert.
+  rmSync(agentsDir, { recursive: true });
   expect(f.gate().writePaths([{ path: agentFile, owner: 'core', entry: { type: 'file', bytes: agentBytes, mode: 0o600 } }])).toEqual([agentFile]);
   const origAgentsId = observeEntryIdentity(agentsDir);
   expect(f.ledger().directory_identities?.[agentsDir]).toBe(origAgentsId);
