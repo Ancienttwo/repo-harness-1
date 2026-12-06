@@ -132,5 +132,5 @@ function importLimitRemedy(importNodeLimit: number | undefined): string {
 
 function incompleteCoverageRemedy(coverage: RefactorScanCoverage): string {
   const reasons = coverage.reasonCodes.length > 0 ? ` (${coverage.reasonCodes.join(', ')})` : '';
-  return `code facts import coverage is ${coverage.imports}${reasons}; run \`rh arch index seed --json\` and scan again`;
+  return `code facts import coverage is ${coverage.imports}${reasons}; on a primary checkout run \`rh arch index seed --json\` (or \`bunx archctx sync\`), or in a linked worktree ensure the primary checkout has seeded a base index first before running \`rh arch index seed --json\` (or run \`bunx archctx sync\` directly in the checkout when linked seeding is unsupported, such as on Windows, or when refreshing an existing index), then scan again`;
 }

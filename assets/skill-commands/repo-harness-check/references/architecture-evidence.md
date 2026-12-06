@@ -102,7 +102,7 @@ coverage) and `rh arch refactor show <id> --json`.
 | --- | --- |
 | `recommended` | Show the findings and their evidence to the user, or schedule a bounded refactor task in the normal plan and pull request flow. |
 | `no_action` | Schedule nothing. |
-| `proof_required` | Read `coverage` and the message. Missing code facts: run `rh arch index seed --json`. `code-facts-import-limit`: run again with a larger `--import-node-limit <n>` and pass the same value to `decide`, `verify` and `resolve`. |
+| `proof_required` | Read `coverage` and the message. Missing or stale code facts: on a primary checkout run `rh arch index seed --json` (or `bunx archctx sync`); in a linked worktree ensure the primary checkout has seeded a base index first before running `rh arch index seed --json`, or run `bunx archctx sync` directly in the checkout when linked seeding is unsupported (such as on Windows) or when refreshing an existing index. `code-facts-import-limit`: run again with a larger `--import-node-limit <n>` and pass the same value to `decide`, `verify` and `resolve`. |
 | `unavailable` | Read `code`, `action` and `message`. A missing model or provider means schedule nothing. A code with an `action` has a fix: do it first. |
 
 Record only a decision that the user made:

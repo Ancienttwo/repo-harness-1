@@ -34,8 +34,12 @@ The `cloud` profile installs `core` plus the fixed plugins `architecture` and
   `"cloud"`) whose `plugin` is `"core"`, `"architecture"`, or `"product"`, plus
   GitHub REST CLI calls (`gh api` REST endpoints, `gh issue create|edit|comment`,
   `gh pr create|edit|comment`). Use `rg`, `ast-grep`, and host LSP tools for
-  code search, and run `rh arch index seed --json` when an ArchContext command
-  needs code facts. Worktrees created
+  code search. When an ArchContext command needs code facts, run
+  `rh arch index seed --json` (or `bunx archctx sync`) on a primary checkout;
+  in a linked worktree, ensure the primary checkout has seeded a base index
+  first before running `rh arch index seed --json`, or run `bunx archctx sync`
+  directly in the checkout when linked seeding is unsupported (such as on
+  Windows) or when refreshing an existing index. Worktrees created
   in the container are ephemeral and disappear when the container exits.
 - **Fail closed with `remote_only`:** commands with `environment: "local"` fail
   with exit code 1 and `remote_only` in the root `preAction` gate before any
