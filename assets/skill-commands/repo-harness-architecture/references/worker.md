@@ -5,7 +5,7 @@ Worker reference. Use only within the assigned architecture scope.
 ## Protocol
 
 1. Confirm the target repo path and architecture scope. Run every archctx command as `rh arch <command>` in the target repo. Do not run a bare archctx from PATH: a PATH copy can have another version and can print a help envelope with `"ok": true`.
-   Projection diagnostics need code facts. On a primary checkout, run `rh arch index seed --json` (or `bunx archctx sync`) to prepare code facts. In a linked worktree, ensure the primary checkout has seeded a base index first before running `rh arch index seed --json`, or run `bunx archctx sync` directly in the checkout when linked seeding is unsupported (such as on Windows) or when refreshing an existing index. Use `rh arch sync --check --json` for an in-process projection drift check.
+   Projection diagnostics need code facts. On a primary checkout or supported fresh linked worktree (after the primary checkout has seeded a base index), run `rh arch index seed --json` to seed code facts. When linked seeding is unavailable (such as on Windows or for standalone init), run the pinned package-local `./node_modules/.bin/codegraph init -y .` for a missing index; to refresh an existing or stale index, run `./node_modules/.bin/codegraph sync .`. Use `rh arch sync --check --json` for an in-process projection drift check.
 2. Inspect the committed architecture entry for the projection profile (`docs/architecture/index.md`, or the capability pages under `docs/architecture/modules/` for `repo-harness/v1`) and `.archcontext/model/nodes/`. For a coverage or registration scope, follow the coverage procedure below.
 3. When the scope maps to repo code or config, resolve the capability with:
    - `rh capability resolve match --repo <repo> --path <path> --format json`
@@ -148,7 +148,7 @@ Use this flow when `rh arch projection status --json` returns a `next` step.
 Then the repository has no complete ArchContext model, and `apply.enabled` is
 `false`. Do the flow in one branch. Commit the result in one pull request.
 
-1. Prepare code facts: on a primary checkout run `rh arch index seed --json` (or `bunx archctx sync`); in a linked worktree ensure the primary checkout has seeded a base index first before running `rh arch index seed --json`, or run `bunx archctx sync` directly in the checkout when linked seeding is unsupported (such as on Windows) or when refreshing an existing index.
+1. Prepare code facts: on a primary checkout or supported fresh linked worktree (after the primary checkout has seeded a base index) run `rh arch index seed --json`; when linked seeding is unavailable (such as on Windows or for standalone init) run the pinned package-local `./node_modules/.bin/codegraph init -y .`, or to refresh an existing or stale index run `./node_modules/.bin/codegraph sync .`.
 2. While `.ai/harness/policy.json#context.capability_source` is `registry`, export
    the registry:
    `rh capability resolve export --format archcontext-nodes-v2`.

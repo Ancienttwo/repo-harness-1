@@ -152,8 +152,9 @@ test('withholds findings with proof_required on code-facts-import-limit or incom
   expect(limited.message).toContain('limit 100');
   expect(limited.message).toContain('`rh arch refactor recommendations --import-node-limit <n>`');
   expect(limited.message).not.toContain('codegraph init');
+  expect(limited.message).not.toContain('codegraph sync');
   expect(limited.message).not.toContain('rh arch index seed');
-  expect(limited.message).not.toContain('bunx archctx sync');
+  expect(limited.message).not.toContain('archctx sync');
 
   const partial = observeRefactorRecommendations(f.repo, {
     env: f.env,
@@ -169,8 +170,9 @@ test('withholds findings with proof_required on code-facts-import-limit or incom
   expect(partial.message).toContain('primary checkout');
   expect(partial.message).toContain('rh arch index seed --json');
   expect(partial.message).toContain('linked worktree');
-  expect(partial.message).toContain('bunx archctx sync');
-  expect(partial.message?.toLowerCase()).not.toContain('codegraph');
+  expect(partial.message).toContain('./node_modules/.bin/codegraph init -y .');
+  expect(partial.message).toContain('./node_modules/.bin/codegraph sync .');
+  expect(partial.message).not.toContain('archctx sync');
 });
 
 test('preserves provider errors, timeouts, and missing-model unavailable states', () => {

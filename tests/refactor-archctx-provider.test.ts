@@ -462,8 +462,9 @@ describe("real archctx 0.18.6 pure-Git refactor lifecycle (end-to-end)", () => {
     expect(unindexed.message).toContain("primary checkout");
     expect(unindexed.message).toContain("rh arch index seed --json");
     expect(unindexed.message).toContain("linked worktree");
-    expect(unindexed.message).toContain("bunx archctx sync");
-    expect(unindexed.message?.toLowerCase()).not.toContain("codegraph");
+    expect(unindexed.message).toContain("./node_modules/.bin/codegraph init -y .");
+    expect(unindexed.message).toContain("./node_modules/.bin/codegraph sync .");
+    expect(unindexed.message).not.toContain("archctx sync");
   });
 
   test("executes scan -> decide accept -> git track -> verify (unresolved & stale) -> fix -> sync -> verify (resolved) -> resolve -> shallow clean-clone check", () => {
@@ -490,8 +491,9 @@ describe("real archctx 0.18.6 pure-Git refactor lifecycle (end-to-end)", () => {
     expect(limited.coverage?.reasonCodes).toContain("code-facts-import-limit");
     expect(limited.message).toContain("--import-node-limit");
     expect(limited.message).not.toContain("codegraph init");
+    expect(limited.message).not.toContain("codegraph sync");
     expect(limited.message).not.toContain("rh arch index seed");
-    expect(limited.message).not.toContain("bunx archctx sync");
+    expect(limited.message).not.toContain("archctx sync");
 
     // 3. Full scan discovers the real component-cycle finding; show returns the open finding before a decision exists.
     const scanned = observeRefactorRecommendations(repoRoot, { env });

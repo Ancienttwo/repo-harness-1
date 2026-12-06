@@ -132,5 +132,5 @@ function importLimitRemedy(importNodeLimit: number | undefined): string {
 
 function incompleteCoverageRemedy(coverage: RefactorScanCoverage): string {
   const reasons = coverage.reasonCodes.length > 0 ? ` (${coverage.reasonCodes.join(', ')})` : '';
-  return `code facts import coverage is ${coverage.imports}${reasons}; on a primary checkout run \`rh arch index seed --json\` (or \`bunx archctx sync\`), or in a linked worktree ensure the primary checkout has seeded a base index first before running \`rh arch index seed --json\` (or run \`bunx archctx sync\` directly in the checkout when linked seeding is unsupported, such as on Windows, or when refreshing an existing index), then scan again`;
+  return `code facts import coverage is ${coverage.imports}${reasons}; on a primary checkout or supported fresh linked worktree (after the primary checkout has seeded a base index) run \`rh arch index seed --json\`; when linked seeding is unavailable (such as on Windows or for standalone init) run the pinned package-local \`./node_modules/.bin/codegraph init -y .\`, or to refresh an existing or stale index run \`./node_modules/.bin/codegraph sync .\`, then scan again`;
 }
