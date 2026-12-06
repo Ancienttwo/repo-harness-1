@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { commitAll, initGitRepo, run, tmpWorkspace } from './helpers/repo-fixture';
@@ -38,6 +38,8 @@ import { createOwnerQuestionDefaultRunner, executeExpiredOwnerQuestionDefaults, 
 import type { BoardPostPorts } from '../src/effects/board/post';
 import { canAbsorbIntoRunningUnit, clusterIssues, shouldHoldSingleIssueUnit, type ClusterIssue } from '../src/core/board/cluster';
 import { projectBoardRetro, type RetroRunV1 } from '../src/core/board/retro';
+import { sha256Hex } from '../src/core/evidence/sha256';
+import { NODE_MODULES_INSTALL_RECEIPT_FILE, writeNodeModulesInstallReceipt } from '../src/effects/state/coordination-worktree-topology';
 import { AUTOPILOT_LOCAL_AUTHORITY, isAutopilotEnabled } from '../src/core/board/autopilot';
 import { readAutopilotState, startAutopilot, stopAutopilot } from '../src/effects/board/autopilot-store';
 import { runBoardCloseout, stopCodegraphServers } from '../src/effects/board/closeout';
@@ -9163,6 +9165,19 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   git(root, 'init', '-q', '--bare', '-b', 'main', origin);
   mkdirSync(main); initGitRepo(main);
   writeFileSync(join(main, '.gitignore'), 'dist/\n/node_modules\n.ai/\n.codegraph/\n.ci-affected-tests.json\n');
+  const trackedBunLock = '{"lockfileVersion":1,"packages":{"pkg":["pkg@1.0.0","",{},""]}}\n';
+  const trackedNpmLock = JSON.stringify({
+    name: 'fixture-app',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+      '': { name: 'fixture-app', version: '1.0.0', dependencies: { pkg: '^1.0.0' } },
+      'node_modules/pkg': { version: '1.0.0', resolved: 'https://registry.example/pkg-1.0.0.tgz', integrity: 'sha512-abc' },
+    },
+  }, null, 2) + '\n';
+  writeFileSync(join(main, 'bun.lock'), trackedBunLock);
+  writeFileSync(join(main, 'package-lock.json'), trackedNpmLock);
   git(main, 'add', '.'); git(main, 'commit', '-q', '-m', 'base');
   git(main, 'remote', 'add', 'origin', origin); git(main, 'push', '-q', '-u', 'origin', 'main');
 
@@ -9231,6 +9246,64 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   mkdirSync(join(withNodeModulesNote, 'node_modules/pkg'), { recursive: true });
   writeFileSync(join(withNodeModulesNote, 'node_modules/pkg/notes.txt'), 'unverified dep file\n');
 
+  const withProvenBunNodeModules = makeMergedWorktree('nm-bun-proven', 36, 106);
+  mkdirSync(join(withProvenBunNodeModules, 'node_modules/pkg'), { recursive: true });
+  mkdirSync(join(withProvenBunNodeModules, 'node_modules/.bin'), { recursive: true });
+  writeFileSync(join(withProvenBunNodeModules, 'node_modules/pkg/index.js'), 'export const ok = true;\n');
+  symlinkSync('../pkg/index.js', join(withProvenBunNodeModules, 'node_modules/.bin/pkg'));
+  const provenReceipt = writeNodeModulesInstallReceipt(withProvenBunNodeModules);
+  expect(provenReceipt).not.toBeNull();
+  const provenReceiptPath = join(withProvenBunNodeModules, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE);
+  const provenReceiptMtime = lstatSync(provenReceiptPath).mtimeMs;
+  mkdirSync(join(withProvenBunNodeModules, 'node_modules/.cache/bun'), { recursive: true });
+  const cacheFile = join(withProvenBunNodeModules, 'node_modules/.cache/bun/entry.bin');
+  writeFileSync(cacheFile, 'cached\n');
+  utimesSync(cacheFile, (provenReceiptMtime + 5_000) / 1000, (provenReceiptMtime + 5_000) / 1000);
+
+  const withNewerFileInNodeModules = makeMergedWorktree('nm-newer-file', 37, 107);
+  mkdirSync(join(withNewerFileInNodeModules, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withNewerFileInNodeModules, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withNewerFileInNodeModules)).not.toBeNull();
+  const newerReceiptMtime = lstatSync(join(withNewerFileInNodeModules, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE)).mtimeMs;
+  const handWrittenInNm = join(withNewerFileInNodeModules, 'node_modules/pkg/handwritten.txt');
+  writeFileSync(handWrittenInNm, 'handwritten after install\n');
+  utimesSync(handWrittenInNm, (newerReceiptMtime + 5_000) / 1000, (newerReceiptMtime + 5_000) / 1000);
+
+  const withMismatchedBunReceipt = makeMergedWorktree('nm-hash-mismatch', 38, 108);
+  mkdirSync(join(withMismatchedBunReceipt, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withMismatchedBunReceipt, 'node_modules/pkg/index.js'), 'installed\n');
+  writeFileSync(join(withMismatchedBunReceipt, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE), JSON.stringify({
+    version: 1,
+    package_manager: 'bun',
+    lockfile: 'bun.lock',
+    lockfile_sha256: sha256Hex('different-lockfile'),
+    installed_at: new Date().toISOString(),
+  }, null, 2) + '\n');
+
+  const outsideTarget = join(root, 'outside-secret.txt');
+  writeFileSync(outsideTarget, 'outside worktree\n');
+  const withOutOfTreeSymlink = makeMergedWorktree('nm-out-symlink', 39, 109);
+  mkdirSync(join(withOutOfTreeSymlink, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withOutOfTreeSymlink, 'node_modules/pkg/index.js'), 'installed\n');
+  symlinkSync(outsideTarget, join(withOutOfTreeSymlink, 'node_modules/pkg/escape'));
+  expect(writeNodeModulesInstallReceipt(withOutOfTreeSymlink)).not.toBeNull();
+
+  const withProvenNpmNodeModules = makeMergedWorktree('nm-npm-proven', 40, 110);
+  mkdirSync(join(withProvenNpmNodeModules, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withProvenNpmNodeModules, 'node_modules/pkg/index.js'), 'module.exports = 1;\n');
+  const npmHiddenLockPath = join(withProvenNpmNodeModules, 'node_modules/.package-lock.json');
+  writeFileSync(npmHiddenLockPath, JSON.stringify({
+    name: 'fixture-app',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+      'node_modules/pkg': { version: '1.0.0', resolved: 'https://registry.example/pkg-1.0.0.tgz', integrity: 'sha512-abc' },
+    },
+  }, null, 2) + '\n');
+  const npmMarkerTimeSec = (Date.now() + 2_000) / 1000;
+  utimesSync(npmHiddenLockPath, npmMarkerTimeSec, npmMarkerTimeSec);
+
   const closed: string[] = [];
   const terminals: BoardSeatTerminalReadV1[] = [
     { address: 't1', name: null, agent: 'codex', state: 'live', status: 'done', status_kind: null, status_msg: null, status_ms: null, turn: 1, cwd: withDistNote, where: 'repo / #1', agent_pid: null, labels: { seat: 'worker', issue: '101', pr: '31' } },
@@ -9295,13 +9368,48 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   expect(readFileSync(join(withUnknownUserFiles, '.ai/harness/runs/continuation/attempts.lock'), 'utf8')).toBe('arbitrary lock file bytes\n');
   expect(readFileSync(join(withUnknownUserFiles, '.codegraph/notes.local'), 'utf8')).toBe('keep me too\n');
 
-  // Ignored node_modules/ fails closed in unattended mode and preserves files inside it.
+  // Ignored node_modules/ without an install receipt fails closed in unattended mode and preserves files inside it.
   const nmResult = await autoCloseout(34);
   expect(nmResult.worktree).toMatchObject({
     path: withNodeModulesNote, outcome: 'kept', checkout_present: true, branch_present: true,
   });
   expect(nmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
   expect(readFileSync(join(withNodeModulesNote, 'node_modules/pkg/notes.txt'), 'utf8')).toBe('unverified dep file\n');
+
+  // Proven Bun install receipt (with in-tree symlink and newer file inside node_modules/.cache/) is reaped unattended (#4044).
+  const bunProvenResult = await autoCloseout(36);
+  expect(bunProvenResult.worktree).toEqual({ path: withProvenBunNodeModules, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withProvenBunNodeModules)).toBe(false);
+
+  // Hand-written regular file in node_modules/ newer than the install receipt fails closed and preserves bytes (#4044).
+  const newerNmResult = await autoCloseout(37);
+  expect(newerNmResult.worktree).toMatchObject({
+    path: withNewerFileInNodeModules, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(newerNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(handWrittenInNm, 'utf8')).toBe('handwritten after install\n');
+
+  // Bun receipt whose lockfile hash does not match HEAD fails closed (#4044).
+  const mismatchNmResult = await autoCloseout(38);
+  expect(mismatchNmResult.worktree).toMatchObject({
+    path: withMismatchedBunReceipt, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(mismatchNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(join(withMismatchedBunReceipt, 'node_modules/pkg/index.js'), 'utf8')).toBe('installed\n');
+
+  // Out-of-tree symlink inside node_modules/ fails closed even with a matching receipt (#4044).
+  const symlinkNmResult = await autoCloseout(39);
+  expect(symlinkNmResult.worktree).toMatchObject({
+    path: withOutOfTreeSymlink, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(symlinkNmResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(lstatSync(join(withOutOfTreeSymlink, 'node_modules/pkg/escape')).isSymbolicLink()).toBe(true);
+  expect(readFileSync(outsideTarget, 'utf8')).toBe('outside worktree\n');
+
+  // Proven npm native node_modules/.package-lock.json matching tracked package-lock.json is reaped unattended (#4044).
+  const npmProvenResult = await autoCloseout(40);
+  expect(npmProvenResult.worktree).toEqual({ path: withProvenNpmNodeModules, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withProvenNpmNodeModules)).toBe(false);
 
   // Removing the ignored dist/ directory lets a later unattended closeout finish removing the worktree.
   rmSync(join(withDistNote, 'dist'), { recursive: true, force: true });
