@@ -256,9 +256,11 @@ bootstrap_worktree_runtime() {
       echo "[ContractWorktree] bun install --frozen-lockfile failed; no verification gate can run in this worktree" >&2
       return 1
     fi
-    "${BUN_BIN:-bun}" -e 'const { writeNodeModulesInstallReceipt } = await import(process.argv[1]);
+    if ! "${BUN_BIN:-bun}" -e 'const { writeNodeModulesInstallReceipt } = await import(process.argv[1]);
       writeNodeModulesInstallReceipt(process.argv[2]);' \
-      "$package_root/src/effects/state/coordination-worktree-topology.ts" "$worktree_path" || return 1
+      "$package_root/src/effects/state/coordination-worktree-topology.ts" "$worktree_path"; then
+      echo "[ContractWorktree] warning: failed to write node_modules install receipt; unattended closeout will keep node_modules/" >&2
+    fi
   fi
 
   # Mirror only an adoption the primary worktree already made (including WSL .codegraph-wsl primaries).

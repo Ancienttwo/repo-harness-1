@@ -1271,6 +1271,7 @@ describe('W2/W3/W4 start and closeout ownership', () => {
         'if [ "$1" = install ] && [ "$2" = --frozen-lockfile ]; then',
         '  mkdir -p node_modules/pkg',
         '  printf "installed\\n" > node_modules/pkg/index.js',
+        `  if [ "\${STUB_BUN_PREWRITE_RECEIPT:-0}" = "1" ]; then printf "postinstall output\\n" > node_modules/${NODE_MODULES_INSTALL_RECEIPT_FILE}; fi`,
         '  if [ "${STUB_BUN_INSTALL_FAIL:-0}" = "1" ]; then exit 1; fi',
         '  exit 0',
         'fi',
@@ -1284,11 +1285,18 @@ describe('W2/W3/W4 start and closeout ownership', () => {
       expect(existsSync(join(f.target, 'node_modules/pkg/index.js'))).toBe(true);
       expect(existsSync(join(f.target, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE))).toBe(false);
 
-      // Remove partial node_modules and retry with a succeeding install.
+      // An existing file at the receipt path (e.g. postinstall output) is never overwritten; start warns and continues (#4044).
       rmSync(join(f.target, 'node_modules'), { recursive: true, force: true });
-      const succeeded = f.start([], { ...stubEnv, STUB_BUN_INSTALL_FAIL: '0' });
-      expect(succeeded.status, succeeded.stderr).toBe(0);
+      const preExisting = f.start([], { ...stubEnv, STUB_BUN_INSTALL_FAIL: '0', STUB_BUN_PREWRITE_RECEIPT: '1' });
+      expect(preExisting.status, preExisting.stderr).toBe(0);
+      expect(preExisting.stderr).toContain(NODE_MODULES_INSTALL_RECEIPT_FILE);
       const receiptPath = join(f.target, 'node_modules', NODE_MODULES_INSTALL_RECEIPT_FILE);
+      expect(readFileSync(receiptPath, 'utf8')).toBe('postinstall output\n');
+
+      // Remove node_modules and retry with a clean succeeding install.
+      rmSync(join(f.target, 'node_modules'), { recursive: true, force: true });
+      const succeeded = f.start([], { ...stubEnv, STUB_BUN_INSTALL_FAIL: '0', STUB_BUN_PREWRITE_RECEIPT: '0' });
+      expect(succeeded.status, succeeded.stderr).toBe(0);
       expect(existsSync(receiptPath)).toBe(true);
       const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
       expect(receipt).toMatchObject({

@@ -6,8 +6,8 @@ import { randomUUID } from 'crypto';
 import { sha256Hex } from '../../core/evidence/sha256';
 import { CHANGE_ASSESSMENT_EVIDENCE_PATH } from '../../core/review/check-records';
 import { gitExecFileSync, gitSpawnSync, withoutRepositorySelectingGitEnv } from '../git/runner';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, readdirSync, rmSync, unlinkSync, mkdirSync } from 'fs';
-import { homedir, tmpdir } from 'os';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, unlinkSync, mkdirSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { publishFileByRename, syncDirectoryDurably } from '../atomic-append';
 import { readPrunedWorktreeIntents, writePrunedWorktreeIntents, prunedIntentKey, readPrunedWorktreeSweepState, advanceWorktreeSweepCursor, type PrunedWorktreeIntent } from './pruned-worktree-intents';
@@ -47,12 +47,8 @@ function git(root: string, args: string[], limits: Limits = {}): string {
 
 const REGENERABLE_TREES = new Set(['node_modules/', 'dist/', 'build/', 'coverage/', '.next/']);
 export const NODE_MODULES_INSTALL_RECEIPT_FILE = '.rh-install-receipt.json';
-const NPM_HIDDEN_LOCKFILE = '.package-lock.json';
 const BUN_LOCKFILES = ['bun.lock', 'bun.lockb'] as const;
-const NPM_LOCKFILE = 'package-lock.json';
 const NODE_MODULES_CACHE_DIR = '.cache';
-const MAX_SYMLINK_HOPS = 40;
-const TRACKED_LOCKFILE_MAX_BYTES = 64 * 1024 * 1024;
 const BLOCKED_IGNORED_WORKTREE_PREFIX = 'cleanup blocked by ignored worktree data:';
 const UNATTENDED_BLOCKED_IGNORED_WORKTREE_PREFIX = 'unattended closeout blocked by ignored worktree data:';
 const OUTPUT_CONTAINERS = new Set(['.archcontext/', '.codegraph/', '.ai/', '.ai/harness/', '.ai/harness/evidence/',
@@ -128,30 +124,28 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readTrackedHeadBlob(worktree: string, rel: string, limits: Limits): Buffer | null {
+function isTrackedRegularHeadFile(worktree: string, rel: string, limits: Limits): boolean {
   const tree = gitSpawnSync(['--no-optional-locks', 'ls-tree', '-z', 'HEAD', '--', rel], {
     cwd: worktree, gitBin: gitBinary(limits), env: withoutRepositorySelectingGitEnv(),
     encoding: 'utf8', timeout: Math.min(timeout(limits) ?? Infinity, IGNORED_GIT_TIMEOUT_MS),
   });
-  if (tree.error || tree.status !== 0 || tree.stderr || !tree.stdout.endsWith('\0')) return null;
+  if (tree.error || tree.status !== 0 || tree.stderr || !tree.stdout.endsWith('\0')) return false;
   const record = tree.stdout.slice(0, -1);
-  if (record.includes('\0')) return null;
+  if (record.includes('\0')) return false;
   const match = /^(100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t(.+)$/u.exec(record);
-  if (!match || match[3] !== rel) return null;
-  const blob = gitSpawnSync(['--no-optional-locks', 'cat-file', 'blob', match[2]!], {
-    cwd: worktree, gitBin: gitBinary(limits), env: withoutRepositorySelectingGitEnv(),
-    encoding: 'buffer', maxBuffer: TRACKED_LOCKFILE_MAX_BYTES,
-    timeout: Math.min(timeout(limits) ?? Infinity, IGNORED_GIT_TIMEOUT_MS),
-  });
-  if (blob.error || blob.status !== 0 || !Buffer.isBuffer(blob.stdout)) return null;
-  return blob.stdout;
+  return Boolean(match && match[3] === rel);
 }
 
-function readMatchingTrackedLockfile(worktree: string, lockfile: string, limits: Limits): Buffer | null {
-  const headBlob = readTrackedHeadBlob(worktree, lockfile, limits);
-  if (!headBlob) return null;
+/** Return the worktree lockfile bytes only when `lockfile` is tracked at HEAD and clean under Git's checkout filters. */
+function readCleanTrackedLockfile(worktree: string, lockfile: 'bun.lock' | 'bun.lockb', limits: Limits): Buffer | null {
+  if (!isTrackedRegularHeadFile(worktree, lockfile, limits)) return null;
   if (!isRealPath(worktree, lockfile, 'file')) return null;
-  return readFileSync(join(worktree, lockfile)).equals(headBlob) ? headBlob : null;
+  const diff = gitSpawnSync(['--no-optional-locks', 'diff', '--quiet', 'HEAD', '--', lockfile], {
+    cwd: worktree, gitBin: gitBinary(limits), env: withoutRepositorySelectingGitEnv(),
+    encoding: 'utf8', timeout: Math.min(timeout(limits) ?? Infinity, IGNORED_GIT_TIMEOUT_MS),
+  });
+  if (diff.error || diff.status !== 0 || diff.stderr) return null;
+  return readFileSync(join(worktree, lockfile));
 }
 
 function parseNodeModulesInstallReceipt(raw: string): NodeModulesInstallReceiptV1 | null {
@@ -175,160 +169,59 @@ function parseNodeModulesInstallReceipt(raw: string): NodeModulesInstallReceiptV
 
 /**
  * Record Bun install provenance inside `node_modules/` strictly after `bun install --frozen-lockfile` exits 0.
- * Returns null without writing when `node_modules/` is absent/symlinked or no tracked Bun lockfile matches HEAD.
+ * Creates the receipt exclusively (`wx`) so an existing install output is never overwritten; warns and returns null if present.
  */
 export function writeNodeModulesInstallReceipt(worktree: string, limits: Limits = {}): NodeModulesInstallReceiptV1 | null {
   const canonical = checkoutPath(worktree);
   const nodeModulesRoot = join(canonical, 'node_modules');
   if (!existsSync(nodeModulesRoot) || !isRealPath(canonical, 'node_modules', 'dir')) return null;
   let matchedLockfile: 'bun.lock' | 'bun.lockb' | null = null;
-  let matchedBlob: Buffer | null = null;
+  let matchedBytes: Buffer | null = null;
   for (const candidate of BUN_LOCKFILES) {
-    const blob = readMatchingTrackedLockfile(canonical, candidate, limits);
-    if (blob) {
+    const bytes = readCleanTrackedLockfile(canonical, candidate, limits);
+    if (bytes) {
       matchedLockfile = candidate;
-      matchedBlob = blob;
+      matchedBytes = bytes;
       break;
     }
   }
-  if (!matchedLockfile || !matchedBlob) return null;
+  if (!matchedLockfile || !matchedBytes) return null;
   const receiptPath = join(nodeModulesRoot, NODE_MODULES_INSTALL_RECEIPT_FILE);
-  try {
-    const existing = lstatSync(receiptPath);
-    if (!existing.isFile() || existing.isSymbolicLink()) return null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
   const receipt: NodeModulesInstallReceiptV1 = {
     version: 1,
     package_manager: 'bun',
     lockfile: matchedLockfile,
-    lockfile_sha256: sha256Hex(matchedBlob),
+    lockfile_sha256: sha256Hex(matchedBytes),
     installed_at: new Date().toISOString(),
   };
-  publishFileByRename(receiptPath, Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`), `${receiptPath}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      process.stderr.write(`[ContractWorktree] warning: ${NODE_MODULES_INSTALL_RECEIPT_FILE} already exists; keeping existing file and skipping receipt\n`);
+      return null;
+    }
+    throw error;
+  }
   return receipt;
 }
 
-function isNodeModulesLockKey(key: string): boolean {
-  return key.startsWith('node_modules/') || key.includes('/node_modules/');
+function isSymlinkWithinNodeModules(entryPath: string, nodeModulesRoot: string): boolean {
+  const resolvedTarget = realpathSync(entryPath);
+  return protectsCwd(nodeModulesRoot, resolvedTarget);
 }
 
-function npmHiddenLockfileMatchesTracked(hiddenRaw: string, trackedRaw: string): boolean {
-  let hidden: unknown;
-  let tracked: unknown;
-  try {
-    hidden = JSON.parse(hiddenRaw);
-    tracked = JSON.parse(trackedRaw);
-  } catch {
-    return false;
-  }
-  if (!isPlainRecord(hidden) || !isPlainRecord(tracked)) return false;
-  if (typeof tracked.lockfileVersion !== 'number' || !Number.isInteger(tracked.lockfileVersion) || tracked.lockfileVersion < 2) return false;
-  if (hidden.lockfileVersion !== tracked.lockfileVersion) return false;
-  if (typeof tracked.name === 'string' && hidden.name !== undefined && hidden.name !== tracked.name) return false;
-  if (!isPlainRecord(hidden.packages) || !isPlainRecord(tracked.packages)) return false;
-
-  const hiddenEntries = Object.entries(hidden.packages);
-  const trackedEntries = Object.entries(tracked.packages).filter(([key]) => isNodeModulesLockKey(key));
-  if (trackedEntries.length > 0 && hiddenEntries.length === 0) return false;
-
-  for (const [key, hiddenPkg] of hiddenEntries) {
-    if (!isNodeModulesLockKey(key) || !Object.prototype.hasOwnProperty.call(tracked.packages, key)) return false;
-    const trackedPkg = tracked.packages[key];
-    if (!isPlainRecord(hiddenPkg) || !isPlainRecord(trackedPkg)) return false;
-    if (trackedPkg.link === true || hiddenPkg.link === true) {
-      if (trackedPkg.link !== true || hiddenPkg.link !== true) return false;
-      if (typeof trackedPkg.resolved !== 'string' || hiddenPkg.resolved !== trackedPkg.resolved) return false;
-      continue;
-    }
-    if (typeof trackedPkg.version !== 'string' || hiddenPkg.version !== trackedPkg.version) return false;
-    if ((trackedPkg.resolved !== undefined || hiddenPkg.resolved !== undefined) && hiddenPkg.resolved !== trackedPkg.resolved) return false;
-    if ((trackedPkg.integrity !== undefined || hiddenPkg.integrity !== undefined) && hiddenPkg.integrity !== trackedPkg.integrity) return false;
-  }
-
-  for (const [key, trackedPkg] of trackedEntries) {
-    if (!isPlainRecord(trackedPkg)) return false;
-    if (trackedPkg.optional === true || trackedPkg.dev === true || trackedPkg.devOptional === true || trackedPkg.peer === true) continue;
-    if (!Object.prototype.hasOwnProperty.call(hidden.packages, key)) return false;
-  }
-  return true;
-}
-
-function bunPackageStoreRoots(env: NodeJS.ProcessEnv = process.env): string[] {
-  const home = homedir();
-  const canonicalHome = existsSync(home) ? realpathSync(home) : home;
-  const candidates = [
-    env.BUN_INSTALL_CACHE_DIR,
-    env.BUN_INSTALL ? join(env.BUN_INSTALL, 'install', 'cache') : undefined,
-    join(home, '.bun', 'install', 'cache'),
-  ];
-  const roots = new Set<string>();
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    try {
-      const resolved = realpathSync(candidate);
-      if (!lstatSync(resolved).isDirectory()) continue;
-      if (dirname(resolved) === resolved || comparablePath(resolved) === comparablePath(canonicalHome)) continue;
-      roots.add(resolved);
-    } catch { /* absent or unreadable cache root is simply not an allowed store */ }
-  }
-  return [...roots];
-}
-
-function isAllowedSymlinkTarget(entryPath: string, allowedRoots: readonly string[]): boolean {
-  let current = entryPath;
-  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop++) {
-    const rawTarget = readlinkSync(current);
-    const next = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(dirname(current), rawTarget);
-    const parent = realpathSync(dirname(next));
-    const leaf = basename(next);
-    const canonicalNext = leaf ? join(parent, leaf) : parent;
-    if (!allowedRoots.some(root => protectsCwd(root, canonicalNext))) return false;
-    const stat = lstatSync(canonicalNext);
-    if (!stat.isSymbolicLink()) return true;
-    current = canonicalNext;
-  }
-  return false;
-}
-
-type VerifiedNodeModulesMarker = {
-  readonly markerName: string;
-  readonly markerMtimeMs: number;
-  readonly allowedStores: readonly string[];
-};
-
-function verifyNodeModulesInstallMarker(canonicalWorktree: string, nodeModulesRoot: string, limits: Limits): VerifiedNodeModulesMarker | null {
+function verifyNodeModulesInstallReceipt(canonicalWorktree: string, nodeModulesRoot: string, limits: Limits): number | null {
   const receiptPath = join(nodeModulesRoot, NODE_MODULES_INSTALL_RECEIPT_FILE);
-  let receiptStat: ReturnType<typeof lstatSync> | null = null;
+  let receiptStat: ReturnType<typeof lstatSync>;
   try { receiptStat = lstatSync(receiptPath); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null; }
-  if (receiptStat !== null) {
-    if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) return null;
-    const receipt = parseNodeModulesInstallReceipt(readFileSync(receiptPath, 'utf8'));
-    if (!receipt) return null;
-    const trackedBlob = readMatchingTrackedLockfile(canonicalWorktree, receipt.lockfile, limits);
-    if (!trackedBlob || sha256Hex(trackedBlob) !== receipt.lockfile_sha256) return null;
-    return {
-      markerName: NODE_MODULES_INSTALL_RECEIPT_FILE,
-      markerMtimeMs: receiptStat.mtimeMs,
-      allowedStores: bunPackageStoreRoots(limits.liveSweep?.env ?? process.env),
-    };
-  }
-
-  const npmMarkerPath = join(nodeModulesRoot, NPM_HIDDEN_LOCKFILE);
-  let npmStat: ReturnType<typeof lstatSync> | null = null;
-  try { npmStat = lstatSync(npmMarkerPath); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null; }
-  if (npmStat !== null) {
-    if (!npmStat.isFile() || npmStat.isSymbolicLink()) return null;
-    const trackedBlob = readMatchingTrackedLockfile(canonicalWorktree, NPM_LOCKFILE, limits);
-    if (!trackedBlob) return null;
-    if (!npmHiddenLockfileMatchesTracked(readFileSync(npmMarkerPath, 'utf8'), trackedBlob.toString('utf8'))) return null;
-    return { markerName: NPM_HIDDEN_LOCKFILE, markerMtimeMs: npmStat.mtimeMs, allowedStores: [] };
-  }
-
-  return null;
+  catch { return null; }
+  if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) return null;
+  const receipt = parseNodeModulesInstallReceipt(readFileSync(receiptPath, 'utf8'));
+  if (!receipt) return null;
+  const lockfileBytes = readCleanTrackedLockfile(canonicalWorktree, receipt.lockfile, limits);
+  if (!lockfileBytes || sha256Hex(lockfileBytes) !== receipt.lockfile_sha256) return null;
+  return receiptStat.ctimeMs;
 }
 
 function isProvenNodeModules(worktree: string, limits: Limits): boolean {
@@ -336,43 +229,29 @@ function isProvenNodeModules(worktree: string, limits: Limits): boolean {
     if (!isRealPath(worktree, 'node_modules', 'dir')) return false;
     const canonicalWorktree = checkoutPath(worktree);
     const nodeModulesRoot = join(canonicalWorktree, 'node_modules');
-    const marker = verifyNodeModulesInstallMarker(canonicalWorktree, nodeModulesRoot, limits);
-    if (!marker) return false;
-    const allowedRoots = [canonicalWorktree, ...marker.allowedStores];
+    const receiptCtimeMs = verifyNodeModulesInstallReceipt(canonicalWorktree, nodeModulesRoot, limits);
+    if (receiptCtimeMs === null) return false;
     const stack: Array<{ dir: string; inCache: boolean }> = [{ dir: nodeModulesRoot, inCache: false }];
     while (stack.length > 0) {
       timeout(limits);
       const { dir, inCache } = stack.pop()!;
       const isTopLevel = dir === nodeModulesRoot;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (isTopLevel && entry.name === NODE_MODULES_INSTALL_RECEIPT_FILE) continue;
         const entryPath = join(dir, entry.name);
-        const childInCache = inCache || (isTopLevel && entry.name === NODE_MODULES_CACHE_DIR);
-        if (entry.isSymbolicLink()) {
-          if (!isAllowedSymlinkTarget(entryPath, allowedRoots)) return false;
-          continue;
-        }
-        if (entry.isDirectory()) {
-          stack.push({ dir: entryPath, inCache: childInCache });
-          continue;
-        }
-        if (entry.isFile()) {
-          if (isTopLevel && entry.name === marker.markerName) continue;
-          if (!childInCache) {
-            const stat = lstatSync(entryPath);
-            if (!stat.isFile() || stat.isSymbolicLink() || stat.mtimeMs > marker.markerMtimeMs) return false;
-          }
-          continue;
-        }
         const stat = lstatSync(entryPath);
+        const isCacheDir = !inCache && isTopLevel && entry.name === NODE_MODULES_CACHE_DIR && stat.isDirectory() && !stat.isSymbolicLink();
+        const entryInCache = inCache || isCacheDir;
+        if (!entryInCache && (stat.ctimeMs > receiptCtimeMs || stat.mtimeMs > receiptCtimeMs)) return false;
         if (stat.isSymbolicLink()) {
-          if (!isAllowedSymlinkTarget(entryPath, allowedRoots)) return false;
-        } else if (stat.isDirectory()) {
-          stack.push({ dir: entryPath, inCache: childInCache });
-        } else if (stat.isFile()) {
-          if (!(isTopLevel && entry.name === marker.markerName) && !childInCache && stat.mtimeMs > marker.markerMtimeMs) return false;
-        } else {
-          return false;
+          if (!isSymlinkWithinNodeModules(entryPath, nodeModulesRoot)) return false;
+          continue;
         }
+        if (stat.isDirectory()) {
+          stack.push({ dir: entryPath, inCache: entryInCache });
+          continue;
+        }
+        if (!stat.isFile()) return false;
       }
     }
     return true;

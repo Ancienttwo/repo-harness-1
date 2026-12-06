@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { commitAll, initGitRepo, run, tmpWorkspace } from './helpers/repo-fixture';
@@ -9166,18 +9166,7 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   mkdirSync(main); initGitRepo(main);
   writeFileSync(join(main, '.gitignore'), 'dist/\n/node_modules\n.ai/\n.codegraph/\n.ci-affected-tests.json\n');
   const trackedBunLock = '{"lockfileVersion":1,"packages":{"pkg":["pkg@1.0.0","",{},""]}}\n';
-  const trackedNpmLock = JSON.stringify({
-    name: 'fixture-app',
-    version: '1.0.0',
-    lockfileVersion: 3,
-    requires: true,
-    packages: {
-      '': { name: 'fixture-app', version: '1.0.0', dependencies: { pkg: '^1.0.0' } },
-      'node_modules/pkg': { version: '1.0.0', resolved: 'https://registry.example/pkg-1.0.0.tgz', integrity: 'sha512-abc' },
-    },
-  }, null, 2) + '\n';
   writeFileSync(join(main, 'bun.lock'), trackedBunLock);
-  writeFileSync(join(main, 'package-lock.json'), trackedNpmLock);
   git(main, 'add', '.'); git(main, 'commit', '-q', '-m', 'base');
   git(main, 'remote', 'add', 'origin', origin); git(main, 'push', '-q', '-u', 'origin', 'main');
 
@@ -9288,21 +9277,43 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   symlinkSync(outsideTarget, join(withOutOfTreeSymlink, 'node_modules/pkg/escape'));
   expect(writeNodeModulesInstallReceipt(withOutOfTreeSymlink)).not.toBeNull();
 
-  const withProvenNpmNodeModules = makeMergedWorktree('nm-npm-proven', 40, 110);
-  mkdirSync(join(withProvenNpmNodeModules, 'node_modules/pkg'), { recursive: true });
-  writeFileSync(join(withProvenNpmNodeModules, 'node_modules/pkg/index.js'), 'module.exports = 1;\n');
-  const npmHiddenLockPath = join(withProvenNpmNodeModules, 'node_modules/.package-lock.json');
-  writeFileSync(npmHiddenLockPath, JSON.stringify({
-    name: 'fixture-app',
-    version: '1.0.0',
-    lockfileVersion: 3,
-    requires: true,
-    packages: {
-      'node_modules/pkg': { version: '1.0.0', resolved: 'https://registry.example/pkg-1.0.0.tgz', integrity: 'sha512-abc' },
-    },
-  }, null, 2) + '\n');
-  const npmMarkerTimeSec = (Date.now() + 2_000) / 1000;
-  utimesSync(npmHiddenLockPath, npmMarkerTimeSec, npmMarkerTimeSec);
+  // Moved file with an old mtime still has a newer ctime than the receipt -> kept (#4044).
+  const withMovedOldMtimeFile = makeMergedWorktree('nm-moved-old-mtime', 40, 110);
+  mkdirSync(join(withMovedOldMtimeFile, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withMovedOldMtimeFile, 'node_modules/pkg/index.js'), 'installed\n');
+  const preExistingOldFile = join(root, 'old-draft.txt');
+  writeFileSync(preExistingOldFile, 'moved draft with old mtime\n');
+  const oldTimeSec = (Date.now() - 10_000) / 1000;
+  utimesSync(preExistingOldFile, oldTimeSec, oldTimeSec);
+  expect(writeNodeModulesInstallReceipt(withMovedOldMtimeFile)).not.toBeNull();
+  Bun.sleepSync(20);
+  const movedTarget = join(withMovedOldMtimeFile, 'node_modules/pkg/old-draft.txt');
+  renameSync(preExistingOldFile, movedTarget);
+
+  // Post-install symlink inside node_modules/ has a newer ctime than the receipt -> kept (#4044).
+  const withPostInstallSymlink = makeMergedWorktree('nm-post-link', 41, 111);
+  mkdirSync(join(withPostInstallSymlink, 'node_modules/pkg'), { recursive: true });
+  mkdirSync(join(withPostInstallSymlink, 'node_modules/.bin'), { recursive: true });
+  writeFileSync(join(withPostInstallSymlink, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withPostInstallSymlink)).not.toBeNull();
+  Bun.sleepSync(20);
+  symlinkSync('../pkg/index.js', join(withPostInstallSymlink, 'node_modules/.bin/late-link'));
+
+  // Symlink using dot-dot to escape node_modules/ into the worktree root -> kept (#4044).
+  const withDotDotEscapeSymlink = makeMergedWorktree('nm-dotdot-escape', 42, 112);
+  mkdirSync(join(withDotDotEscapeSymlink, 'node_modules/pkg/nested'), { recursive: true });
+  writeFileSync(join(withDotDotEscapeSymlink, 'node_modules/pkg/index.js'), 'installed\n');
+  symlinkSync('../../../bun.lock', join(withDotDotEscapeSymlink, 'node_modules/pkg/nested/escape-lock'));
+  expect(writeNodeModulesInstallReceipt(withDotDotEscapeSymlink)).not.toBeNull();
+
+  // Checkout with core.autocrlf=true converts bun.lock to CRLF; git diff --quiet + worktree hash still proves it -> reaped (#4044).
+  git(main, 'config', 'core.autocrlf', 'true');
+  const withAutocrlfLock = makeMergedWorktree('nm-autocrlf', 43, 113);
+  expect(readFileSync(join(withAutocrlfLock, 'bun.lock'), 'utf8')).toContain('\r\n');
+  mkdirSync(join(withAutocrlfLock, 'node_modules/pkg'), { recursive: true });
+  writeFileSync(join(withAutocrlfLock, 'node_modules/pkg/index.js'), 'installed\n');
+  expect(writeNodeModulesInstallReceipt(withAutocrlfLock)).not.toBeNull();
+  git(main, 'config', '--unset', 'core.autocrlf');
 
   const closed: string[] = [];
   const terminals: BoardSeatTerminalReadV1[] = [
@@ -9406,10 +9417,35 @@ test('auto-closeout fail-closed on ignored worktree data removes known harness/t
   expect(lstatSync(join(withOutOfTreeSymlink, 'node_modules/pkg/escape')).isSymbolicLink()).toBe(true);
   expect(readFileSync(outsideTarget, 'utf8')).toBe('outside worktree\n');
 
-  // Proven npm native node_modules/.package-lock.json matching tracked package-lock.json is reaped unattended (#4044).
-  const npmProvenResult = await autoCloseout(40);
-  expect(npmProvenResult.worktree).toEqual({ path: withProvenNpmNodeModules, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
-  expect(existsSync(withProvenNpmNodeModules)).toBe(false);
+  // Moved file with old mtime has newer ctime than receipt and fails closed (#4044).
+  const movedOldResult = await autoCloseout(40);
+  expect(movedOldResult.worktree).toMatchObject({
+    path: withMovedOldMtimeFile, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(movedOldResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(readFileSync(movedTarget, 'utf8')).toBe('moved draft with old mtime\n');
+
+  // Post-install symlink inside node_modules/ has newer ctime than receipt and fails closed (#4044).
+  const postLinkResult = await autoCloseout(41);
+  expect(postLinkResult.worktree).toMatchObject({
+    path: withPostInstallSymlink, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(postLinkResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+  expect(lstatSync(join(withPostInstallSymlink, 'node_modules/.bin/late-link')).isSymbolicLink()).toBe(true);
+
+  // Symlink escaping node_modules/ into the worktree root via dot-dot fails closed (#4044).
+  const dotDotEscapeResult = await autoCloseout(42);
+  expect(dotDotEscapeResult.worktree).toMatchObject({
+    path: withDotDotEscapeSymlink, outcome: 'kept', checkout_present: true, branch_present: true,
+  });
+  expect(dotDotEscapeResult.worktree.reason).toContain('unattended closeout blocked by ignored worktree data: "node_modules/"');
+
+  // Proven Bun receipt under core.autocrlf=true checkout conversion is reaped unattended (#4044).
+  git(main, 'config', 'core.autocrlf', 'true');
+  const autocrlfResult = await autoCloseout(43);
+  git(main, 'config', '--unset', 'core.autocrlf');
+  expect(autocrlfResult.worktree).toEqual({ path: withAutocrlfLock, outcome: 'removed', reason: null, checkout_present: false, branch_present: false });
+  expect(existsSync(withAutocrlfLock)).toBe(false);
 
   // Removing the ignored dist/ directory lets a later unattended closeout finish removing the worktree.
   rmSync(join(withDistNote, 'dist'), { recursive: true, force: true });
