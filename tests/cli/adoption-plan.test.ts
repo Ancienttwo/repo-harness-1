@@ -74,6 +74,7 @@ describe("canonical adoption plan", () => {
   "guards": { "edit_plan_gate": "off" },
   "enforcement": { "worktree_guard": "advisory" },
   "merge_gate": { "enabled": true },
+  "tooling": { "codegraph": { "enabled": true } },
   "agentic_development": { "routing": { "simple": "waza" } },
   "context": { "capability_source": "archcontext", "capability_match_rule": "old" },
   "worktree_strategy": { "base_branch": "trunk", "worktree_dir_template": "../{{repo}}-wt-{{slug}}" }
@@ -83,7 +84,7 @@ describe("canonical adoption plan", () => {
       const plan = planAdoption({ repoRoot: repo, mode: "standard", apply: true });
       expect(plan.warnings).toContainEqual({
         code: "unknown-policy-keys",
-        message: "Removed policy keys that no reader uses: agentic_development.routing.simple, context.capability_match_rule, enforcement.worktree_guard, external_tooling.herdr.url, guards.edit_plan_gate, merge_gate.enabled, operations.agent_writable_private_dirs, operations.dir, sidecar_research.default, worktree_strategy.worktree_dir_template",
+        message: "Removed policy keys that no reader uses: agentic_development.routing.simple, context.capability_match_rule, enforcement.worktree_guard, external_tooling.herdr.url, guards.edit_plan_gate, merge_gate.enabled, operations.agent_writable_private_dirs, operations.dir, sidecar_research.default, tooling.codegraph.enabled, worktree_strategy.worktree_dir_template",
         risk: "medium",
       });
       expect(applyAdoptionPlan(plan, LEDGER).ok).toBe(true);
@@ -267,13 +268,13 @@ describe("canonical adoption plan", () => {
     const repo = tempRepo();
     try {
       expect(spawnSync("git", ["init", "-q", repo]).status).toBe(0);
-      // Rules that the 0.24 managed block held and 0.25.0 dropped (#1307).
-      const oldRules = [".claude/.session-id", ".claude/.trace.jsonl", ".claude/.codegraph-state/", ".ai/harness/handoff/current.md",
+      // Rules that the 0.24 managed block held and 0.25.0 dropped (#1307), plus an active rule that remains ignored.
+      const oldRules = [".claude/.session-id", ".claude/.trace.jsonl", ".claude/worktrees/", ".ai/harness/handoff/current.md",
         ".ai/harness/handoff/resume.md", ".ai/harness/active-plan", ".ai/harness/sprint/", ".claude/.active-plan", ".claude/.plan-state/", "tasks/current.md"];
-      const codegraph = ".claude/.codegraph-state/index.used";
+      const activeWorktree = ".claude/worktrees/index.used";
       const retired = [".claude/.session-id", ".claude/.trace.jsonl", ".ai/harness/handoff/current.md", ".ai/harness/handoff/resume.md",
         ".ai/harness/active-plan", ".ai/harness/sprint/s1.md", ".claude/.active-plan", ".claude/.plan-state/plan.json", "tasks/current.md"];
-      for (const path of [codegraph, ...retired]) {
+      for (const path of [activeWorktree, ...retired]) {
         mkdirSync(join(repo, dirname(path)), { recursive: true });
         writeFileSync(join(repo, path), "old runtime state\n");
       }
@@ -285,10 +286,12 @@ describe("canonical adoption plan", () => {
         ".archcontext/refactor-decisions/*/",
         "",
       ].join("\n");
-      const releasedV032Base = GITIGNORE_MANAGED_BLOCK_CONTENT.replace(refactorDecisionsAllowlist, "");
+      const releasedV032Base = GITIGNORE_MANAGED_BLOCK_CONTENT
+        .replace(refactorDecisionsAllowlist, "")
+        .replace("!.archcontext/projections/\n", "!.archcontext/projections/\n.codegraph/\n.claude/.codegraph-state/\n");
       const releasedRetired = ["", "# Retired runtime state that still exists; repo-harness upgrade lists these files", ...RETIRED_RUNTIME_IGNORE_RULES.slice(0, -1)];
       writeFileSync(join(repo, ".gitignore"), ["# BEGIN: repo-harness generated-runtime", releasedV032Base, ...releasedRetired, "# END: repo-harness generated-runtime", ""].join("\n"));
-      const untracked = () => spawnSync("git", ["status", "--porcelain", "--untracked-files=all", "--", codegraph, ...retired], { cwd: repo, encoding: "utf8" }).stdout;
+      const untracked = () => spawnSync("git", ["status", "--porcelain", "--untracked-files=all", "--", activeWorktree, ...retired], { cwd: repo, encoding: "utf8" }).stdout;
       const refresh = () => expect(applyAdoptionPlan(planAdoption({ repoRoot: repo, mode: "standard", apply: true }), LEDGER).ok).toBe(true);
 
       refresh();
@@ -299,13 +302,15 @@ describe("canonical adoption plan", () => {
         expect(leftovers.find((item) => item.path === join(repo, path))).toEqual(expect.objectContaining({ action: "report", ownership: "unowned" }));
       }
       expect(leftovers.filter((item) => item.retiredBy === "retired-runtime-ignore-rule")).toHaveLength(7);
-      expect(leftovers.some((item) => item.path.includes(".codegraph-state"))).toBe(false);
+      expect(leftovers.some((item) => item.path.includes(".claude/worktrees"))).toBe(false);
 
       for (const path of retired) rmSync(join(repo, path));
       refresh();
       const rules = readFileSync(join(repo, ".gitignore"), "utf-8").split("\n");
-      expect(rules).toContain(".claude/.codegraph-state/");
-      for (const rule of oldRules.filter((rule) => rule !== ".claude/.codegraph-state/")) expect(rules).not.toContain(rule);
+      expect(rules).toContain(".claude/worktrees/");
+      expect(rules).not.toContain(".codegraph/");
+      expect(rules).not.toContain(".claude/.codegraph-state/");
+      for (const rule of oldRules.filter((rule) => rule !== ".claude/worktrees/")) expect(rules).not.toContain(rule);
       expect(untracked()).toBe("");
     } finally {
       cleanup(repo);
