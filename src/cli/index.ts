@@ -59,7 +59,6 @@ import { buildArchitectureProjectionCommand } from './commands/architecture-proj
 import { buildArchitectureSliceCommand } from './commands/architecture-slice';
 import { buildModuleCommand } from './commands/module';
 import { buildRefactorCommand } from './commands/refactor';
-import { buildCodegraphCommand } from './commands/tools';
 import { buildRetentionCommand, type RetentionPorts } from './commands/retention';
 import { MCP_AUDIT_LOG_RELATIVE_PATH } from '../core/public-projections/mcp-audit-log';
 import { TASK_INBOX_V2_RELATIVE_PATH } from '../core/fleet/task-inbox-layout';
@@ -89,8 +88,8 @@ function pluginCommand(command: Command, id: PluginId, name: string = command.na
 /** The MCP sidecar logs, for a selected plugin only: the lazy load keeps every other process free of MCP code. */
 function selectedMcpLogs(): readonly string[] {
   if (!pluginSelected(recordedSelection, 'mcp')) return [];
-  const { MCP_INDEX_EVENTS_RELATIVE_PATH, MCP_METRICS_RELATIVE_PATH, MCP_TRACE_RELATIVE_PATH } = require('./mcp/log-paths') as typeof import('./mcp/log-paths');
-  return [MCP_INDEX_EVENTS_RELATIVE_PATH, MCP_METRICS_RELATIVE_PATH, MCP_TRACE_RELATIVE_PATH, MCP_AUDIT_LOG_RELATIVE_PATH];
+  const { MCP_METRICS_RELATIVE_PATH, MCP_TRACE_RELATIVE_PATH } = require('./mcp/log-paths') as typeof import('./mcp/log-paths');
+  return [MCP_METRICS_RELATIVE_PATH, MCP_TRACE_RELATIVE_PATH, MCP_AUDIT_LOG_RELATIVE_PATH];
 }
 
 /**
@@ -576,7 +575,6 @@ export function buildProgram(): Command {
     buildArchitectureSnapshotDiffCommand(),
     buildModuleCommand(),
     buildRefactorCommand(),
-    buildCodegraphCommand(),
   ]) arch.addCommand(child);
   program.addCommand(pluginCommand(arch, 'architecture'));
   program.addCommand(pluginCommand(buildStrategyCommand(), 'strategy-memory'));

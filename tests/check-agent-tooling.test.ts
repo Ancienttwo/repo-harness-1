@@ -160,7 +160,6 @@ function setupFakeEnvironment(prefix: string, plugins: readonly PluginId[] | nul
 
   mkdirSync(home, { recursive: true });
   if (plugins) recordPluginSelection({ HOME: home }, plugins);
-  mkdirSync(join(root, ".codegraph"));
   mkdirSync(fakeBin, { recursive: true });
   for (const utility of ["dirname", "basename", "node", "bun", "git", "bash", "sh", "which", "uname", "cat", "sleep"]) {
     const actual = Bun.which(utility);
@@ -249,19 +248,6 @@ function writeWazaLock(home: string) {
   );
 }
 
-function writeClaudeCodeGraphConfig(home: string, alwaysLoad: boolean) {
-  const codegraph: Record<string, unknown> = {
-    type: "stdio",
-    command: "codegraph",
-    args: ["serve", "--mcp"],
-  };
-  if (alwaysLoad) codegraph.alwaysLoad = true;
-  writeFileSync(
-    join(home, ".claude.json"),
-    JSON.stringify({ mcpServers: { codegraph } }, null, 2)
-  );
-}
-
 function symlinkClaudeWazaToAgents(home: string) {
   mkdirSync(join(home, ".claude", "skills"), { recursive: true });
   for (const skill of WAZA_SKILLS) {
@@ -329,58 +315,6 @@ function writeCappedFakeTimeout(fakeBin: string, capSeconds = 2) {
       "kill \"$watcher\" 2>/dev/null || true",
       "if [[ \"$status\" -ge 128 ]]; then exit 124; fi",
       "exit \"$status\"",
-      "",
-    ].join("\n")
-  );
-}
-
-function writeFakeCodeGraph(
-  fakeBin: string,
-  options: { version?: string; status?: "up-to-date" | "stale" | "not-initialized"; logFile?: string } = {}
-) {
-  const version = options.version ?? "0.9.6";
-  const status = options.status ?? "up-to-date";
-  const statusLines =
-    status === "up-to-date"
-      ? ["echo 'CodeGraph Status'", "echo '✓ Index is up to date'"]
-      : status === "stale"
-        ? ["echo 'CodeGraph Status'", "echo 'Pending Changes:'", "echo 'Run \"codegraph sync\" to update the index'"]
-        : ["echo 'CodeGraph Status'", "echo '⚠ Not initialized'", "echo 'Run \"codegraph init\" to initialize'"];
-
-  writeExecutable(fakeBin,
-    join(fakeBin, "codegraph"),
-    [
-      "#!/bin/bash",
-      "set -euo pipefail",
-      options.logFile ? `echo "codegraph $*" >> "${options.logFile}"` : "",
-      "case \"${1:-}\" in",
-      "  \"--version\")",
-      `    echo '${version}'`,
-      "    ;;",
-      "  \"status\")",
-      ...statusLines.map((line) => `    ${line}`),
-      "    ;;",
-      "  *)",
-      "    exit 1",
-      "    ;;",
-      "esac",
-      "",
-    ].join("\n")
-  );
-}
-
-function writeFakeNpm(fakeBin: string, version: string, logFile?: string) {
-  writeExecutable(fakeBin,
-    join(fakeBin, "npm"),
-    [
-      "#!/bin/bash",
-      "set -euo pipefail",
-      logFile ? `echo "npm $*" >> "${logFile}"` : "",
-      "if [[ \"$*\" == \"view @colbymchenry/codegraph version --json\" ]]; then",
-      `  echo '"${version}"'`,
-      "  exit 0",
-      "fi",
-      "exit 1",
       "",
     ].join("\n")
   );
@@ -465,7 +399,6 @@ describe("check-agent-tooling", () => {
       mkdirSync(join(envRoot.home, ".claude"), { recursive: true });
       mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
       writeFileSync(join(envRoot.home, ".claude", "settings.json"), "{}\n");
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       writeWazaBundle(join(envRoot.home, ".agents", "skills"), "3.0.0");
       writeWazaBundle(join(envRoot.home, ".codex", "skills"), "3.0.0");
       writeWazaRules(join(envRoot.home, ".agents"), "3.0.0");
@@ -476,7 +409,6 @@ describe("check-agent-tooling", () => {
 
       const skillsCliLog = join(envRoot.root, "skills-cli.log");
       writeFakeSkillsCli(envRoot.fakeBin, skillsCliLog);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "both"], {
         cwd: envRoot.root,
@@ -485,7 +417,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -535,15 +466,7 @@ describe("check-agent-tooling", () => {
         .toBe("rh install --target both --with-obsidian-skills");
       expect(readFileSync(SCRIPT, "utf-8")).not.toContain("OBSIDIAN_RUNTIME_SKILLS");
       expect(report.tools).not.toHaveProperty("gbrain");
-      expect(report.tools.codegraph.status).toBe("partial");
-      expect(report.tools.codegraph.primary_host).toBe("codex");
-      expect(report.tools.codegraph.source).toBe("global");
-      expect(report.tools.codegraph.version).toBe("0.9.6");
-      expect(report.tools.codegraph.mcp_hosts.codex.status).toBe("configured");
-      expect(report.tools.codegraph.project_index.status).toBe("up-to-date");
-      expect(report.tools.codegraph.impact.code_navigation).toBe("missing");
-      expect(report.tools.codegraph.mcp_install_command).toBeUndefined();
-      expect(report.tools.codegraph.install_command).not.toContain("rh arch codegraph configure");
+      expect(report.tools).not.toHaveProperty("codegraph");
 
       const textRes = spawnSync("bash", [SCRIPT, "--host", "both"], {
         cwd: envRoot.root,
@@ -552,14 +475,26 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(textRes.status).toBe(0);
       expect(textRes.stdout.toLowerCase()).not.toContain("gstack");
+      expect(textRes.stdout).not.toContain("CodeGraph");
       expect(textRes.stdout).toContain("Waza [present]");
       expect(textRes.stdout).not.toContain("Official Codex plugin");
       expect(textRes.stdout).toContain("rh install --target both --with-obsidian-skills");
+
+      const removedFlagRes = spawnSync("bash", [SCRIPT, "--allow-windows-repo-local-codegraph"], {
+        cwd: envRoot.root,
+        encoding: "utf-8",
+        env: {
+          ...process.env,
+          HOME: envRoot.home,
+          PATH: envRoot.fakeBin,
+        },
+      });
+      expect(removedFlagRes.status).toBe(1);
+      expect(removedFlagRes.stderr).toContain("Unknown argument: --allow-windows-repo-local-codegraph");
     } finally {
       rmSync(envRoot.root, { recursive: true, force: true });
     }
@@ -592,7 +527,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(res.status).toBe(2);
@@ -611,7 +545,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       const rejectedSkills = JSON.parse(rejected.stdout).tools.obsidian_runtime_skills;
@@ -632,7 +565,6 @@ describe("check-agent-tooling", () => {
       writeWazaBundle(join(envRoot.home, ".codex", "skills"), "3.0.0");
       writeWazaLock(envRoot.home);
       writeFakeSkillsCli(envRoot.fakeBin, skillsCliLog);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--probe-skills-cli", "--host", "codex"], {
         cwd: ROOT,
@@ -641,7 +573,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -662,7 +593,6 @@ describe("check-agent-tooling", () => {
     try {
       writeHangingFakeSkillsCli(envRoot.fakeBin);
       writeCappedFakeTimeout(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--probe-skills-cli", "--host", "codex"], {
         cwd: ROOT,
@@ -671,7 +601,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -688,8 +617,6 @@ describe("check-agent-tooling", () => {
   test("reports the Skills CLI as missing when no skills binary is on PATH", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-skills-cli-missing");
     try {
-      writeFakeCodeGraph(envRoot.fakeBin);
-
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex"], {
         cwd: ROOT,
         encoding: "utf-8",
@@ -697,7 +624,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -717,67 +643,6 @@ describe("check-agent-tooling", () => {
     }
   }, 15000);
 
-  test("reports Claude CodeGraph MCP as deferred when alwaysLoad is missing", () => {
-    const envRoot = setupFakeEnvironment("check-agent-tooling-codegraph-claude-deferred");
-    try {
-      writeClaudeCodeGraphConfig(envRoot.home, false);
-      writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-
-      const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude"], {
-        cwd: envRoot.root,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
-        },
-      });
-
-      expect(res.status).toBe(0);
-      const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
-      expect(report.tools.codegraph.reason).toBe("CodeGraph CLI and project index are ready.");
-      expect(report.tools.codegraph.mcp_hosts.claude.status).toBe("deferred");
-      expect(report.tools.codegraph.mcp_hosts.claude.always_load).toBe(false);
-      expect(report.tools.codegraph.mcp_hosts.claude.tool_search).toBe("deferred");
-      expect(report.tools.codegraph.mcp_hosts.claude.reason).toContain("alwaysLoad is not true");
-    } finally {
-      rmSync(envRoot.root, { recursive: true, force: true });
-    }
-  }, 15000);
-
-  test("reports Claude CodeGraph MCP as configured when alwaysLoad is true", () => {
-    const envRoot = setupFakeEnvironment("check-agent-tooling-codegraph-claude-always-load");
-    try {
-      writeClaudeCodeGraphConfig(envRoot.home, true);
-      writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-
-      const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude"], {
-        cwd: envRoot.root,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
-        },
-      });
-
-      expect(res.status).toBe(0);
-      const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
-      expect(report.tools.codegraph.mcp_hosts.claude.status).toBe("configured");
-      expect(report.tools.codegraph.mcp_hosts.claude.always_load).toBe(true);
-      expect(report.tools.codegraph.mcp_hosts.claude.tool_search).toBe("always-load");
-      expect(report.tools.codegraph.impact.code_navigation).toBe("full");
-    } finally {
-      rmSync(envRoot.root, { recursive: true, force: true });
-    }
-  }, 15000);
-
   test("uses only read-only probes during update checks", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-updates");
     const logFile = join(envRoot.root, "tool.log");
@@ -786,7 +651,6 @@ describe("check-agent-tooling", () => {
       mkdirSync(join(envRoot.home, ".claude"), { recursive: true });
       mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
       writeFileSync(join(envRoot.home, ".claude", "settings.json"), "{}\n");
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       writeWazaBundle(join(envRoot.home, ".agents", "skills"), "3.0.0");
       writeWazaBundle(join(envRoot.home, ".codex", "skills"), "3.0.0");
       writeWazaRules(join(envRoot.home, ".agents"), "3.0.0");
@@ -807,9 +671,6 @@ describe("check-agent-tooling", () => {
       );
 
       writeFakeSkillsCli(envRoot.fakeBin, logFile);
-
-      writeFakeCodeGraph(envRoot.fakeBin, { logFile });
-      writeFakeNpm(envRoot.fakeBin, "0.9.6", logFile);
       writeFakeCurl(envRoot.fakeBin, "3.0.0", logFile);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -819,7 +680,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -829,111 +689,15 @@ describe("check-agent-tooling", () => {
       expect(log).not.toContain("git ");
       expect(log).toContain("curl -fsSL --max-time 5 https://raw.githubusercontent.com/tw93/Waza/main/skills/check/SKILL.md");
       expect(log).toContain("curl -fsSL --max-time 5 https://raw.githubusercontent.com/tw93/Waza/main/rules/durable-context.md");
-      expect(log).toContain("codegraph --version");
-      expect(log).toContain("codegraph status .");
-      expect(log).toContain("npm view @colbymchenry/codegraph version --json");
       expect(log).not.toContain("setup");
       expect(log).not.toContain("skills check");
       expect(log).not.toContain("skills update");
-      expect(log).not.toContain("codegraph init");
-      expect(log).not.toContain("codegraph sync");
-      expect(log).not.toContain("codegraph install");
+      expect(log).not.toContain("codegraph");
+      expect(log).not.toContain("npm ");
       expect(report.tools.waza.stage_command).toContain("skills add tw93/Waza");
       expect(report.tools.waza.stage_command).not.toContain("skills update");
       expect(report.tools.waza.sync_command).toBe("rh install --target both");
       expect(report.tools.waza.upgrade_command).toBe(`${report.tools.waza.stage_command} && rh install --target both`);
-    } finally {
-      rmSync(envRoot.root, { recursive: true, force: true });
-    }
-  }, 15000);
-
-  test("fails strict readiness when a repo declaring local CodeGraph falls back to global, and passes strict readiness without host MCP entries when CLI and index are ready", () => {
-    const envRoot = setupFakeEnvironment("check-agent-tooling-codegraph-strict");
-    try {
-      mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "# no codegraph mcp\n");
-      writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-
-      // Repo declares local @colbymchenry/codegraph, so global fallback still fails strict readiness.
-      const fallbackRes = spawnSync("bash", [SCRIPT, "--json", "--host", "codex", "--strict-readiness"], {
-        cwd: ROOT,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
-        },
-      });
-
-      expect(fallbackRes.status).toBe(2);
-      const fallbackReport = JSON.parse(fallbackRes.stdout);
-      expect(fallbackReport.tools.codegraph.status).toBe("partial");
-      expect(fallbackReport.tools.codegraph.source).toBe("global");
-      expect(fallbackReport.tools.codegraph.mcp_hosts.codex.status).toBe("missing");
-      expect(fallbackRes.stderr).toContain("CodeGraph readiness is partial");
-
-      // After rh update retires host MCP entries, --host both --strict-readiness exits 0 when CLI and index are ready.
-      writeFixturePolicy(envRoot.root);
-      mkdirSync(join(envRoot.home, ".claude", "agents"), { recursive: true });
-      mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
-      for (const agent of MANAGED_AGENTS) {
-        copyFileSync(join(FLEET_SOURCE_DIR, `${agent}.md`), join(envRoot.home, ".claude", "agents", `${agent}.md`));
-        copyFileSync(join(ROOT, ".codex", "agents", `${agent}.toml`), join(envRoot.home, ".codex", "agents", `${agent}.toml`));
-      }
-      const delegationRoot = join(envRoot.root, ".ai", "harness", "delegation");
-      const evidenceDir = join(delegationRoot, "role-routing", "fixture-current");
-      mkdirSync(evidenceDir, { recursive: true });
-      writeFileSync(
-        join(delegationRoot, "native-role-routing.json"),
-        `${JSON.stringify({
-          schema_version: 1,
-          required: true,
-          status: "unverified",
-          reason: "awaiting observations",
-          evidence_dir: "role-routing/fixture-current",
-          reasoning_effort_status: "configured_unverified",
-        }, null, 2)}\n`,
-      );
-      const evaluatorConfig = join(envRoot.home, ".codex", "agents", "harness-evaluator.toml");
-      writeFileSync(
-        join(evidenceDir, "agent-a.json"),
-        `${JSON.stringify({
-          schema_version: 1,
-          required: true,
-          status: "verified",
-          reason: "fixture verified",
-          agent_id: "agent-a",
-          turn_id: "turn-a",
-          agent_type: "harness-evaluator",
-          observed_model: "gpt-5.6-terra",
-          configured_model: "gpt-5.6-terra",
-          config_path: evaluatorConfig,
-          config_sha256: sha256File(evaluatorConfig),
-          reasoning_effort_status: "configured_unverified",
-          checked_at: "2026-07-12T00:00:00.000Z",
-        }, null, 2)}\n`,
-      );
-
-      const retiredMcpRes = spawnSync("bash", [SCRIPT, "--json", "--host", "both", "--strict-readiness"], {
-        cwd: envRoot.root,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
-        },
-      });
-      expect(retiredMcpRes.status, `${retiredMcpRes.stdout}\n${retiredMcpRes.stderr}`).toBe(0);
-      const retiredReport = JSON.parse(retiredMcpRes.stdout);
-      expect(retiredReport.tools.codegraph.status).toBe("present");
-      expect(retiredReport.tools.codegraph.mcp_hosts.codex.status).toBe("missing");
-      expect(retiredReport.tools.codegraph.mcp_hosts.claude.status).toBe("missing");
-      expect(retiredReport.tools.codegraph.mcp_install_command).toBeUndefined();
-      expect(retiredMcpRes.stdout).not.toContain("rh arch codegraph configure");
-      expect(retiredMcpRes.stdout).not.toContain("--configure-codegraph");
     } finally {
       rmSync(envRoot.root, { recursive: true, force: true });
     }
@@ -946,7 +710,6 @@ describe("check-agent-tooling", () => {
       mkdirSync(join(envRoot.home, ".claude"), { recursive: true });
       mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
       writeFileSync(join(envRoot.home, ".claude", "settings.json"), "{}\n");
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       writeWazaBundle(join(envRoot.home, ".agents", "skills"), "9.0.0");
       writeWazaBundle(join(envRoot.home, ".codex", "skills"), "1.0.0");
       writeWazaRules(join(envRoot.home, ".agents"), "9.0.0");
@@ -955,8 +718,6 @@ describe("check-agent-tooling", () => {
       symlinkClaudeWazaToAgents(envRoot.home);
       writeWazaLock(envRoot.home);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "9.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -966,7 +727,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -998,7 +758,6 @@ describe("check-agent-tooling", () => {
       mkdirSync(join(envRoot.home, ".claude"), { recursive: true });
       mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
       writeFileSync(join(envRoot.home, ".claude", "settings.json"), "{}\n");
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       writeWazaBundle(join(envRoot.home, ".agents", "skills"), "3.0.0");
       writeWazaBundle(join(envRoot.home, ".codex", "skills"), "3.0.0");
       writeWazaRules(join(envRoot.home, ".agents"), "3.0.0");
@@ -1010,8 +769,6 @@ describe("check-agent-tooling", () => {
       symlinkClaudeWazaToAgents(envRoot.home);
       writeWazaLock(envRoot.home);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "3.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "codex"], {
@@ -1021,7 +778,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -1044,90 +800,10 @@ describe("check-agent-tooling", () => {
     }
   }, 15000);
 
-  test("prefers a local CodeGraph binary and reports global drift", () => {
-    const envRoot = setupFakeEnvironment("check-agent-tooling-codegraph-local");
-    const localBin = join(envRoot.root, "localbin");
-    try {
-      mkdirSync(localBin, { recursive: true });
-      mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
-      writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(localBin, { version: "0.9.6" });
-      writeFakeCodeGraph(envRoot.fakeBin, { version: "0.8.0" });
-
-      const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex"], {
-        cwd: envRoot.root,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(localBin, "codegraph"),
-        },
-      });
-
-      expect(res.status).toBe(0);
-      const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
-      expect(report.tools.codegraph.source).toBe("local");
-      expect(report.tools.codegraph.local_version).toBe("0.9.6");
-      expect(report.tools.codegraph.global_version).toBe("0.8.0");
-      expect(report.tools.codegraph.drift).toEqual({ local: "0.9.6", global: "0.8.0", using: "local" });
-    } finally {
-      rmSync(envRoot.root, { recursive: true, force: true });
-    }
-  }, 15000);
-
-  test("uses the local CodeGraph platform bundle when the npm shim is unusable", () => {
-    const envRoot = setupFakeEnvironment("check-agent-tooling-codegraph-bundle");
-    const bundleBin = join(
-      envRoot.root,
-      "node_modules",
-      `@colbymchenry/codegraph-${process.platform}-${process.arch}`,
-      "bin"
-    );
-    const shimBin = join(envRoot.root, "node_modules", ".bin");
-    try {
-      mkdirSync(bundleBin, { recursive: true });
-      mkdirSync(shimBin, { recursive: true });
-      mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
-      writeFileSync(
-        join(envRoot.root, "package.json"),
-        JSON.stringify({ devDependencies: { "@colbymchenry/codegraph": "1.0.1" } }, null, 2)
-      );
-      writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(bundleBin, { version: "1.0.1" });
-      writeExecutable(envRoot.root, join(shimBin, "codegraph"), "#!/bin/bash\necho 'bad shim used' >&2\nexit 99\n");
-
-      const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex"], {
-        cwd: envRoot.root,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          HOME: envRoot.home,
-          PATH: envRoot.fakeBin,
-        },
-      });
-
-      expect(res.status).toBe(0);
-      const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
-      expect(report.tools.codegraph.source).toBe("local");
-      expect(report.tools.codegraph.bin_path).toContain(`@colbymchenry/codegraph-${process.platform}-${process.arch}`);
-      expect(report.tools.codegraph.local_version).toBe("1.0.1");
-      expect(report.tools.codegraph.project_index.status).toBe("up-to-date");
-    } finally {
-      rmSync(envRoot.root, { recursive: true, force: true });
-    }
-  }, 15000);
-
   test("fails strict readiness when the managed agent fleet is missing from an empty agents directory", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-fleet-missing");
     try {
-      writeClaudeCodeGraphConfig(envRoot.home, true);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -1136,13 +812,11 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
         },
       });
 
       expect(res.status).toBe(2);
       const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
       expect(report.tools.agent_fleet.status).toBe("missing");
       expect(report.tools.agent_fleet.managed_agents).toEqual(MANAGED_AGENTS);
       expect(report.tools.agent_fleet.hosts.claude.status).toBe("missing");
@@ -1157,9 +831,7 @@ describe("check-agent-tooling", () => {
   test("fails strict readiness when the managed agent fleet is only partially installed", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-fleet-partial");
     try {
-      writeClaudeCodeGraphConfig(envRoot.home, true);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       mkdirSync(join(envRoot.home, ".claude", "agents"), { recursive: true });
       for (const agent of ["deep-reasoner", "harness-evaluator"]) {
@@ -1173,13 +845,11 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
         },
       });
 
       expect(res.status).toBe(2);
       const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
       expect(report.tools.agent_fleet.status).toBe("partial");
       expect(report.tools.agent_fleet.hosts.claude.status).toBe("partial");
       expect(report.tools.agent_fleet.hosts.claude.installed_agents).toEqual(["deep-reasoner", "harness-evaluator"]);
@@ -1196,9 +866,6 @@ describe("check-agent-tooling", () => {
   test("requires native role evidence before strict readiness passes for an installed Codex fleet", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-fleet-present");
     try {
-      writeClaudeCodeGraphConfig(envRoot.home, true);
-      mkdirSync(join(envRoot.home, ".codex"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       mkdirSync(join(envRoot.home, ".claude", "agents"), { recursive: true });
       mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
       for (const agent of MANAGED_AGENTS) {
@@ -1208,7 +875,6 @@ describe("check-agent-tooling", () => {
         copyFileSync(join(ROOT, ".codex", "agents", `${agent}.toml`), join(envRoot.home, ".codex", "agents", `${agent}.toml`));
       }
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "both", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -1217,13 +883,11 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
         },
       });
 
       expect(res.status).toBe(2);
       const report = JSON.parse(res.stdout);
-      expect(report.tools.codegraph.status).toBe("present");
       expect(report.tools.agent_fleet.status).toBe("present");
       expect(report.tools.agent_fleet.hosts.claude.status).toBe("present");
       expect(report.tools.agent_fleet.hosts.claude.installed_agents).toEqual(MANAGED_AGENTS);
@@ -1255,10 +919,6 @@ describe("check-agent-tooling", () => {
       try {
         writeFixturePolicy(envRoot.root);
         mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
-        writeFileSync(
-          join(envRoot.home, ".codex", "config.toml"),
-          "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n",
-        );
         for (const agent of MANAGED_AGENTS) {
           copyFileSync(
             join(ROOT, ".codex", "agents", `${agent}.toml`),
@@ -1312,7 +972,6 @@ describe("check-agent-tooling", () => {
           const configPath = join(envRoot.home, ".codex", "agents", "harness-evaluator.toml");
           writeFileSync(configPath, `${readFileSync(configPath, "utf8")}# drift\n`);
         }
-        writeFakeCodeGraph(envRoot.fakeBin);
 
         const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex", "--strict-readiness"], {
           cwd: envRoot.root,
@@ -1321,7 +980,6 @@ describe("check-agent-tooling", () => {
             ...process.env,
             HOME: envRoot.home,
             PATH: envRoot.fakeBin,
-            REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
           },
         });
 
@@ -1345,17 +1003,12 @@ describe("check-agent-tooling", () => {
     try {
       writeFixturePolicy(envRoot.root);
       mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
-      writeFileSync(
-        join(envRoot.home, ".codex", "config.toml"),
-        "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n",
-      );
       for (const agent of MANAGED_AGENTS) {
         copyFileSync(
           join(ROOT, ".codex", "agents", `${agent}.toml`),
           join(envRoot.home, ".codex", "agents", `${agent}.toml`),
         );
       }
-      writeFakeCodeGraph(envRoot.fakeBin);
       const collector = () => createStateInputCollector({
         repoRoot: envRoot.root,
         resolveEffectiveState: () => resolveHookEffectiveState(envRoot.root, Date.now()),
@@ -1388,7 +1041,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(res.status).toBe(0);
@@ -1427,7 +1079,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(incompleteRes.status).toBe(2);
@@ -1443,7 +1094,6 @@ describe("check-agent-tooling", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-role-aggregate");
     try {
       mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       for (const agent of MANAGED_AGENTS) {
         copyFileSync(join(ROOT, ".codex", "agents", `${agent}.toml`), join(envRoot.home, ".codex", "agents", `${agent}.toml`));
       }
@@ -1488,7 +1138,6 @@ describe("check-agent-tooling", () => {
         evidence_dir: "role-routing/empty-current",
         reasoning_effort_status: "configured_unverified",
       })}\n`);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -1497,7 +1146,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(res.status).toBe(2);
@@ -1513,7 +1161,6 @@ describe("check-agent-tooling", () => {
     const envRoot = setupFakeEnvironment("check-agent-tooling-role-dangling");
     try {
       mkdirSync(join(envRoot.home, ".codex", "agents"), { recursive: true });
-      writeFileSync(join(envRoot.home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n");
       for (const agent of MANAGED_AGENTS) {
         copyFileSync(join(ROOT, ".codex", "agents", `${agent}.toml`), join(envRoot.home, ".codex", "agents", `${agent}.toml`));
       }
@@ -1527,7 +1174,6 @@ describe("check-agent-tooling", () => {
         evidence_dir: "role-routing/missing-current",
         reasoning_effort_status: "configured_unverified",
       })}\n`);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "codex", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -1536,7 +1182,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(res.status).toBe(2);
@@ -1565,8 +1210,6 @@ describe("check-agent-tooling", () => {
       }
 
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "3.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -1576,7 +1219,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -1633,8 +1275,6 @@ describe("check-agent-tooling", () => {
       ]);
 
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "3.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -1644,7 +1284,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -1669,7 +1308,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
       expect(textRes.status).toBe(0);
@@ -1707,8 +1345,6 @@ describe("check-agent-tooling", () => {
       ]);
 
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "3.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -1718,7 +1354,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -1764,8 +1399,6 @@ describe("check-agent-tooling", () => {
       );
 
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
-      writeFakeNpm(envRoot.fakeBin, "0.9.6");
       writeFakeCurl(envRoot.fakeBin, "3.0.0");
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--check-updates", "--host", "both"], {
@@ -1775,7 +1408,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL: "0",
         },
       });
 
@@ -1790,7 +1422,7 @@ describe("check-agent-tooling", () => {
     }
   }, 15000);
 
-  test("resolves and runs no archctx or CodeGraph binary unless the recorded selection includes the architecture plugin", () => {
+  test("resolves and runs no archctx binary unless the recorded selection includes the architecture plugin", () => {
     const cases: Array<{ name: string; plugins: readonly PluginId[] | null; unreadable?: true; caller?: true; providerLoadFails?: true; status: string; reason: string }> = [
       { name: "no-state", plugins: null, status: "not-selected", reason: "the architecture plugin is not selected; run: rh install" },
       { name: "other-plugin", plugins: ["product"], status: "not-selected", reason: "the architecture plugin is not selected; run: rh install" },
@@ -1806,7 +1438,6 @@ describe("check-agent-tooling", () => {
       try {
         const log = join(envRoot.root, "plugin-binaries.log");
         writeArchctxRepo(envRoot.root, "registry");
-        writeFakeCodeGraph(envRoot.fakeBin, { logFile: log });
         writeExecutable(envRoot.root, join(envRoot.fakeBin, "archctx"), `#!/bin/sh\necho "archctx $*" >> "${log}"\necho 0.5.13\n`);
         if (entry.unreadable) {
           mkdirSync(join(envRoot.home, ".repo-harness"), { recursive: true });
@@ -1819,28 +1450,28 @@ describe("check-agent-tooling", () => {
         const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude", ...(entry.caller ? ["--architecture-selected"] : [])], {
           cwd: envRoot.root,
           encoding: "utf-8",
-          env: { ...process.env, HOME: envRoot.home, PATH: envRoot.fakeBin, REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph") },
+          env: { ...process.env, HOME: envRoot.home, PATH: envRoot.fakeBin },
         });
 
         expect(res.status).toBe(0);
-        const { codegraph, archctx } = JSON.parse(res.stdout).tools;
+        const tools = JSON.parse(res.stdout).tools;
+        expect(tools).not.toHaveProperty("codegraph");
+        const { archctx } = tools;
         if (entry.status === "present") {
-          // The positive control: with the plugin both detectors run their binaries.
-          expect(readFileSync(log, "utf-8")).toBe("codegraph --version\ncodegraph status .\narchctx --version\n");
+          // The positive control: with the plugin archctx runs its binary.
+          expect(readFileSync(log, "utf-8")).toBe("archctx --version\n");
           expect(archctx.status).toBe("present");
           continue;
         }
         if (entry.status === "invalid") {
           expect(archctx.managed).toMatchObject({ status: "invalid", selected: true });
           expect(archctx.managed.reason).toContain(entry.reason);
-          for (const tool of [codegraph, archctx]) expect(tool.readiness).not.toBe("inactive");
+          expect(archctx.readiness).not.toBe("inactive");
           continue;
         }
         expect(existsSync(log)).toBe(false);
-        for (const tool of [codegraph, archctx]) {
-          expect(tool).toMatchObject({ status: entry.status, readiness: "inactive", plugin: "architecture" });
-          expect(tool.reason).toContain(entry.reason);
-        }
+        expect(archctx).toMatchObject({ status: entry.status, readiness: "inactive", plugin: "architecture" });
+        expect(archctx.reason).toContain(entry.reason);
       } finally {
         rmSync(envRoot.root, { recursive: true, force: true });
       }
@@ -1852,9 +1483,7 @@ describe("check-agent-tooling", () => {
     try {
       writeArchctxRepo(envRoot.root, "registry");
       installFleetForClaude(envRoot.home);
-      writeClaudeCodeGraphConfig(envRoot.home, true);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -1863,7 +1492,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
         },
       });
 
@@ -2028,9 +1656,7 @@ describe("check-agent-tooling", () => {
     try {
       writeArchctxRepo(envRoot.root, "archcontext");
       installFleetForClaude(envRoot.home);
-      writeClaudeCodeGraphConfig(envRoot.home, true);
       writeFakeSkillsCli(envRoot.fakeBin);
-      writeFakeCodeGraph(envRoot.fakeBin);
 
       const res = spawnSync("bash", [SCRIPT, "--json", "--host", "claude", "--strict-readiness"], {
         cwd: envRoot.root,
@@ -2039,7 +1665,6 @@ describe("check-agent-tooling", () => {
           ...process.env,
           HOME: envRoot.home,
           PATH: envRoot.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(envRoot.fakeBin, "codegraph"),
         },
       });
 
@@ -2098,34 +1723,3 @@ test.each([
     }
   } finally { rmSync(fixture.root, { recursive: true, force: true }); }
 }, 20_000);
-
-test("does not borrow a parent CodeGraph index for a nested checkout", () => {
-  const fixture = setupFakeEnvironment("codegraph-nested-checkout");
-  const nested = join(fixture.root, ".claude", "worktrees", "child");
-  try {
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(join(fixture.root, ".codegraph"), { recursive: true });
-    writeFakeSkillsCli(fixture.fakeBin);
-    writeFakeCodeGraph(fixture.fakeBin);
-    const probe = () => {
-      const result = spawnSync("bash", [SCRIPT, "--json", "--host", "codex"], {
-        cwd: nested, encoding: "utf8",
-        env: { ...process.env, HOME: fixture.home, PATH: fixture.fakeBin,
-          REPO_HARNESS_CODEGRAPH_LOCAL_BIN: join(fixture.fakeBin, "codegraph") },
-      });
-      expect(result.status).toBe(0);
-      return JSON.parse(result.stdout).tools.codegraph.project_index;
-    };
-    const inherited = probe();
-    expect(inherited.initialized).toBe(false);
-    expect(inherited.status).toBe("not-initialized");
-    expect(inherited.path).toBe(join(nested, ".codegraph"));
-    expect(inherited.detail).toContain(join(fixture.root, ".codegraph"));
-    mkdirSync(join(nested, ".codegraph"));
-    const own = probe();
-    expect(own.initialized).toBe(true);
-    expect(own.status).toBe("up-to-date");
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
-  }
-}, 15000);

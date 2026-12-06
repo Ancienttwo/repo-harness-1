@@ -489,7 +489,7 @@ function doctorChecks(
         verification: 'rh security scan --json',
       }, [`doctor.${entry.id}`]);
     } else if (
-      (entry.id === 'repo-hook-scripts' || entry.id.startsWith('codegraph-')) &&
+      entry.id === 'repo-hook-scripts' &&
       (entry.status === 'warn' || entry.status === 'fail')
     ) {
       const command = parseActionCommand(entry.detail);
