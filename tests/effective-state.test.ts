@@ -903,9 +903,18 @@ describe('policy schema: one key tree and one decoder', () => {
     expect(unknownPolicyKeys({ external_sources: { version: 1, mode: 'off' } })).toEqual([]);
   });
 
-  test('guards, enforcement and merge_gate have no reader, so every key under them is unknown', () => {
-    expect(unknownPolicyKeys({ guards: { edit_plan_gate: 'off' }, enforcement: { worktree_guard: 'advisory' }, merge_gate: { enabled: true } }))
-      .toEqual(['enforcement.worktree_guard', 'guards.edit_plan_gate', 'merge_gate.enabled']);
+  test('guards, enforcement, merge_gate and retired tooling.codegraph have no reader, so every key under them is unknown', () => {
+    expect(unknownPolicyKeys({
+      guards: { edit_plan_gate: 'off' },
+      enforcement: { worktree_guard: 'advisory' },
+      merge_gate: { enabled: true },
+      tooling: { codegraph: { enabled: true } },
+    })).toEqual([
+      'enforcement.worktree_guard',
+      'guards.edit_plan_gate',
+      'merge_gate.enabled',
+      'tooling.codegraph.enabled',
+    ]);
   });
 
   test('the tree names the keys of the deferred readers and the language settings writer', () => {

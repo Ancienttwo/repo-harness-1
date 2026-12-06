@@ -7,8 +7,8 @@ layer: effects
 summary: "The Architecture plugin: the rh arch command tree, the pinned archctx closure, architecture reads and checks, the task posture notice and the architecture skills."
 responsibilities:
   - "Run the pinned package-local archctx on a trusted Node runtime, and apply and check the architecture projection."
-  - "Provide the ownership, display, notice, runtime, setup and CodeGraph doctor ports that core reads; the roots register them only when the install selection includes architecture."
-  - "Own rh arch: pass commands to the pinned package-local archctx by disposition, and expose projection, debt, module, refactor and codegraph under one command tree."
+  - "Provide the ownership, display, notice, runtime and setup ports that core reads; the roots register them only when the install selection includes architecture."
+  - "Own rh arch: pass commands to the pinned package-local archctx by disposition, and expose projection, debt, module and refactor under one command tree."
   - "Run rh arch verify over validate, flows, state machines, constraints, document anchors, projection and debt; retain each check result in one verdict."
   - "Read task posture at SessionStart from the local issue branch within the shared notice deadline; emit only complete blocks and record only delivered notices."
   - "Own the archctx part of the managed runtime readback and the global architecture projection configuration."

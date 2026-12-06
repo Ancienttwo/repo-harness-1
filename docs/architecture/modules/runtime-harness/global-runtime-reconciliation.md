@@ -221,7 +221,7 @@ sequenceDiagram
 ### 3.1 必须保持的不变量
 
 1. **必选闭包先验证，后改 host。** `runGlobalRuntimeSetup` 按固定顺序执行步骤。Bun 版本、受保护 helper 平台、CLI 安装与依赖回读任一失败，函数立即返回（`global-runtime.ts:1462-1483`）。架构投影配置失败也立即返回（`global-runtime.ts:1502-1504`）。host adapter、skill、agent fleet 都在这些检查之后。
-2. **回读只认精确版本。** `reconcileManagedRuntime` 从 Bun 全局包根读回 repo-harness、archctx、archctx-contracts 和 CodeGraph 的版本。不一致即失败。它不自动卸载重装。理由写在报错里：重装失败会删掉正在工作的 CLI（`global-runtime.ts:524`）。
+2. **回读只认精确版本。** `reconcileManagedRuntime` 从 Bun 全局包根读回 repo-harness、archctx 和 archctx-contracts 的版本。不一致即失败。它不自动卸载重装。理由写在报错里：重装失败会删掉正在工作的 CLI（`global-runtime.ts:524`）。
 3. **新包验证自己的 runtime。** 父进程安装新包，并核对请求版本和候选包身份。随后立即通过候选包的绝对入口交接。依赖和 daemon 检查都在候选进程中执行，先于 host 写入（`runGlobalRuntimeSetup`、`runCandidateRuntimeReconciliation`）。旧进程不能用已加载的 renderer 或 Node 合约验证新包。候选入口仍核对父事务 token、包根、版本和包摘要。父进程持有锁和事务，并在候选验证失败时恢复原 CLI 和 host 状态。PR #628 的遗留检查同样在新包中运行。
 4. **archctx 只通过包内 CLI 和精确版本运行。** `ARCHCTX_REQUIRED_VERSION` 是唯一的能力检查（`src/core/architecture/projection.ts:14`、`:55`；PR #617）。Node 运行时按三级顺序选择：`REPO_HARNESS_NODE_BIN`、PATH、受信任候选扫描。每一级都检查 `ARCHCONTEXT_NODE_RANGE`，全部失败时 fail closed（`src/effects/architecture/archctx-provider.ts:103-110`）。
 5. **daemon 维护不回滚已验证的包。** 候选进程把 daemon 检查失败记为 `skipped`。候选通过 stderr 传回维护说明，父进程把说明加入 update 输出。protocol-1 receipt 的格式不变。`verifyInstalledManagedRuntime` 仍把 daemon 失败判为失败。
@@ -238,7 +238,7 @@ sequenceDiagram
 | daemon 失败降级为 `skipped` | 包升级不会因为共享 daemon 的维护问题回退，避免 hoisted 依赖停在新版本而 CLI 回到旧版本。代价是 update 成功时 daemon 可能还没就绪，要等下一次严格检查发现。 |
 | CLI 根集中在 `index.ts` | 所有命令在一个 commander 程序里注册（`buildProgram`，`src/cli/index.ts:500`），帮助和选项校验一致。代价是 `index.ts` 引用约 26 个 capability 的命令模块，成为单一 SCC 的原因之一（见 §3.3 和 Backlog）。 |
 | update 事务归 CLI 根组件 | `runTransactionalSelectionProjection` 和 `runTransactionalRuntimeRefresh` 在 `src/cli/runtime-transaction.ts` 里开启 host 事务并捕获配置还原点，候选侧在 `src/cli/candidate-runtime-reconciliation.ts`。两个文件按需加载 architecture 和 MCP 插件，所以留在 composition tier，不放进 core tier 的 `src/cli/installer/**`。`index.ts` 只注册命令（#3209）。 |
-| 发布门禁用 shell 脚本 | 门禁逻辑一个脚本两种模式（`--prepublish` 与完整模式），不分叉。代价是 CodeGraph 看不到 shell 调用，`release-packaging → cli-root` 关系只能凭文本证据声明（`check-tarball-install-smoke.sh:131-132`）。 |
+| 发布门禁用 shell 脚本 | 门禁逻辑一个脚本两种模式（`--prepublish` 与完整模式），不分叉。代价是代码事实索引看不到 shell 调用，`release-packaging → cli-root` 关系只能凭文本证据声明（`check-tarball-install-smoke.sh:131-132`）。 |
 
 ### 3.3 组件拆分（2026-10-11）
 
@@ -253,7 +253,7 @@ sequenceDiagram
 
 与归属提议 §5 的两处偏差：
 
-- `src/effects/configuration/**` 归 archctx-closure。它唯一的调用方是 `architecture-configuration.ts` 和 `projection-config.ts`（CodeGraph imports 边）。
+- `src/effects/configuration/**` 归 archctx-closure。它唯一的调用方是 `architecture-configuration.ts` 和 `projection-config.ts`（imports 边）。
 - `src/effects/runtime/node-candidates.ts` 归 archctx-closure。它为 archctx 选择 Node。另一个调用方是 contract-assets 的 `helper-runner.ts`。放在 primary 会让 archctx-closure 与 primary 互相调用。
 
 组件之间的关系：
@@ -263,7 +263,7 @@ sequenceDiagram
 | cli-root → primary | `runCandidateRuntimeReconciliation` 调用 `runGlobalRuntimeSetup`（`src/cli/candidate-runtime-reconciliation.ts:67`）；注册 update 与 upgrade |
 | cli-root → archctx-closure | `buildProgram` 调用 `buildArchitectureProjectionCommand`（`src/cli/index.ts:862`） |
 | primary → archctx-closure | `runGlobalRuntimeSetup` 调用 `ensureGlobalArchitectureProjection`（`global-runtime.ts:1502`）；`inspectManagedDaemonRuntime` 调用 `verifyArchctxDaemonRuntime`（`:534`） |
-| release-packaging → cli-root | tarball 冒烟安装后运行 `repo-harness` 和 `repo-harness-hook`（`check-tarball-install-smoke.sh:123-124`；shell，无 CodeGraph 边） |
+| release-packaging → cli-root | tarball 冒烟安装后运行 `repo-harness` 和 `repo-harness-hook`（`check-tarball-install-smoke.sh:123-124`；shell，无静态导入边） |
 
 组件到其他 capability 的关系（生成区 §1.4 不显示组件级出向关系）：
 
@@ -274,9 +274,9 @@ sequenceDiagram
 | primary | `workflow-engine.contract-assets` | `syncCrossReviewSkills`（`src/cli/commands/init.ts#syncCrossReviewSkills`） |
 | primary | `task-agent-host` | `legacy-worktree-cleanup.ts` 读取 task session 记录（#1357 S6 的边） |
 | archctx-closure | `hook-adapters` | `writePrivateConfiguration`（`architecture-configuration.ts:15`） |
-| cli-root | 已有 capability | `buildProgram` 注册各命令（`src/cli/index.ts:804-869`）：hook-adapters、adoption、contract-assets、codegraph-readiness、pm-dispatch、mcp-sidecar、refactor-program、operator、delegated-runs |
+| cli-root | 已有 capability | `buildProgram` 注册各命令（`src/cli/index.ts:804-869`）：hook-adapters、adoption、contract-assets、pm-dispatch、mcp-sidecar、refactor-program、operator、delegated-runs |
 
-CLI 根的扇出是真实的组合根结构，所以如实建模。`index.ts` 另外注册约 13 个命令文件（state、sprint、fleet、publication、task-agent、herdr、review、chatgpt、strategy、docs、run、tools）。集成步骤补上了这些命令的关系：workflow-state（state、sprint）、task-fleet、publication、task-agent-host（task-agent、herdr）、acceptance-review（review）、chatgpt-browser、strategy-reflection 与 root-router（docs）。run 归 contract-assets，tools 归 codegraph-readiness。
+CLI 根的扇出是真实的组合根结构，所以如实建模。`index.ts` 另外注册约 12 个命令文件（state、sprint、fleet、publication、task-agent、herdr、review、chatgpt、strategy、docs、run）。集成步骤补上了这些命令的关系：workflow-state（state、sprint）、task-fleet、publication、task-agent-host（task-agent、herdr）、acceptance-review（review）、chatgpt-browser、strategy-reflection 与 root-router（docs）。run 归 contract-assets。
 
 反向边（未声明为关系，记入 Backlog）：
 

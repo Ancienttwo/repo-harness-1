@@ -105,7 +105,9 @@ describe("gitignore managed block .repo-harness rule", () => {
       ".archcontext/refactor-decisions/*/",
       "",
     ].join("\n");
-    const releasedV032Base = GITIGNORE_MANAGED_BLOCK_CONTENT.replace(refactorDecisionsAllowlist, "");
+    const releasedV032Base = GITIGNORE_MANAGED_BLOCK_CONTENT
+      .replace(refactorDecisionsAllowlist, "")
+      .replace("!.archcontext/projections/\n", "!.archcontext/projections/\n.codegraph/\n.claude/.codegraph-state/\n");
     const retiredSection = ["", "# Retired runtime state that still exists; repo-harness upgrade lists these files", ".claude/.session-id", "tasks/current.md"];
     const releasedRetired = ["# BEGIN: repo-harness generated-runtime", releasedV032Base, ...retiredSection, "# END: repo-harness generated-runtime"].join("\n");
     expect(ensure(`before/\n${releasedRetired}\nafter/\n`.replaceAll("\n", "\r\n")))
@@ -129,7 +131,6 @@ describe("gitignore managed block .repo-harness rule", () => {
         ".ai/harness/chatgpt/delegations/stamp-slug/bundle/brief.md", // repo-harness-chatgpt delegate skill
         ".ai/harness/chatgpt/sessions/session-id/meta.json", // chatgpt-browser session-store.ts
         ".ai/harness/handoff/gptpro/gptpro-stamp-slug.md", // repo-harness-chatgpt delegate skill
-        ".ai/harness/mcp/index-events.jsonl", // mcp general-repo-access.ts
         ".ai/harness/backups/fs-transaction/entry", // fs-transaction.ts BACKUP_ROOT
         ".archcontext/refactor-decisions/recommendation.0123456789abcdef.json.tmp-123-456", // archctx atomic decision write temp
         ".archcontext/refactor-decisions/private.env", // unrelated local secret must stay ignored (I1)
@@ -197,6 +198,8 @@ describe("gitignore managed block .repo-harness rule", () => {
       ".ai/harness/sprint/",
       ".claude/.active-plan",
       ".claude/.plan-state/",
+      ".codegraph/",
+      ".claude/.codegraph-state/",
     ]) expect(lines).not.toContain(retired);
   });
 

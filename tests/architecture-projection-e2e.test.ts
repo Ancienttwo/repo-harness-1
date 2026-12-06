@@ -36,6 +36,8 @@ describe("AXR7 repo-harness architecture consumer", () => {
     const flows = yamlFiles(join(modelRoot, "flows"));
 
     expect(capabilities.length).toBeGreaterThan(0);
+    expect(nodes.some((node) => node.id === "capability.verification.codegraph-readiness")).toBe(false);
+    expect(nodes.some((node) => node.id === "external.codegraph")).toBe(false);
     expect(new Set(capabilities.map(node => node.id)).size).toBe(capabilities.length);
     expect(new Set(components.map(node => node.parent))).toEqual(new Set(capabilities.map(node => node.id)));
     // Structure, not inventory: a model change needs no edit here.
@@ -97,5 +99,6 @@ describe("AXR7 repo-harness architecture consumer", () => {
     // Projection preferences live in ~/.repo-harness/config.json. The generated
     // repository architecture keys had no reader and adoption retires them.
     expect(policy.architecture).toBeUndefined();
+    expect(policy.tooling).toBeUndefined();
   });
 });

@@ -400,10 +400,8 @@ an explicit list with `rh install --plugins <your plugins>,mcp`.
 Without the plugin, each command exits 1 and prints this repair.
 `rh mcp access set` needs no plugin.
 
-General repo reader/writer tools, snapshot and index consistency, and server profiles:
+General repo reader/writer tools, snapshot consistency, and server profiles:
 [`general-repo-mcp.md`](reference-configs/general-repo-mcp.md).
-Index-stale, CodeGraph-down, and rollback operations:
-[`general-repo-mcp-codegraph.md`](../deploy/runbooks/general-repo-mcp-codegraph.md).
 
 ## Reviewing work
 

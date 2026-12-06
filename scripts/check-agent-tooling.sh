@@ -26,11 +26,11 @@ if [[ ! -d "$AGENT_FLEET_SOURCE_DIR" ]]; then
 fi
 export REPO_HARNESS_AGENT_FLEET_SOURCE_DIR="$AGENT_FLEET_SOURCE_DIR"
 
-# CodeGraph and archctx belong to the architecture plugin. The selection comes
-# from the shared shell gate, once; the report below starts their binaries only
-# for `selected`. The plugin code that runs this probe (src/cli/tools/codegraph.ts)
-# passes --architecture-selected: its process already registered the plugin,
-# also while an install applies a selection that it records only after this run.
+# archctx belongs to the architecture plugin. The selection comes
+# from the shared shell gate, once; the report below starts its binary only
+# for `selected`. Callers that already registered the plugin pass
+# --architecture-selected (including while an install applies a selection that
+# it records only after this run).
 # shellcheck source=lib/architecture-plugin.sh
 . "$package_root/scripts/lib/architecture-plugin.sh"
 probe_args=()
@@ -69,11 +69,10 @@ let jsonOutput = false;
 let checkUpdates = false;
 let strictReadiness = false;
 let probeSkillsCli = false;
-let allowWindowsRepoLocalCodegraph = false;
 let hostMode = "both";
 
 function usage() {
-  console.log(`Usage: scripts/check-agent-tooling.sh [--json] [--check-updates] [--strict-readiness] [--probe-skills-cli] [--architecture-selected] [--allow-windows-repo-local-codegraph] [--host claude|codex|both]`);
+  console.log(`Usage: scripts/check-agent-tooling.sh [--json] [--check-updates] [--strict-readiness] [--probe-skills-cli] [--architecture-selected] [--host claude|codex|both]`);
 }
 
 for (let index = 0; index < argv.length; index += 1) {
@@ -92,10 +91,6 @@ for (let index = 0; index < argv.length; index += 1) {
   }
   if (arg === "--probe-skills-cli") {
     probeSkillsCli = true;
-    continue;
-  }
-  if (arg === "--allow-windows-repo-local-codegraph") {
-    allowWindowsRepoLocalCodegraph = true;
     continue;
   }
   if (arg === "--host") {
@@ -157,15 +152,6 @@ const SKILL_SURFACE_MANIFEST_PATH = path.join(PACKAGE_ROOT, "assets", "skill-com
 const AGENT_FLEET_SOURCE_LABEL = "package:agents/fleet";
 const AGENT_FLEET_DEFAULT_MANAGED = ["explorer", "deep-reasoner", "harness-evaluator"];
 const AGENT_FLEET_INSTALL_COMMAND = "rh run install-agent-fleet";
-const CODEGRAPH_PACKAGE = "@colbymchenry/codegraph";
-const CODEGRAPH_GLOBAL_INSTALL_COMMAND = `bun add -g ${CODEGRAPH_PACKAGE}`;
-const CODEGRAPH_LOCAL_INSTALL_COMMAND = "bun install";
-const CODEGRAPH_ENSURE_COMMAND = [
-  "scripts/ensure-codegraph.sh",
-].find((relPath) => fs.existsSync(path.join(REPO_ROOT, relPath)));
-const CODEGRAPH_ENSURE_BASH_COMMAND = CODEGRAPH_ENSURE_COMMAND
-  ? `bash ${CODEGRAPH_ENSURE_COMMAND}`
-  : null;
 const ARCHCTX_CLI_PACKAGE = "archctx";
 const ARCHCTX_CONTRACTS_PACKAGE = "archctx-contracts";
 const ARCHCTX_MODEL_DIR = ".archcontext/model";
@@ -1611,226 +1597,11 @@ function detectAgentFleet() {
   };
 }
 
-function detectCodeGraphMcp(host) {
-  const meta = HOSTS[host];
-  const content = readText(meta.configPath);
-  function claudeEntryResult(entry, source) {
-    if (!entry || typeof entry !== "object") return null;
-    if (entry.alwaysLoad === true) {
-      return {
-        status: "configured",
-        always_load: true,
-        tool_search: "always-load",
-        reason: `${source} contains a codegraph MCP server entry with alwaysLoad=true.`,
-      };
-    }
-    return {
-      status: "deferred",
-      always_load: false,
-      tool_search: "deferred",
-      reason: `${source} contains a codegraph MCP server entry, but alwaysLoad is not true; Claude Code MCP Tool Search may defer CodeGraph tools.`,
-    };
-  }
-  function claudeTextFallback(source, sourcePath) {
-    return {
-      status: "deferred",
-      always_load: false,
-      tool_search: "unknown",
-      reason: `${source} contains a codegraph MCP server entry at ${sourcePath}, but alwaysLoad could not be verified.`,
-    };
-  }
-
-  if (!content) {
-    if (host === "claude") {
-      const claudeRootConfig = path.join(HOME, ".claude.json");
-      const rootJson = readJson(claudeRootConfig);
-      const rootEntry = claudeEntryResult(rootJson?.mcpServers?.codegraph, `Claude root config at ${claudeRootConfig}`);
-      if (rootEntry) return rootEntry;
-      const rootContent = readText(claudeRootConfig);
-      if (/codegraph/i.test(rootContent)) {
-        return claudeTextFallback("Claude root config", claudeRootConfig);
-      }
-    }
-
-    return {
-      status: "missing",
-      reason: `No ${meta.label} config found at ${meta.configPath}.`,
-    };
-  }
-
-  if (host === "codex") {
-    if (/\[mcp_servers\.codegraph\]/.test(content)) {
-      return {
-        status: "configured",
-        reason: "Codex config contains a codegraph MCP server entry.",
-      };
-    }
-
-    return {
-      status: "missing",
-      reason: "Codex config does not contain a codegraph MCP server entry.",
-    };
-  }
-
-  const settingsJson = readJson(meta.configPath);
-  const settingsEntry = claudeEntryResult(settingsJson?.mcpServers?.codegraph, `Claude settings at ${meta.configPath}`);
-  if (settingsEntry) return settingsEntry;
-  if (/"mcpServers"\s*:\s*{[\s\S]*"codegraph"/i.test(content)) {
-    return claudeTextFallback("Claude settings", meta.configPath);
-  }
-
-  const claudeRootConfig = path.join(HOME, ".claude.json");
-  const rootJson = readJson(claudeRootConfig);
-  const rootEntry = claudeEntryResult(rootJson?.mcpServers?.codegraph, `Claude root config at ${claudeRootConfig}`);
-  if (rootEntry) return rootEntry;
-  const rootContent = readText(claudeRootConfig);
-  if (/"mcpServers"\s*:\s*{[\s\S]*"codegraph"/i.test(rootContent)) {
-    return claudeTextFallback("Claude root config", claudeRootConfig);
-  }
-
-  return {
-    status: "missing",
-    reason: "Claude config does not contain a codegraph MCP server entry.",
-  };
-}
-
-function parseCodeGraphProjectStatus(output) {
-  if (/Not initialized/i.test(output)) return "not-initialized";
-  if (/Index is up to date/i.test(output)) return "up-to-date";
-  if (/Pending Changes/i.test(output) || /Run "codegraph sync/i.test(output)) return "stale";
-  if (/CodeGraph Status/i.test(output)) return "unknown";
-  return "unavailable";
-}
-
-function codeGraphPackageDeclared() {
-  const pkg = readJson(path.join(REPO_ROOT, "package.json"));
-  if (!pkg || typeof pkg !== "object") return false;
-  return Boolean(
-    pkg.devDependencies?.[CODEGRAPH_PACKAGE] ||
-      pkg.dependencies?.[CODEGRAPH_PACKAGE] ||
-      pkg.optionalDependencies?.[CODEGRAPH_PACKAGE]
-  );
-}
-
-function codeGraphPlatformPackageName() {
-  return `${CODEGRAPH_PACKAGE}-${process.platform}-${process.arch}`;
-}
-
-function codeGraphPlatformBundleBin() {
-  if (process.platform === "win32") return null;
-  return path.join(REPO_ROOT, "node_modules", codeGraphPlatformPackageName(), "bin", "codegraph");
-}
-
-const CODEGRAPH_PACKAGE_BIN = { packageName: CODEGRAPH_PACKAGE, binName: "codegraph" };
 const ARCHCTX_PACKAGE_BIN = { packageName: ARCHCTX_CLI_PACKAGE, binName: ARCHCTX_CLI_PACKAGE };
 
-function resolveCodeGraphBinary() {
-  const allowRepoLocal = process.env.REPO_HARNESS_CODEGRAPH_ALLOW_REPO_LOCAL !== "0";
-  const allowGlobal = process.env.REPO_HARNESS_CODEGRAPH_ALLOW_GLOBAL !== "0";
-  const localOverride = process.env.REPO_HARNESS_CODEGRAPH_LOCAL_BIN;
-  const globalOverride = process.env.REPO_HARNESS_CODEGRAPH_GLOBAL_BIN;
-
-  let localBinPath = null;
-  if (localOverride) {
-    localBinPath = resolveWindowsLaunchTarget(localOverride, {
-      allowCheckoutLocal: allowWindowsRepoLocalCodegraph,
-      packageBin: CODEGRAPH_PACKAGE_BIN,
-      label: "REPO_HARNESS_CODEGRAPH_LOCAL_BIN",
-      failOnRefusal: true,
-    })?.path ?? null;
-  }
-  // On Windows, read-only probes must never execute checkout-supplied launchers
-  // (such as tracked node_modules/.bin/codegraph.exe) from the target repository;
-  // only explicit ensure --init / --sync callers opt into checkout-local lookup.
-  if (!localBinPath && allowRepoLocal && (process.platform !== "win32" || allowWindowsRepoLocalCodegraph)) {
-    const localCandidates = [
-      codeGraphPlatformBundleBin(),
-      path.join(REPO_ROOT, "node_modules", ".bin", "codegraph"),
-    ];
-    for (const candidate of localCandidates) {
-      const resolved = resolveWindowsLaunchTarget(candidate, {
-        allowCheckoutLocal: allowWindowsRepoLocalCodegraph,
-        packageBin: CODEGRAPH_PACKAGE_BIN,
-        label: "codegraph",
-      })?.path ?? null;
-      if (resolved) {
-        localBinPath = resolved;
-        break;
-      }
-    }
-  }
-
-  let globalBinPath = null;
-  if (allowGlobal) {
-    if (globalOverride) {
-      globalBinPath = resolveWindowsLaunchTarget(globalOverride, {
-        allowCheckoutLocal: false,
-        packageBin: CODEGRAPH_PACKAGE_BIN,
-        label: "REPO_HARNESS_CODEGRAPH_GLOBAL_BIN",
-        failOnRefusal: true,
-      })?.path ?? null;
-    } else {
-      globalBinPath = resolvePathCommand("codegraph", { packageBin: CODEGRAPH_PACKAGE_BIN });
-    }
-  }
-
-  if (localBinPath) {
-    return {
-      source: "local",
-      bin_path: localBinPath,
-      local_bin_path: localBinPath,
-      global_bin_path: globalBinPath,
-      global_fallback_used: false,
-    };
-  }
-
-  if (globalBinPath) {
-    return {
-      source: "global",
-      bin_path: globalBinPath,
-      local_bin_path: null,
-      global_bin_path: globalBinPath,
-      global_fallback_used: true,
-    };
-  }
-
-  return {
-    source: "missing",
-    bin_path: null,
-    local_bin_path: null,
-    global_bin_path: null,
-    global_fallback_used: false,
-  };
-}
-
-function codeGraphProbe(binPath, args, timeoutMs, probes, options = {}) {
-  const result = run(binPath, args, { timeoutMs, allowCheckoutLocal: options.allowCheckoutLocal === true, packageBin: CODEGRAPH_PACKAGE_BIN });
-  probes.push({
-    bin_path: binPath,
-    args,
-    status: result.status,
-    signal: result.signal,
-    error: result.error,
-    error_code: result.error_code,
-    timed_out: result.timed_out,
-  });
-  return result;
-}
-
-function codeGraphVersion(binPath, probes, options = {}) {
-  if (!binPath) return null;
-  const result = codeGraphProbe(binPath, ["--version"], 1000, probes, options);
-  if (result.ok) return result.stdout.trim() || null;
-  if (result.timed_out) {
-    const retry = codeGraphProbe(binPath, ["--version"], 1000, probes, options);
-    if (retry.ok) return retry.stdout.trim() || null;
-  }
-  return null;
-}
-
 /**
- * CodeGraph and archctx belong to the architecture plugin. Without it in the
- * recorded selection their detectors report this state and resolve or run no
+ * archctx belongs to the architecture plugin. Without it in the
+ * recorded selection its detector reports this state and resolves or runs no
  * binary.
  */
 function inactivePluginTool(name, managed) {
@@ -1841,133 +1612,6 @@ function inactivePluginTool(name, managed) {
     plugin: "architecture",
     readiness: "inactive",
     hook_policy: "do-not-block-hooks",
-  };
-}
-
-function detectCodeGraph(managed) {
-  if (!managed.selected) return inactivePluginTool("codegraph", managed);
-  const resolution = resolveCodeGraphBinary();
-  const cliPresent = Boolean(resolution.bin_path);
-  const allowLocalProbe = allowWindowsRepoLocalCodegraph && resolution.source === "local";
-  const probes = [];
-  const version = codeGraphVersion(resolution.bin_path, probes, { allowCheckoutLocal: allowLocalProbe });
-  const globalVersion = resolution.global_bin_path && resolution.global_bin_path !== resolution.bin_path
-    ? codeGraphVersion(resolution.global_bin_path, probes)
-    : resolution.source === "global"
-      ? version
-      : null;
-  const localVersion = resolution.source === "local" ? version : null;
-  const packageDeclared = codeGraphPackageDeclared();
-  const mcpHosts = {};
-
-  for (const host of SELECTED_HOSTS) {
-    mcpHosts[host] = {
-      label: HOSTS[host].label,
-      ...detectCodeGraphMcp(host),
-    };
-  }
-
-  const statusResult = cliPresent
-    ? codeGraphProbe(resolution.bin_path, ["status", "."], 1500, probes, { allowCheckoutLocal: allowLocalProbe })
-    : null;
-  const statusOutput = `${statusResult?.stdout || ""}\n${statusResult?.stderr || ""}`;
-  const indexPath = path.join(REPO_ROOT, ".codegraph");
-  const isDirectory = (candidate) => {
-    try { return fs.statSync(candidate).isDirectory(); } catch { return false; }
-  };
-  const indexInitialized = isDirectory(indexPath);
-  let parentIndex = null;
-  if (!indexInitialized) {
-    for (let parent = path.dirname(REPO_ROOT); ; parent = path.dirname(parent)) {
-      const candidate = path.join(parent, ".codegraph");
-      if (isDirectory(candidate)) { parentIndex = candidate; break; }
-      if (parent === path.dirname(parent)) break;
-    }
-  }
-  const projectIndexStatus = !cliPresent ? "unavailable"
-    : !indexInitialized ? "not-initialized" : parseCodeGraphProjectStatus(statusOutput);
-  const updateResult = cliPresent && checkUpdates
-    ? run("npm", ["view", CODEGRAPH_PACKAGE, "version", "--json"], { timeoutMs: 3000 })
-    : null;
-  const latestVersion = updateResult?.ok ? (parseJson(updateResult.stdout) || updateResult.stdout.trim().replace(/^"|"$/g, "")) : null;
-  const updateStatus = !checkUpdates
-    ? "not-checked"
-    : latestVersion && version
-      ? (String(latestVersion) === String(version) ? "up-to-date" : "update-available")
-      : "unknown";
-  const localDependencyMissing = packageDeclared && resolution.source === "global";
-  const status = !cliPresent
-    ? "missing"
-    : localDependencyMissing || projectIndexStatus === "not-initialized" || projectIndexStatus === "unavailable"
-      ? "partial"
-      : projectIndexStatus === "stale" || projectIndexStatus === "unknown"
-        ? "warning"
-        : "present";
-
-  return {
-    name: "codegraph",
-    status,
-    reason: !cliPresent
-      ? "CodeGraph CLI is not installed."
-      : localDependencyMissing
-        ? "CodeGraph global fallback is present, but this repo declares a local dev dependency that is not installed."
-        : projectIndexStatus === "not-initialized"
-          ? "CodeGraph CLI is present, but this repo has not been indexed."
-          : projectIndexStatus === "unavailable"
-            ? "CodeGraph CLI is present, but project index status could not be read."
-            : projectIndexStatus === "stale"
-              ? "CodeGraph CLI is present, but this repo index has pending changes."
-              : projectIndexStatus === "unknown"
-                ? "CodeGraph CLI is present, but this repo index status is unknown."
-                : "CodeGraph CLI and project index are ready.",
-    package: CODEGRAPH_PACKAGE,
-    primary_host: "codex",
-    cli_present: cliPresent,
-    source: resolution.source,
-    bin_path: resolution.bin_path,
-    local_bin_path: resolution.local_bin_path,
-    global_bin_path: resolution.global_bin_path,
-    global_fallback_used: resolution.global_fallback_used,
-    probes,
-    version,
-    local_version: localVersion,
-    global_version: globalVersion,
-    dependency_declared: packageDeclared,
-    drift: localVersion && globalVersion && localVersion !== globalVersion
-      ? { local: localVersion, global: globalVersion, using: resolution.source }
-      : null,
-    latest_version: latestVersion,
-    update_status: updateStatus,
-    update_reason: !checkUpdates
-      ? "Update checks were skipped."
-      : updateResult?.timed_out
-        ? "CodeGraph npm version check timed out."
-        : latestVersion && version
-          ? (String(latestVersion) === String(version) ? "Local CodeGraph matches npm latest." : "npm reports a newer CodeGraph version.")
-          : "CodeGraph update status is unknown.",
-    mcp_hosts: mcpHosts,
-    project_index: {
-      status: projectIndexStatus,
-      initialized: indexInitialized,
-      path: indexPath,
-      detail: parentIndex ? `No checkout-local index; parent index at ${parentIndex} is not this checkout's index.` : null,
-      command: "codegraph status .",
-    },
-    install_command: packageDeclared ? CODEGRAPH_LOCAL_INSTALL_COMMAND : CODEGRAPH_GLOBAL_INSTALL_COMMAND,
-    ensure_command: packageDeclared ? CODEGRAPH_ENSURE_BASH_COMMAND : null,
-    init_command: packageDeclared && CODEGRAPH_ENSURE_BASH_COMMAND ? `${CODEGRAPH_ENSURE_BASH_COMMAND} --init` : "codegraph init -i .",
-    sync_command: packageDeclared && CODEGRAPH_ENSURE_BASH_COMMAND ? `${CODEGRAPH_ENSURE_BASH_COMMAND} --sync` : "codegraph sync .",
-    upgrade_command: packageDeclared && CODEGRAPH_ENSURE_BASH_COMMAND ? `bun update @colbymchenry/codegraph && ${CODEGRAPH_ENSURE_BASH_COMMAND} --sync` : `bun add -g ${CODEGRAPH_PACKAGE}@latest && codegraph sync .`,
-    uninstall_command: "codegraph uninstall --target codex --location global --yes",
-    readiness: {
-      required_for: "codex-agent-code-navigation",
-      hook_policy: "do-not-block-hooks",
-      user_setup: "one-terminal-command-or-authorized-agent-action",
-    },
-    impact: {
-      code_navigation: status === "present" ? "full" : status === "warning" ? "stale-index" : "missing",
-      hook_correctness: "unaffected",
-    },
   };
 }
 
@@ -2027,8 +1671,8 @@ function bunExecutable() {
  * runnable command, with the resolved Node path, comes from
  * `rh arch projection status --json`. The selection is the
  * one that the shell gate read above: without `selected` the probe loads no
- * provider, `selected` is false, and the CodeGraph and archctx detectors
- * resolve and run no binary.
+ * provider, `selected` is false, and the archctx detector
+ * resolves and runs no binary.
  */
 function detectManagedArchctx() {
   const selection = process.env.REPO_HARNESS_ARCHITECTURE_SELECTION;
@@ -2184,7 +1828,6 @@ const report = {
     codex_automation_profile: detectCodexAutomationProfile(),
     obsidian_runtime_skills: detectObsidianRuntimeSkills(),
     agent_fleet: detectAgentFleet(),
-    codegraph: detectCodeGraph(managedArchctx),
     archctx: detectArchctx(managedArchctx),
   },
 };
@@ -2198,9 +1841,6 @@ if (strictReadiness && report.tools.herdr_skill.status !== "present") {
   // The skill source is `hc --skill`, so the update command cannot repair it until hc is present.
   const repairHcFirst = report.runtime_capabilities.herdr_core.status === "present" ? "" : "install hc first, then ";
   strictFailures.push(`Herdr skill readiness is ${report.tools.herdr_skill.status}; ${repairHcFirst}run ${report.tools.herdr_skill.install_command}`);
-}
-if (strictReadiness && ["missing", "partial"].includes(report.tools.codegraph.status)) {
-  strictFailures.push(`CodeGraph readiness is ${report.tools.codegraph.status}: ${report.tools.codegraph.reason}`);
 }
 if (strictReadiness && ["missing", "partial"].includes(report.tools.agent_fleet.status)) {
   strictFailures.push(`Agent fleet readiness is ${report.tools.agent_fleet.status}: ${report.tools.agent_fleet.reason}`);
@@ -2335,34 +1975,11 @@ function printText(result) {
   }
   console.log("");
 
-  const codegraph = result.tools.codegraph;
   const archctx = result.tools.archctx;
-  // Both tools follow the one recorded selection, so both are inactive together.
-  if (codegraph.readiness === "inactive") {
-    console.log(`CodeGraph [${codegraph.status}]\n  - ${codegraph.reason}\n`);
+  if (archctx.readiness === "inactive") {
     console.log(`ArchContext [${archctx.status}]\n  - ${archctx.reason}`);
     return;
   }
-  console.log(`CodeGraph [${codegraph.status}]`);
-  console.log(`  - CLI: ${codegraph.cli_present ? `present${codegraph.version ? ` (v${codegraph.version})` : ""} via ${codegraph.source}` : "missing"}`);
-  if (codegraph.drift) {
-    console.log(`  - Drift: local=${codegraph.drift.local}, global=${codegraph.drift.global}, using=${codegraph.drift.using}`);
-  }
-  for (const host of SELECTED_HOSTS) {
-    const entry = codegraph.mcp_hosts[host];
-    const suffix = entry.tool_search ? ` (${entry.tool_search})` : "";
-    console.log(`  - ${entry.label} MCP: ${entry.status}${suffix}`);
-  }
-  console.log(`  - Project index: ${codegraph.project_index.status}`);
-  console.log(`  - Updates: ${codegraph.update_status} (${codegraph.update_reason})`);
-  console.log(`  - Impact: code-navigation=${codegraph.impact.code_navigation}, hooks=${codegraph.impact.hook_correctness}`);
-  console.log(`  - Install deps: ${codegraph.install_command}`);
-  if (codegraph.ensure_command) {
-    console.log(`  - Ensure: ${codegraph.ensure_command}`);
-  }
-  console.log(`  - Init index: ${codegraph.init_command}`);
-  console.log(`  - Sync index: ${codegraph.sync_command}`);
-  console.log("");
 
   console.log(`ArchContext [${archctx.status}]${archctx.path_copy ? ` (PATH copy: ${archctx.path_copy.relation})` : ""}`);
   console.log(`  - Managed CLI: ${archctx.managed.status}${archctx.managed.version ? ` (v${archctx.managed.version})` : ""}${archctx.managed.bin_path ? ` at ${archctx.managed.bin_path}` : ""}; Node ${archctx.managed.node_range ?? "unknown"}; runnable command from ${archctx.managed.command_source}`);

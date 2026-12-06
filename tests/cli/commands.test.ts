@@ -75,7 +75,7 @@ describe("rh commands", () => {
   test("the gate accepts Commander's implicit help command where the CLI prints help", () => {
     const root = buildProgram();
     expect(checkSpan(root, "rh review help")).toEqual([]);
-    expect(checkSpan(root, "rh arch codegraph help")).toEqual([]);
+    expect(checkSpan(root, "rh arch refactor help")).toEqual([]);
     expect(checkSpan(root, "rh help")).toEqual([]);
     expect(checkSpan(root, "rh review help round")).toEqual([]);
     expect(checkSpan(root, "rh help review")).toEqual([]);
@@ -96,6 +96,7 @@ describe("rh commands", () => {
   test("an `rh arch` token that no subcommand registers must be a pass entry of the disposition table", () => {
     const root = buildProgram();
     expect(checkSpan(root, "rh arch nosuch")).toEqual(['arch_command_unknown: nosuch in "rh arch nosuch"']);
+    expect(checkSpan(root, "rh arch codegraph")).toEqual(['arch_command_unknown: codegraph in "rh arch codegraph"']);
     expect(checkSpan(root, "rh arch projection run --request-json x")).toEqual(['arch_command_owned: projection run. Use: rh arch projection check|plan|apply in "rh arch projection run"']);
     expect(checkSpan(root, "rh arch validate --format json")).toEqual([]);
     expect(checkSpan(root, "rh arch sync --check --json")).toEqual([]);

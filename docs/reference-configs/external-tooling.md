@@ -6,7 +6,6 @@ skill routing lives in `docs/reference-configs/agentic-development-flow.md`.
 - `Waza` supplies `/think`, `/hunt`, and `/check` for daily small/medium work
 - `hai-stack` supplies `geju` for live, pre-contract exploration; only its frozen output enters a contract
 - Codex automation requires `health`, `check`, and `mermaid` from `~/.codex/skills`
-- `CodeGraph` is required agent readiness for code navigation and impact tracing
 - repo-harness's packaged `agent_fleet` supplies the delegation loop's global agent definitions (`explorer`, `deep-reasoner`, `harness-evaluator`) for both hosts
 
 Waza is Codex-first in this contract. `~/.codex/skills` is the Codex runtime
@@ -25,8 +24,7 @@ consulted again for that task.
 
 `rh install` is allowed to bootstrap the workflow-owned global runtime
 in one pass: the `rh` CLI, user-level Codex/Claude hook adapters, Waza
-(`think`, `hunt`, `check`, `health`), Mermaid, and CodeGraph CLI
-configuration. The bootstrap path must not silently install unrelated
+(`think`, `hunt`, `check`, `health`), and Mermaid. The bootstrap path must not silently install unrelated
 toolchains or Claude marketplace plugins. User-managed plugins remain outside
 repo-harness installation.
 
@@ -106,7 +104,7 @@ starts no package install.
 
 `rh update` is a reconciliation command, not a best-effort package
 install. It verifies the installed package's exact `archctx` and
-`archctx-contracts` dependencies, package-local CodeGraph, compatible ArchContext
+`archctx-contracts` dependencies, compatible ArchContext
 Node runtime, and capability handshake. A stale Bun global dependency tree is
 reported with explicit remove/install recovery commands; update does not remove
 a working CLI before a replacement is known-good. Mutable third-party
@@ -279,9 +277,6 @@ The detector intentionally avoids side-effecting commands. It does not run:
 
 - `npx skills check`
 - `npx skills update`
-- `codegraph init`
-- `codegraph sync`
-- `codegraph install`
 
 With `--check-updates`, Waza update checks fetch upstream GitHub raw
 `SKILL.md` and shared `rules/` files, then compare versions/hashes against each
@@ -338,19 +333,6 @@ runtime copy:
 rsync -a --delete ~/.agents/skills/geju/ ~/.codex/skills/geju/
 diff -qr ~/.agents/skills/geju ~/.codex/skills/geju
 ```
-
-### CodeGraph
-
-`CodeGraph` is required readiness for agent code navigation. It speeds up
-Codex and Claude exploration for indexed TypeScript and other supported languages, but it
-does not replace `.ai/context/capabilities.json`, workflow checks, tests,
-the architecture model, or shell-script review.
-
-This self-host repo vendors CodeGraph as a dev dependency so `bun install`
-materializes `node_modules/.bin/codegraph`; its source-only
-`scripts/ensure-codegraph.sh` can manage the local index. Generated downstream
-repos keep the global MCP installer default and should use the `codegraph`
-command directly unless local policy explicitly opts into vendoring.
 
 ### Runtime Ownership Boundary
 
@@ -492,54 +474,6 @@ script reports unsupported link-mode and tells the caller to use copy-mode.
 `REPO_HARNESS_LINK_INSTALLED_COPIES=0` uses copy-mode and requires `rsync`; if
 `rsync` is missing, the script reports unsupported copy-mode instead of a
 generic command failure.
-
-Read-only check:
-
-```bash
-codegraph status .
-```
-
-Local index mutation:
-
-```bash
-codegraph init -i .
-codegraph sync .
-```
-
-`rh` no longer writes host-config CodeGraph MCP or permission entries.
-`rh update` removes unchanged `rh`-recorded CodeGraph host entries for the
-selected `--target` through the host-config ledger while preserving
-user-edited and unrecorded entries.
-
-For troubleshooting only, inspect host config snippets without writing:
-
-```bash
-codegraph install --print-config codex
-codegraph install --print-config claude
-```
-
-Project-local indexes are ignored runtime state:
-
-```bash
-codegraph init -i .
-codegraph status .
-```
-
-Before non-trivial code work, agents should sync the local index and use it for
-P1/P2 discovery:
-
-```bash
-codegraph sync .
-codegraph context "<task>"
-codegraph query <symbol> --json
-codegraph callers <symbol> --json
-codegraph callees <symbol> --json
-codegraph impact <symbol> --json
-```
-
-For this repo, do not treat `codegraph affected` as an authoritative test
-selector. Many tests execute scripts by path or subprocess rather than import
-edges, so run the repo verification commands instead.
 
 ### Bash Output and RTK
 
@@ -758,12 +692,6 @@ rsync -a --delete ~/.agents/skills/geju/ ~/.codex/skills/geju/
 diff -qr ~/.agents/skills/geju ~/.codex/skills/geju
 ```
 
-### CodeGraph
-
-```bash
-bun add -g @colbymchenry/codegraph@1.6.4 && codegraph sync . && codegraph status .
-```
-
 ## Agent Fleet
 
 `agent_fleet` is a repo-harness-owned package surface declared in
@@ -961,8 +889,7 @@ to native-role-routing `invalid` and receives no implementation boundary.
 
 ### `install_mode`: self-host vs. downstream
 
-`install_mode` has the same self-host/downstream split as `codegraph`'s
-`install_mode`:
+`install_mode` follows a self-host/downstream split:
 
 - This repo's own `.ai/harness/policy.json` sets
   `"install_mode": "auto-install-on-init"` — the scaffold helper
@@ -1038,7 +965,7 @@ reports packaged files as `up-to-date`.
 ### Readiness
 
 `rh run check-agent-tooling --host both --strict-readiness` reports
-`agent_fleet` alongside `codegraph`. With `--check-updates`, it compares each
+`agent_fleet` alongside `archctx`. With `--check-updates`, it compares each
 installed Claude-side `.md` against the packaged source hash without network
 access. When a file differs from that source, it consults the ledger's
 `user_managed` records that `--accept-user-managed` wrote: a record whose
@@ -1088,7 +1015,7 @@ never call the export. They take capability identity from the node id:
 `capability.<domain>.<name>` gives `<domain>-<name>` and its module document.
 Path ownership under `archcontext` comes only from the
 package-local archctx `resolve --paths-from` command. One process resolves one batch of
-paths. It runs in-process and reads no CodeGraph index. The pre-edit hook,
+paths. It runs in-process and reads no code-facts index. The pre-edit hook,
 Effective State, `rh capability resolve match` and `rh capability context` all use
 this route. If archctx cannot run, Effective State reports the
 `capability_ownership:unavailable` blocker. A model fault or an ownership fault
@@ -1243,7 +1170,8 @@ root. Inspect
 `rh arch projection publish status` with that same state dir;
 another state dir reports an empty state. For initial setup, run `once`. If
 the archctx result reports missing code facts, read `data.worktreePath` from
-`status`, run `codegraph init -y <worktreePath>`, then run `once` again. Initialize only that
+`status`, run `rh arch index seed --json` in that writer-owned worktree, then
+run `once` again. Initialize only that
 writer-owned worktree. Do not index other workspaces.
 Inspect facts again if archctx reports a stale index after the base moves; the
 command does not invent a repair.
@@ -1286,7 +1214,7 @@ changed owned paths against the merge-base of the effective `review_base`.
 It includes staged, unstaged and untracked paths. With no changed owned path,
 it calls no checkpoint. Each archctx call (ownership resolve or checkpoint)
 has a 3 s deadline. The Git calls that build the review subject keep their own
-timeouts. Checkpoint needs no CodeGraph index. Dependency and flow debt stay
+timeouts. Checkpoint needs no code-facts index. Dependency and flow debt stay
 in CI.
 
 One module selects, formats and dedupes the notice. It emits at most three
@@ -1343,18 +1271,15 @@ with `rh arch projection check --json` (or `rh arch sync --check --json`).
 repo-harness keeps no second candidate, receipt or approval store.
 
 Managed install and update verify the exact pinned `archctx` and
-`archctx-contracts` package versions, package-local CodeGraph, compatible Node
+`archctx-contracts` package versions, compatible Node
 runtime and `capabilities --json` handshake. ArchContext runs in-process, so
 install, update and worktree cleanup manage no background service.
 
-Worktree CodeGraph bootstrap runs `rh arch index seed --timeout-ms <ms> --json`.
-In a primary checkout with an existing `.codegraph/codegraph.db`, it refreshes
+Worktree code-facts bootstrap runs `rh arch index seed --timeout-ms <ms> --json`.
+In a primary checkout with an existing code-facts index, it refreshes
 the shared base index without initializing a missing primary index. In a linked
-worktree, it seeds from that shared base and falls back to package-local
-CodeGraph init only when `index seed` returns `AC_CODE_FACTS_UNAVAILABLE`
-(`index-missing` or `index-base-building`) on an absent or empty `.codegraph`
-directory. An occupied, symlinked or `AC_CODE_FACTS_NOT_READY` `.codegraph`
-directory fails closed without overwriting files.
+worktree, it seeds from that shared base and fails closed on an occupied,
+symlinked, or `AC_CODE_FACTS_NOT_READY` index directory without overwriting files.
 
 The runtime snapshot excludes `.ai/harness/**`, so concurrent harness receipts
 and traces cannot invalidate a provider snapshot.
@@ -1454,8 +1379,8 @@ semantics. The retired `archcontext-boundaries-v1` format is rejected.
 repo-harness supplies pure-Git refactor evidence on demand through `archctx@0.18.6`
 in-process commands (`scan`, `decide`, `verify`). No hook scans for it and no
 setting enables it. The Bot reads the evidence and decides whether to schedule
-work or ask the user. Incomplete import coverage returns `proof_required` with a
-`codegraph init` hint (or a `--import-node-limit` hint on
+work or ask the user. Incomplete import coverage returns `proof_required` with an
+`rh arch index seed --json` hint (or a `--import-node-limit` hint on
 `code-facts-import-limit`). The read commands never create an index, model, plan
 or code edit.
 

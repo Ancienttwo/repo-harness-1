@@ -891,20 +891,20 @@ describe('setup check command', () => {
             reason: 'planner is missing from all requested hosts.',
             install_command: 'install-planner',
           },
-          codegraph: {
-            name: 'codegraph',
+          updater: {
+            name: 'updater',
             status: 'present',
             reason: 'ready',
             update_status: 'update-available',
-            upgrade_command: 'upgrade-codegraph',
+            upgrade_command: 'upgrade-updater',
           },
         }),
       });
 
       expect(report.checks.find((entry) => entry.id === 'tooling.planner')?.status).toBe('needs_agent');
       expect(report.agent_actions.find((entry) => entry.id === 'tooling.planner.repair')?.command).toBe('install-planner');
-      expect(report.agent_actions.find((entry) => entry.id === 'tooling.codegraph.update')?.command).toBe(
-        'upgrade-codegraph',
+      expect(report.agent_actions.find((entry) => entry.id === 'tooling.updater.update')?.command).toBe(
+        'upgrade-updater',
       );
     });
   });
@@ -1046,7 +1046,8 @@ describe('setup check builder', () => {
         env: { ...process.env, HOME: home },
         statusReport: baseStatusReport({ managedEntryCount: 11 }),
         doctorReport: baseDoctorReport([
-          { id: 'codegraph-index', describe: 'CodeGraph project index', status: 'warn', detail: 'index=stale; remediation=bash scripts/ensure-codegraph.sh --sync' },
+          { id: 'repo-hook-scripts', describe: 'Repository hook scripts', status: 'warn', detail: 'missing hook scripts; remediation=rh init' },
+          { id: 'codegraph-index', describe: 'Retired CodeGraph row', status: 'warn', detail: 'remediation=ignored' },
         ]),
         toolingReport: baseToolingReport({
           agent_fleet: { name: 'agent_fleet', status: 'missing', reason: 'none', install_command: 'rh run install-agent-fleet' },
@@ -1058,7 +1059,8 @@ describe('setup check builder', () => {
       expect(build.check_actions.get('status.adapter.codex')?.id).toBe('adapter.codex.install');
       expect(commandFor('status.adapter.codex')).toBe('rh install --target codex --location global');
       expect(build.check_actions.has('status.adapter.claude')).toBe(false);
-      expect(commandFor('doctor.codegraph-index')).toBe('bash scripts/ensure-codegraph.sh --sync');
+      expect(commandFor('doctor.repo-hook-scripts')).toBe('rh init');
+      expect(build.check_actions.has('doctor.codegraph-index')).toBe(false);
       expect(commandFor('tooling.agent_fleet')).toBe('rh run install-agent-fleet');
       expect(build.check_actions.get('global-rules.codex')?.id).toBe('global-rules.insert');
       expect(build.check_actions.get('global-rules.claude')?.id).toBe('global-rules.insert');
