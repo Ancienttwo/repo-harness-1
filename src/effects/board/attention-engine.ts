@@ -11,7 +11,7 @@ import type { BoardV1 } from '../../core/board/board';
 import type { BoardReapResultV1 } from '../../core/board/reap';
 import { BoardSourceError } from '../../core/board/source';
 import type { PublicationMergeFailure } from '../publication/merge-executor';
-import type { BoardCloseoutV1 } from './closeout';
+import { isBlockedByIgnoredWorktreeReason, type BoardCloseoutV1 } from './closeout';
 import { BoardCollectError, GhOutputLimitError } from './collect';
 import type { BoardMergeResultV1 } from './merge';
 
@@ -51,6 +51,8 @@ export interface AttentionEnginePortsV1 {
 
 /** Retry interval for clearable merge refusals (exits 3, 4, 6) and transient merge errors (#3901). */
 export const ENGINE_MERGE_REFUSAL_RETRY_MS = 5 * 60_000;
+/** Short follow-up wake delay when an already-due merge retry loses the single merge slot (#4039). */
+export const ENGINE_DUE_MERGE_RETRY_WAKE_MS = 1_000;
 
 export type AttentionEngineActLogV1 =
   | { readonly action: 'relay_fail' | 'relay_ci_red'; readonly pr: number; readonly terminal: string; readonly outcome: 'sent' | 'failed'; readonly detail: string | null }
@@ -260,9 +262,13 @@ export function createAttentionEngineRunner(ports: AttentionEnginePortsV1): Atte
     }
 
     // 3. Merge at most one eligible PR outside any refusal retry interval through `rh board merge` (`--all` is deferred).
+    // Prefer unattempted eligible heads first, then the oldest due retry (tie-breaking by board order) so a persistent
+    // refusal never starves other eligible PRs on deadline-only wakes (#4039).
     let mergedPr: number | null = null;
     if (plan.merges.length > 0 && isActive()) {
-      let selected: EngineMergeV1 | null = null;
+      let unattempted: EngineMergeV1 | null = null;
+      let oldestDueRetry: { readonly candidate: EngineMergeV1; readonly retry_at_ms: number } | null = null;
+      let dueRetryCount = 0;
       for (const candidate of plan.merges) {
         const key = `${candidate.pr}:${candidate.head_sha}`;
         if (permanentMergeKeys.has(key)) {
@@ -270,14 +276,22 @@ export function createAttentionEngineRunner(ports: AttentionEnginePortsV1): Atte
           continue;
         }
         const cooldown = retryableMergeCooldowns.get(key);
-        if (cooldown !== undefined && nowMs < cooldown.retry_at_ms) {
+        if (cooldown === undefined) {
+          if (unattempted === null) unattempted = candidate;
+          continue;
+        }
+        if (nowMs < cooldown.retry_at_ms) {
           suppressRuleForPr(attention, 'A11', candidate.pr, suppressed);
           trackWake(cooldown.retry_at_ms);
           continue;
         }
-        selected = candidate;
-        break;
+        dueRetryCount += 1;
+        if (oldestDueRetry === null || cooldown.retry_at_ms < oldestDueRetry.retry_at_ms) {
+          oldestDueRetry = { candidate, retry_at_ms: cooldown.retry_at_ms };
+        }
       }
+      const selected = unattempted ?? oldestDueRetry?.candidate ?? null;
+      const unselectedDueRetry = selected !== null && (unattempted !== null ? dueRetryCount > 0 : dueRetryCount > 1);
       if (selected !== null) {
         const target = selected;
         const key = `${target.pr}:${target.head_sha}`;
@@ -412,6 +426,10 @@ export function createAttentionEngineRunner(ports: AttentionEnginePortsV1): Atte
             notices.push(Object.freeze({ priority: 'P1', text: `PR #${target.pr} merge failed: ${detail}` }));
           }
         }
+        // A due retry that lost the single merge slot schedules the prompt follow-up wake; trackWake keeps the earliest deadline (#4039).
+        if (unselectedDueRetry) {
+          trackWake(nowMs + ENGINE_DUE_MERGE_RETRY_WAKE_MS);
+        }
       }
     }
 
@@ -452,10 +470,18 @@ export function createAttentionEngineRunner(ports: AttentionEnginePortsV1): Atte
           outcome: summary.allClean ? 'closed' : 'kept',
           detail: summary.detail,
         }));
-        if (worktreeRemoved && allPanesClosed) {
+        const keptForIgnoredData = allPanesClosed
+          && result.worktree.outcome === 'kept'
+          && isBlockedByIgnoredWorktreeReason(result.worktree.reason);
+        if ((worktreeRemoved || keptForIgnoredData) && allPanesClosed) {
           pendingCloseouts.delete(pr);
-          if (a9Terminals.length > 0) completedCloseoutTerminals.set(pr, a9Terminals.join(','));
-          notices.push(Object.freeze({ priority: 'P3', text: `PR #${pr} closeout: ${summary.detail}` }));
+          const terminalKey = a9Terminals.length > 0
+            ? a9Terminals.join(',')
+            : result.panes.map(pane => pane.address).sort().join(',');
+          if (terminalKey !== '') completedCloseoutTerminals.set(pr, terminalKey);
+          if (prior?.last_notice !== summary.detail) {
+            notices.push(Object.freeze({ priority: 'P3', text: `PR #${pr} closeout: ${summary.detail}` }));
+          }
         } else {
           pendingCloseouts.set(pr, { last_notice: summary.detail });
           if (prior?.last_notice !== summary.detail) {
