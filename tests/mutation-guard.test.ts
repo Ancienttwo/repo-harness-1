@@ -8,7 +8,8 @@ import { test as testWithContext } from 'node:test';
 import { ANTIGRAVITY_GUARD_DENIAL } from '../src/cli/hook/host-adapter';
 import { runBashMutationGuard } from '../src/cli/hook/mutation-bash';
 import { runMutationGuard } from '../src/cli/hook/mutation-guard';
-import { bashSafetyDenial, ledgerCreated, registerInstallLedger, underRoot, windowsAntigravitySafetyDenial } from '../src/cli/hook/safety-hook';
+import { bashSafetyDenial, ledgerCreated, registerInstallLedger, sandboxedBashSafetyDenial, underRoot, windowsAntigravitySafetyDenial } from '../src/cli/hook/safety-hook';
+import { SEAT_SANDBOX_ENV, SEAT_SANDBOX_POLICY_ENV, prepareSeatSandboxLaunch } from '../src/effects/runtime/seat-sandbox';
 import { createdPaths } from '../src/effects/host-config/path-records';
 import { hostConfigPaths } from '../src/effects/host-config/store';
 import { getRoute } from '../src/cli/hook/route-registry';
@@ -1018,4 +1019,177 @@ describe('safety hook: edit route', () => {
       expect(guard({ tool_input: { command } })).toEqual(clean);
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   }, 30_000);
+});
+
+describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
+  posixOnly('spoofed sandbox markers outside a real sandbox keep full UserFileGuard protection', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'mutation-spoof-sandbox-')));
+    try {
+      const cwd = join(root, 'repo');
+      const home = join(root, 'home');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      initRepo(cwd);
+
+      for (const env of [
+        { HOME: home, [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: '/nonexistent/policy.sb' },
+        { HOME: home, [SEAT_SANDBOX_ENV]: 'linux' },
+      ]) {
+        const res = runBashMutationGuard({
+          repoRoot: cwd,
+          payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } },
+          identity: hookIdentity({ host: 'claude' }),
+          env,
+        });
+        expect(res.exitCode).toBe(2);
+        expect(res.stderr).toContain('[UserFileGuard]');
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  posixOnly('verified Linux bwrap mountinfo delegates I2 to the kernel while keeping RecursiveDeleteGuard and CredentialGuard', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'mutation-linux-sandbox-')));
+    try {
+      const cwd = join(root, 'repo');
+      const home = join(root, 'home');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      initRepo(cwd);
+
+      const env = { HOME: home, [SEAT_SANDBOX_ENV]: 'linux' };
+      const validMountInfo = `29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw\n`;
+      const spoofedMountInfo = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
+      const runLinux = (command: string, mountInfo: string) => runBashMutationGuard(
+        { repoRoot: cwd, payload: { cwd, tool_input: { command } }, identity: hookIdentity({ host: 'claude' }), env },
+        'linux',
+        { readLinuxMountInfo: () => mountInfo },
+      );
+
+      // Verified Linux sandbox skips UserFileGuard (I2 delegated to bwrap).
+      expect(runLinux(`rm ${OUTSIDE}`, validMountInfo).exitCode).toBe(0);
+      expect(sandboxedBashSafetyDenial(`rm ${OUTSIDE}`, cwd, { repoRoot: cwd, env, host: 'claude' })).toBeNull();
+
+      // RecursiveDeleteGuard and CredentialGuard stay active in the thin advisory layer.
+      const rec = runLinux('rm -rf .', validMountInfo);
+      expect(rec.exitCode).toBe(2);
+      expect(rec.stderr).toContain('[RecursiveDeleteGuard]');
+      for (const cmd of ['env', 'printenv', 'cat .env', 'cat ~/.claude/.credentials.json']) {
+        const cred = runLinux(cmd, validMountInfo);
+        expect({ cmd, exitCode: cred.exitCode }).toEqual({ cmd, exitCode: 2 });
+        expect(cred.stderr).toContain('[CredentialGuard]');
+      }
+
+      // Spoofed mountinfo fails closed back to full UserFileGuard.
+      const spoofed = runLinux(`rm ${OUTSIDE}`, spoofedMountInfo);
+      expect(spoofed.exitCode).toBe(2);
+      expect(spoofed.stderr).toContain('[UserFileGuard]');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('Windows never activates the thin sandbox gate even when sandbox env markers are set', () => {
+    withWindowsAntigravityFixture(({ source, outside }) => {
+      const cwd = dirname(source);
+      const env = { [SEAT_SANDBOX_ENV]: 'linux', [SEAT_SANDBOX_POLICY_ENV]: '/tmp/fake.sb' };
+      const agy = runBashMutationGuard({
+        repoRoot: cwd,
+        payload: { cwd, tool_input: { command: `del "${outside}"` } },
+        identity: hookIdentity({ host: 'antigravity' }),
+        env,
+      }, 'win32', { readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${cwd} rw - tmpfs tmpfs rw` });
+      expect(agy.exitCode).toBe(2);
+      expect(agy.stderr).toContain('[UserFileGuard]');
+
+      const claudeOutside = process.platform === 'win32' ? process.execPath : OUTSIDE;
+      const claude = runBashMutationGuard({
+        repoRoot: cwd,
+        payload: { cwd, tool_input: { command: `rm "${claudeOutside}"` } },
+        identity: hookIdentity({ host: 'claude' }),
+        env,
+      }, 'win32', { readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${cwd} rw - tmpfs tmpfs rw` });
+      expect(claude.exitCode).toBe(2);
+      expect(claude.stderr).toContain('[UserFileGuard]');
+    });
+  });
+
+  test.skipIf(process.platform !== 'darwin')('live macOS Seatbelt hook delegates UserFileGuard to Seatbelt while keeping RecursiveDeleteGuard and CredentialGuard', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'mutation-seatbelt-live-')));
+    try {
+      const cwd = join(root, 'repo');
+      const home = join(root, 'home');
+      const scratch = join(root, 'tmp');
+      const policies = join(root, 'policies');
+      for (const dir of [cwd, home, scratch]) mkdirSync(dir, { recursive: true });
+      initRepo(cwd);
+
+      const prepared = prepareSeatSandboxLaunch({
+        host: 'claude',
+        editScope: 'workspace',
+        homeDir: home,
+        tmpDir: scratch,
+        repoRoot: cwd,
+        policyDir: policies,
+        commandArgv: [process.execPath, HOOK_ENTRY, 'PreToolUse', '--route', 'bash'],
+        platform: 'darwin',
+      });
+      if (prepared.platform !== 'darwin') throw new Error('Expected darwin');
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: home,
+        TMPDIR: scratch,
+        HOOK_HOST: 'claude',
+        [SEAT_SANDBOX_ENV]: 'darwin',
+        [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath,
+      };
+      const payloadFor = (command: string) => JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        cwd,
+        tool_input: { command },
+      });
+
+      const runInSeatbelt = (command: string) => spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
+        cwd,
+        env: baseEnv,
+        input: payloadFor(command),
+        encoding: 'utf8',
+      });
+
+      // Inside real Seatbelt: UserFileGuard is delegated to the OS kernel.
+      const outsideInSandbox = runInSeatbelt(`rm ${OUTSIDE}`);
+      expect(outsideInSandbox.status, outsideInSandbox.stderr).toBe(0);
+
+      // Inside real Seatbelt: RecursiveDeleteGuard and CredentialGuard (incl. A1 security CLI and active-host auth) stay active.
+      const recInSandbox = runInSeatbelt('rm -rf .');
+      expect(recInSandbox.status).toBe(2);
+      expect(recInSandbox.stderr).toContain('[RecursiveDeleteGuard]');
+      for (const cmd of [
+        'env',
+        'printenv',
+        'security dump-keychain',
+        'security find-generic-password -s x -w',
+        'cat ~/.claude/.credentials.json',
+      ]) {
+        const cred = runInSeatbelt(cmd);
+        expect({ cmd, status: cred.status }).toEqual({ cmd, status: 2 });
+        expect(cred.stderr).toContain('[CredentialGuard]');
+      }
+
+      // Same env markers + real 0400 policy OUTSIDE Seatbelt: spoofed marker fails closed back to UserFileGuard.
+      const spoofedOutside = spawnSync(process.execPath, [HOOK_ENTRY, 'PreToolUse', '--route', 'bash'], {
+        cwd,
+        env: baseEnv,
+        input: payloadFor(`rm ${OUTSIDE}`),
+        encoding: 'utf8',
+      });
+      expect(spoofedOutside.status).toBe(2);
+      expect(spoofedOutside.stderr).toContain('[UserFileGuard]');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

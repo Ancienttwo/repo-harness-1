@@ -1,8 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { piAgentDir } from '../pi-agent-dir';
 import {
@@ -14,11 +15,14 @@ import {
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  isLinuxSeatSandboxMountInfo,
+  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
   type SeatSandboxEditScope,
   type SeatSandboxHost,
+  type SeatSandboxPlatform,
   type SeatSandboxProfileV1,
 } from '../../core/security/seat-sandbox';
 
@@ -35,6 +39,8 @@ export {
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  isLinuxSeatSandboxMountInfo,
+  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
@@ -1128,4 +1134,94 @@ export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): 
     argv,
     env: wrapper.env,
   };
+}
+
+export interface ActiveSeatSandboxProbeOptions {
+  readonly platform?: string;
+  /** Override the macOS nested-Seatbelt kernel probe in unit tests. */
+  readonly probeDarwinSeatbelt?: () => boolean;
+  /** Override `/proc/self/mountinfo` reads on Linux in unit tests. */
+  readonly readLinuxMountInfo?: () => string | null;
+}
+
+function defaultProbeDarwinSeatbelt(): boolean {
+  try {
+    const result = spawnSync(DEFAULT_SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+    });
+    return result.status === 71 && /sandbox_apply|Operation not permitted/u.test(result.stderr ?? '');
+  } catch {
+    return false;
+  }
+}
+
+function defaultReadLinuxMountInfo(): string | null {
+  try {
+    return readFileSync('/proc/self/mountinfo', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify via OS kernel state whether the current process is running inside an
+ * active repo-harness OS seat sandbox (`darwin` Seatbelt or `linux` `bwrap`).
+ *
+ * Fails closed (`null`) on spoofed env markers, invalid or writable policy
+ * files, permissive sandboxes, Windows, or any probe error.
+ */
+export function detectActiveSeatSandbox(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ActiveSeatSandboxProbeOptions = {},
+): SeatSandboxPlatform | null {
+  const platform = options.platform ?? process.platform;
+  const marker = env[SEAT_SANDBOX_ENV];
+  if (platform === 'darwin') {
+    if (marker !== 'darwin') return null;
+    const policyPath = env[SEAT_SANDBOX_POLICY_ENV];
+    if (!policyPath || !isAbsolute(policyPath) || !policyPath.endsWith('.sb')
+      || policyPath.includes('\0') || policyPath.includes('\n') || policyPath.includes('\r')) {
+      return null;
+    }
+    try {
+      const stat = lstatSync(policyPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return null;
+      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
+      if ((stat.mode & 0o777) !== 0o400) return null;
+      const policyText = readFileSync(policyPath, 'utf8');
+      if (!isSeatSandboxPolicyTextValid(policyText)) return null;
+    } catch {
+      return null;
+    }
+    const probe = options.probeDarwinSeatbelt ?? defaultProbeDarwinSeatbelt;
+    try {
+      return probe() ? 'darwin' : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (platform === 'linux') {
+    if (marker !== 'linux') return null;
+    const rawHome = env.HOME ?? homedir();
+    if (!rawHome || !isAbsolute(rawHome)) return null;
+    let canonicalHome: string;
+    try {
+      canonicalHome = realpathSync(rawHome);
+    } catch {
+      return null;
+    }
+    const readMountInfo = options.readLinuxMountInfo ?? defaultReadLinuxMountInfo;
+    let mountInfo: string | null;
+    try {
+      mountInfo = readMountInfo();
+    } catch {
+      return null;
+    }
+    if (typeof mountInfo !== 'string' || mountInfo.length === 0) return null;
+    return isLinuxSeatSandboxMountInfo(mountInfo, canonicalHome) ? 'linux' : null;
+  }
+
+  return null;
 }

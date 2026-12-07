@@ -772,3 +772,53 @@ export function buildLandlockRuleset(profile: SeatSandboxProfileV1): SeatLandloc
     allowedAuthPaths: profile.allowedAuthFiles,
   });
 }
+
+const SEAT_SANDBOX_SBPL_REQUIRED_PREFIX = `${SEAT_SANDBOX_SBPL_HEADER}\n(version 1)\n(allow default)\n(deny file-write*)\n`;
+
+/**
+ * Verify that a macOS Seatbelt `.sb` policy file carries the repo-harness
+ * header, default file-write deny, and I1 `file-read-data` deny block without
+ * an unconditional `(allow file-write*)` rule.
+ */
+export function isSeatSandboxPolicyTextValid(policyText: string): boolean {
+  return policyText.startsWith(SEAT_SANDBOX_SBPL_REQUIRED_PREFIX)
+    && policyText.includes('\n(deny file-read-data\n')
+    && !policyText.includes('(allow file-write*)');
+}
+
+function unescapeProcMountField(value: string): string {
+  return value.replace(/\\([0-7]{3})/gu, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+/**
+ * Verify from `/proc/self/mountinfo` text that Linux `bwrap` isolation is
+ * active for `canonicalHomeDir`: the topmost mount for `/` is read-only (`ro`)
+ * and the topmost mount for `canonicalHomeDir` is a `tmpfs` overlay.
+ */
+export function isLinuxSeatSandboxMountInfo(mountInfoText: string, canonicalHomeDir: string): boolean {
+  if (!canonicalHomeDir.startsWith('/') || canonicalHomeDir === '/' || canonicalHomeDir.endsWith('/')
+    || canonicalHomeDir.includes('\0') || canonicalHomeDir.includes('\n') || canonicalHomeDir.includes('\r')) {
+    return false;
+  }
+  let rootReadOnly = false;
+  let homeIsTmpfs = false;
+  for (const rawLine of mountInfoText.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const sepIdx = line.indexOf(' - ');
+    if (sepIdx < 0) continue;
+    const left = line.slice(0, sepIdx).split(' ');
+    const right = line.slice(sepIdx + 3).split(' ');
+    if (left.length < 6 || right.length < 1) continue;
+    const mountPoint = unescapeProcMountField(left[4]!);
+    const mountOpts = left[5]!.split(',');
+    const fsType = unescapeProcMountField(right[0]!);
+    if (mountPoint === '/') {
+      rootReadOnly = mountOpts.includes('ro');
+    }
+    if (mountPoint === canonicalHomeDir) {
+      homeIsTmpfs = fsType === 'tmpfs';
+    }
+  }
+  return rootReadOnly && homeIsTmpfs;
+}

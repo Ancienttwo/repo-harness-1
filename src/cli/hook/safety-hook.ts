@@ -1309,10 +1309,11 @@ function recursionFinding(args: readonly Word[], dirs: Dirs, resolver: StartReso
 // The Bash decision
 // ---------------------------------------------------------------------------
 
-/** The first denial for a Bash command line: recursive delete, then I1, then I2. `cwd` null means the directory is not known. */
-export function bashSafetyDenial(command: string, cwd: string | null, scope: SafetyScope): Denial | null {
-  const resolver = new StartResolver(scope.repoRoot);
-  const parsed = simpleCommands(command, cwd);
+function advisoryBashDenial(
+  parsed: readonly { readonly command: Command; readonly dirs: Dirs }[],
+  repoRoot: string,
+): Denial | null {
+  const resolver = new StartResolver(repoRoot);
   for (const { command: cmd, dirs } of parsed) {
     const recursion = recursionFinding(cmd.words, dirs, resolver);
     if (recursion) {
@@ -1323,6 +1324,27 @@ export function bashSafetyDenial(command: string, cwd: string | null, scope: Saf
     const denial = credentialFinding(cmd, dirs);
     if (denial) return denial;
   }
+  return null;
+}
+
+/**
+ * Thin PreToolUse.bash advisory layer used only when an OS seat sandbox
+ * (`darwin` Seatbelt or `linux` `bwrap`) is verified active by the kernel (#4049).
+ *
+ * Keeps `RecursiveDeleteGuard` and `CredentialGuard` (env dumps, active host's
+ * own auth file, macOS Keychain `security` CLI per A1, and mid-session `.env*`)
+ * while delegating I2 out-of-root file write/delete enforcement (`UserFileGuard`)
+ * to the OS kernel.
+ */
+export function sandboxedBashSafetyDenial(command: string, cwd: string | null, scope: SafetyScope): Denial | null {
+  return advisoryBashDenial(simpleCommands(command, cwd), scope.repoRoot);
+}
+
+/** The first denial for a Bash command line: recursive delete, then I1, then I2. `cwd` null means the directory is not known. */
+export function bashSafetyDenial(command: string, cwd: string | null, scope: SafetyScope): Denial | null {
+  const parsed = simpleCommands(command, cwd);
+  const advisory = advisoryBashDenial(parsed, scope.repoRoot);
+  if (advisory) return advisory;
   // HOME comes from the scope, the same source as the allowed roots.
   const home = scope.env.HOME ?? homedir();
   const targets = parsed.flatMap(({ command: cmd, dirs }) => (dirs ?? [null]).flatMap(dir => commandTargets(cmd, dir, home)));

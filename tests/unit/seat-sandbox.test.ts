@@ -15,10 +15,13 @@ import {
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  detectActiveSeatSandbox,
   discoverLinuxGhConfigReadOnlyPath,
   discoverLinuxHerdrSocketPath,
   discoverLinuxHomeReadOnlyPaths,
   discoverOptionalHostWritableDirs,
+  isLinuxSeatSandboxMountInfo,
+  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   prepareLinuxWritablePaths,
   prepareSeatSandboxLaunch,
@@ -986,6 +989,201 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
       expect(runUnder('none', ['/bin/sh', '-c', `echo no > "${join(repo, 'src/denied.txt')}"`], [extraHandoff]).status).not.toBe(0);
       expect(runUnder('none', ['/bin/sh', '-c', `echo no > "${join(scratch, 'denied.txt')}"`], [extraHandoff]).status).not.toBe(0);
       expect(runUnder('none', ['/bin/sh', '-c', `echo yes > "${join(extraHandoff, 'handoff.md')}"`], [extraHandoff]).status).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('active OS seat sandbox kernel detection (#4049)', () => {
+  test('validates SBPL policy text and Linux /proc/self/mountinfo strictly (fail-closed)', () => {
+    const profile = buildSeatSandboxProfile({
+      host: 'claude',
+      editScope: 'workspace',
+      homeDir: '/Users/dev',
+      tmpDir: '/tmp',
+      repoRoot: '/Users/dev/repo',
+    });
+    const validSbpl = renderSeatbeltProfile(profile);
+    expect(isSeatSandboxPolicyTextValid(validSbpl)).toBe(true);
+    expect(isSeatSandboxPolicyTextValid('')).toBe(false);
+    expect(isSeatSandboxPolicyTextValid('(version 1)\n(allow default)\n(deny file-write*)\n(deny file-read-data\n  (literal "/a"))\n')).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${SEAT_SANDBOX_SBPL_HEADER}\n(version 1)\n(allow default)\n`)).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write*)\n`)).toBe(false);
+
+    const validMountInfo = [
+      '29 1 8:1 / / ro,relatime shared:1 - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev rw,nosuid,nodev - tmpfs tmpfs rw',
+      '45 44 8:1 /home/dev/.claude/sessions /home/dev/.claude/sessions rw,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, '/home/dev')).toBe(true);
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, '/home/other')).toBe(false);
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, '/')).toBe(false);
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, 'home/dev')).toBe(false);
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, '/home/dev/')).toBe(false);
+
+    const rwRootMountInfo = [
+      '29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev rw,nosuid,nodev - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(rwRootMountInfo, '/home/dev')).toBe(false);
+
+    const noTmpfsHomeMountInfo = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 8:1 /home/dev /home/dev rw,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(noTmpfsHomeMountInfo, '/home/dev')).toBe(false);
+
+    // Topmost (last) mount wins for stacked mounts.
+    const remountedRwRoot = `${validMountInfo}\n60 29 8:1 / / rw,relatime - ext4 /dev/sda1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(remountedRwRoot, '/home/dev')).toBe(false);
+    const remountedNonTmpfsHome = `${validMountInfo}\n61 44 8:1 /home/dev /home/dev rw,relatime - ext4 /dev/sda1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(remountedNonTmpfsHome, '/home/dev')).toBe(false);
+
+    // Escaped space (\040) in mount point per proc(5).
+    const spaceHomeMountInfo = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev\\040user rw,nosuid,nodev - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(spaceHomeMountInfo, '/home/dev user')).toBe(true);
+  });
+
+  test('detectActiveSeatSandbox fails closed on spoofed markers, bad policy files, Linux mountinfo mismatches, and Windows', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-detect-')));
+    try {
+      const home = join(root, 'home');
+      const repo = join(root, 'repo');
+      const policies = join(root, 'policies');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+
+      const prepared = prepareSeatSandboxLaunch({
+        host: 'claude',
+        editScope: 'workspace',
+        homeDir: home,
+        tmpDir: root,
+        repoRoot: repo,
+        policyDir: policies,
+        commandArgv: ['/bin/true'],
+        platform: 'darwin',
+      });
+      if (prepared.platform !== 'darwin') throw new Error('Expected darwin');
+
+      // Windows always returns null regardless of env markers.
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath }, {
+        platform: 'win32',
+        probeDarwinSeatbelt: () => true,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'win32',
+        readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw - tmpfs tmpfs rw`,
+      })).toBeNull();
+
+      // macOS: requires valid 0400 non-symlink policy file AND kernel probe returning true.
+      const darwinEnv = { [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath };
+      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', probeDarwinSeatbelt: () => true })).toBe('darwin');
+      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', probeDarwinSeatbelt: () => false })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin' }, { platform: 'darwin', probeDarwinSeatbelt: () => true })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath }, { platform: 'darwin', probeDarwinSeatbelt: () => true })).toBeNull();
+
+      const writablePolicy = join(root, 'writable.sb');
+      writeFileSync(writablePolicy, prepared.policyText, { mode: 0o600 });
+      chmodSync(writablePolicy, 0o600);
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: writablePolicy }, {
+        platform: 'darwin',
+        probeDarwinSeatbelt: () => true,
+      })).toBeNull();
+
+      const linkPolicy = join(root, 'link.sb');
+      symlinkSync(prepared.policyPath, linkPolicy);
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: linkPolicy }, {
+        platform: 'darwin',
+        probeDarwinSeatbelt: () => true,
+      })).toBeNull();
+
+      const invalidPolicy = join(root, 'invalid.sb');
+      writeFileSync(invalidPolicy, '(version 1)\n(allow default)\n', { mode: 0o400 });
+      chmodSync(invalidPolicy, 0o400);
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: invalidPolicy }, {
+        platform: 'darwin',
+        probeDarwinSeatbelt: () => true,
+      })).toBeNull();
+
+      // Linux: verifies mountinfo against canonical HOME.
+      const linuxMountOk = `29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw\n`;
+      const linuxMountBad = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        readLinuxMountInfo: () => linuxMountOk,
+      })).toBe('linux');
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        readLinuxMountInfo: () => linuxMountBad,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        readLinuxMountInfo: () => null,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ HOME: home }, {
+        platform: 'linux',
+        readLinuxMountInfo: () => linuxMountOk,
+      })).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform !== 'darwin')('live macOS kernel probe distinguishes real Seatbelt from unsandboxed and permissive Seatbelt processes', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-probe-live-')));
+    try {
+      const home = join(root, 'home');
+      const repo = join(root, 'repo');
+      const policies = join(root, 'policies');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+
+      const probeModule = join(import.meta.dir, '../../src/effects/runtime/seat-sandbox.ts');
+      const probeScript = `const { detectActiveSeatSandbox } = await import(${JSON.stringify(probeModule)}); process.stdout.write(JSON.stringify(detectActiveSeatSandbox(process.env)));`;
+      const prepared = prepareSeatSandboxLaunch({
+        host: 'claude',
+        editScope: 'workspace',
+        homeDir: home,
+        tmpDir: root,
+        repoRoot: repo,
+        policyDir: policies,
+        commandArgv: [process.execPath, '-e', probeScript],
+        platform: 'darwin',
+      });
+      if (prepared.platform !== 'darwin') throw new Error('Expected darwin');
+
+      const markerEnv: NodeJS.ProcessEnv = {
+        ...prepared.env,
+        HOME: home,
+        TMPDIR: root,
+        [SEAT_SANDBOX_ENV]: 'darwin',
+        [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath,
+      };
+
+      // 1. Outside Seatbelt with spoofed marker + real 0400 policy -> null.
+      expect(detectActiveSeatSandbox(markerEnv)).toBeNull();
+
+      // 2. Inside a permissive (allow default) Seatbelt sandbox -> null.
+      const permissive = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', process.execPath, '-e', probeScript], {
+        cwd: repo,
+        env: markerEnv,
+        encoding: 'utf8',
+      });
+      expect(permissive.status, permissive.stderr).toBe(0);
+      expect(permissive.stdout).toBe('null');
+
+      // 3. Inside real repo-harness Seatbelt policy -> "darwin".
+      const real = spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
+        cwd: repo,
+        env: markerEnv,
+        encoding: 'utf8',
+      });
+      expect(real.status, real.stderr).toBe(0);
+      expect(real.stdout).toBe('"darwin"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
