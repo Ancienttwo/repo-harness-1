@@ -739,6 +739,7 @@ export function buildBwrapArgv(
   // Freeze ephemeral tmpfs overlays read-only after child binds are established;
   // per bwrap(1), --remount-ro affects only the named mount point and leaves
   // explicitly bound writable submounts beneath it writable.
+  args.push('--remount-ro', '/dev');
   args.push('--remount-ro', profile.sshDir);
   args.push('--remount-ro', profile.homeDir);
   if (isolateSystemTmp && profile.tmpDir !== profile.systemTmpDir) {
@@ -898,32 +899,19 @@ function isVerifiedLinuxPseudoMount(
   mountPoint: string,
   entry: { readonly root: string; readonly fsType: string },
 ): boolean {
-  if (mountPoint === '/dev') {
-    return (entry.fsType === 'tmpfs' || entry.fsType === 'devtmpfs') && entry.root === '/';
-  }
   if (mountPoint === '/dev/pts') {
     return entry.fsType === 'devpts' && entry.root === '/';
   }
-  if (mountPoint === '/dev/shm') {
-    return entry.fsType === 'tmpfs' && entry.root === '/';
-  }
-  if (mountPoint === '/dev/mqueue') {
-    return entry.fsType === 'mqueue' && entry.root === '/';
-  }
   if (LINUX_DEV_CHAR_NODES.has(mountPoint)) {
-    return (entry.fsType === 'devtmpfs' || entry.fsType === 'tmpfs')
+    return entry.fsType === 'devtmpfs'
       && (entry.root === mountPoint || entry.root === mountPoint.slice(4));
   }
   if (mountPoint === '/dev/console') {
     return entry.fsType === 'devpts'
-      || ((entry.fsType === 'devtmpfs' || entry.fsType === 'tmpfs')
-        && (entry.root === '/console' || entry.root === '/dev/console'));
+      || (entry.fsType === 'devtmpfs' && (entry.root === '/console' || entry.root === '/dev/console'));
   }
   if (mountPoint === '/proc') {
     return entry.fsType === 'proc' && entry.root === '/';
-  }
-  if (mountPoint === '/proc/sys/fs/binfmt_misc') {
-    return entry.fsType === 'binfmt_misc' && entry.root === '/';
   }
   return false;
 }

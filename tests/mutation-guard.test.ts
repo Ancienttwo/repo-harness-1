@@ -1087,9 +1087,10 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         expect(cred.stderr).toContain('[CredentialGuard]');
       }
 
-      // Spoofed mountinfo, writable tmpfs $HOME, or any out-of-scope writable mount (/data or /dev/user-data) fails closed back to full UserFileGuard.
+      // Spoofed mountinfo, writable tmpfs $HOME, writable /dev/shm, or any out-of-scope writable mount (/data or /dev/user-data) fails closed back to full UserFileGuard.
       const devUserDataMountInfo = `${validMountInfo}\n55 29 8:2 /data /dev/user-data rw,relatime - ext4 /dev/sdb1 rw\n`;
-      for (const badMountInfo of [spoofedMountInfo, writableTmpfsHomeMountInfo, extraWritableDataMountInfo, devUserDataMountInfo]) {
+      const devShmMountInfo = `${validMountInfo}\n56 29 0:19 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n`;
+      for (const badMountInfo of [spoofedMountInfo, writableTmpfsHomeMountInfo, extraWritableDataMountInfo, devUserDataMountInfo, devShmMountInfo]) {
         const denied = runLinux(`rm ${OUTSIDE}`, badMountInfo);
         expect(denied.exitCode).toBe(2);
         expect(denied.stderr).toContain('[UserFileGuard]');
