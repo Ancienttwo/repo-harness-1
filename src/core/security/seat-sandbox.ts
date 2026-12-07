@@ -873,14 +873,58 @@ function mountCoversPath(target: string, mountPoint: string): boolean {
   return mountPoint === '/' ? target.startsWith('/') : isUnderOrEqual(target, mountPoint);
 }
 
+const LINUX_DEV_CHAR_NODES: ReadonlySet<string> = new Set([
+  '/dev/null',
+  '/dev/zero',
+  '/dev/full',
+  '/dev/random',
+  '/dev/urandom',
+  '/dev/tty',
+]);
+
+function isVerifiedLinuxPseudoMount(
+  mountPoint: string,
+  entry: { readonly root: string; readonly fsType: string },
+): boolean {
+  if (mountPoint === '/dev') {
+    return (entry.fsType === 'tmpfs' || entry.fsType === 'devtmpfs') && entry.root === '/';
+  }
+  if (mountPoint === '/dev/pts') {
+    return entry.fsType === 'devpts' && entry.root === '/';
+  }
+  if (mountPoint === '/dev/shm') {
+    return entry.fsType === 'tmpfs' && entry.root === '/';
+  }
+  if (mountPoint === '/dev/mqueue') {
+    return entry.fsType === 'mqueue' && entry.root === '/';
+  }
+  if (LINUX_DEV_CHAR_NODES.has(mountPoint)) {
+    return (entry.fsType === 'devtmpfs' || entry.fsType === 'tmpfs')
+      && (entry.root === mountPoint || entry.root === mountPoint.slice(4));
+  }
+  if (mountPoint === '/dev/console') {
+    return entry.fsType === 'devpts'
+      || ((entry.fsType === 'devtmpfs' || entry.fsType === 'tmpfs')
+        && (entry.root === '/console' || entry.root === '/dev/console'));
+  }
+  if (mountPoint === '/proc') {
+    return entry.fsType === 'proc' && entry.root === '/';
+  }
+  if (mountPoint === '/proc/sys/fs/binfmt_misc') {
+    return entry.fsType === 'binfmt_misc' && entry.root === '/';
+  }
+  return false;
+}
+
 /**
  * Verify from `/proc/self/mountinfo` text that Linux `bwrap` isolation is
  * active for `scope`:
- * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is `tmpfs`.
- * 2. Every topmost writable (`!ro`) mount is a `/dev` or `/proc` pseudo-mount,
- *    an ephemeral `tmpfs` at `homeDir`, `homeDir/.ssh`, or `/tmp`, or is within
- *    `scope.allowedWritableDirs` / `scope.allowedWritableFiles` and NOT equal
- *    to or beneath any protected or required read-only path.
+ * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is a root
+ *    `tmpfs` overlay (`root === '/'`).
+ * 2. Every topmost writable (`!ro`) mount is a verified `/dev` or `/proc`
+ *    pseudo-mount, an ephemeral root `tmpfs` at `homeDir`, `homeDir/.ssh`, or
+ *    `/tmp`, or is within `scope.allowedWritableDirs` / `scope.allowedWritableFiles`
+ *    and NOT equal to or beneath any protected or required read-only path.
  * 3. Every path in `scope.requiredReadOnlyDirs` and `scope.requiredReadOnlyFiles`
  *    is covered by a read-only deepest mount.
  */
@@ -888,7 +932,7 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
   const normalized = normalizeAuthorizedScope(scope);
   if (normalized === null) return false;
 
-  const mounts = new Map<string, { readonly readOnly: boolean; readonly fsType: string }>();
+  const mounts = new Map<string, { readonly root: string; readonly readOnly: boolean; readonly fsType: string }>();
   for (const rawLine of mountInfoText.split('\n')) {
     const line = rawLine.trim();
     if (line.length === 0) continue;
@@ -897,27 +941,25 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
     const left = line.slice(0, sepIdx).split(' ');
     const right = line.slice(sepIdx + 3).split(' ');
     if (left.length < 6 || right.length < 1) return false;
+    const mountRoot = unescapeProcMountField(left[3]!);
     const rawMountPoint = unescapeProcMountField(left[4]!);
     const mountPoint = rawMountPoint.length > 1 ? rawMountPoint.replace(/\/+$/u, '') : rawMountPoint;
     const readOnly = left[5]!.split(',').includes('ro');
     const fsType = unescapeProcMountField(right[0]!);
-    mounts.set(mountPoint, { readOnly, fsType });
+    mounts.set(mountPoint, { root: mountRoot, readOnly, fsType });
   }
 
   const rootMount = mounts.get('/');
   const homeMount = mounts.get(normalized.homeDir);
-  if (!rootMount?.readOnly || homeMount?.fsType !== 'tmpfs') return false;
+  if (!rootMount?.readOnly || homeMount?.fsType !== 'tmpfs' || homeMount.root !== '/') return false;
 
   const sshDir = `${normalized.homeDir}/.ssh`;
   for (const [mountPoint, entry] of mounts) {
     if (entry.readOnly) continue;
-    if (mountPoint === '/dev' || mountPoint.startsWith('/dev/')
-      || mountPoint === '/proc' || mountPoint.startsWith('/proc/')) {
-      continue;
-    }
-    if (mountPoint === normalized.homeDir && entry.fsType === 'tmpfs') continue;
-    if (mountPoint === sshDir && entry.fsType === 'tmpfs') continue;
-    if (mountPoint === '/tmp' && entry.fsType === 'tmpfs') continue;
+    if (isVerifiedLinuxPseudoMount(mountPoint, entry)) continue;
+    if (mountPoint === normalized.homeDir && entry.fsType === 'tmpfs' && entry.root === '/') continue;
+    if (mountPoint === sshDir && entry.fsType === 'tmpfs' && entry.root === '/') continue;
+    if (mountPoint === '/tmp' && entry.fsType === 'tmpfs' && entry.root === '/') continue;
     if (isProtectedTarget(mountPoint, normalized)) return false;
     if (isTargetAuthorized(mountPoint, normalized)) continue;
     return false;

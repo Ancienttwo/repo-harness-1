@@ -1006,7 +1006,10 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       '29 1 8:1 / / ro,relatime shared:1 - ext4 /dev/sda1 rw',
       '30 29 0:5 / /dev rw,nosuid - tmpfs tmpfs rw',
       '31 30 0:18 / /dev/pts rw,nosuid,noexec - devpts devpts rw',
-      '32 29 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw',
+      '32 30 0:6 /null /dev/null rw,nosuid - devtmpfs udev rw',
+      '33 30 0:19 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw',
+      '34 30 0:18 /3 /dev/console rw,nosuid,noexec - devpts devpts rw',
+      '35 29 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw',
       '44 29 0:42 / /home/dev rw,nosuid,nodev - tmpfs tmpfs rw',
       '45 44 0:43 / /home/dev/.ssh rw,nosuid,nodev - tmpfs tmpfs rw',
       '46 29 0:44 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw',
@@ -1022,9 +1025,22 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isLinuxSeatSandboxMountInfo(validMountInfo, { ...linuxScope, homeDir: '/home/dev/' })).toBe(false);
     expect(isLinuxSeatSandboxMountInfo(`${validMountInfo}\nmalformed line without separator`, linuxScope)).toBe(false);
 
-    // Out-of-scope writable mounts (e.g. /data or $HOME/Documents) must fail closed.
+    // Out-of-scope writable mounts (e.g. /data, /dev/user-data, /proc/user-data, $HOME/Documents, or non-root tmpfs binds) must fail closed.
     const extraWritableData = `${validMountInfo}\n55 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw`;
     expect(isLinuxSeatSandboxMountInfo(extraWritableData, linuxScope)).toBe(false);
+    const devUserDataBind = `${validMountInfo}\n55 30 8:2 /data /dev/user-data rw,relatime - ext4 /dev/sdb1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(devUserDataBind, linuxScope)).toBe(false);
+    const procUserDataBind = `${validMountInfo}\n55 35 8:2 /data /proc/user-data rw,relatime - ext4 /dev/sdb1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(procUserDataBind, linuxScope)).toBe(false);
+    const devShmExt4Bind = `${validMountInfo}\n55 30 8:2 /data /dev/shm rw,relatime - ext4 /dev/sdb1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(devShmExt4Bind, linuxScope)).toBe(false);
+    const nonRootTmpfsShmBind = `${validMountInfo}\n55 30 0:19 /user-data /dev/shm rw,nosuid - tmpfs tmpfs rw`;
+    expect(isLinuxSeatSandboxMountInfo(nonRootTmpfsShmBind, linuxScope)).toBe(false);
+    const nonRootTmpfsHomeBind = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 /user-data /home/dev rw,nosuid - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(nonRootTmpfsHomeBind, linuxScope)).toBe(false);
     const extraWritableHomeSubdir = `${validMountInfo}\n56 44 8:1 /home/dev/Documents /home/dev/Documents rw,relatime - ext4 /dev/sda1 rw`;
     expect(isLinuxSeatSandboxMountInfo(extraWritableHomeSubdir, linuxScope)).toBe(false);
     // Even when HOME lives inside /tmp (test fixtures), /tmp never authorizes arbitrary subpaths under HOME.
