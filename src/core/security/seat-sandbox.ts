@@ -922,6 +922,9 @@ function isVerifiedLinuxPseudoMount(
   if (mountPoint === '/proc') {
     return entry.fsType === 'proc' && entry.root === '/';
   }
+  if (mountPoint === '/proc/sys/fs/binfmt_misc') {
+    return (entry.fsType === 'binfmt_misc' || entry.fsType === 'autofs') && entry.root === '/';
+  }
   return false;
 }
 

@@ -1090,6 +1090,20 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isLinuxSeatSandboxMountInfo(devUserDataBind, linuxScope)).toBe(false);
     const procUserDataBind = `${validMountInfo}\n55 35 8:2 /data /proc/user-data rw,relatime - ext4 /dev/sdb1 rw`;
     expect(isLinuxSeatSandboxMountInfo(procUserDataBind, linuxScope)).toBe(false);
+    // Real Linux bwrap --proc /proc without --unshare-pid carries systemd's binfmt_misc/autofs submount;
+    // accept root binfmt_misc/autofs while rejecting tmpfs/ext4 or non-root mounts at that path.
+    const binfmtMiscStacked = [
+      validMountInfo,
+      '36 35 0:34 / /proc/sys/fs/binfmt_misc rw,relatime - autofs systemd-1 rw',
+      '37 36 0:44 / /proc/sys/fs/binfmt_misc rw,nosuid,nodev,noexec - binfmt_misc binfmt_misc rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(binfmtMiscStacked, linuxScope)).toBe(true);
+    const binfmtMiscAutofsOnly = `${validMountInfo}\n36 35 0:34 / /proc/sys/fs/binfmt_misc rw,relatime - autofs systemd-1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(binfmtMiscAutofsOnly, linuxScope)).toBe(true);
+    const binfmtMiscTmpfs = `${validMountInfo}\n36 35 0:34 / /proc/sys/fs/binfmt_misc rw,relatime - tmpfs tmpfs rw`;
+    expect(isLinuxSeatSandboxMountInfo(binfmtMiscTmpfs, linuxScope)).toBe(false);
+    const binfmtMiscNonRoot = `${validMountInfo}\n36 35 0:44 /sub /proc/sys/fs/binfmt_misc rw,relatime - binfmt_misc binfmt_misc rw`;
+    expect(isLinuxSeatSandboxMountInfo(binfmtMiscNonRoot, linuxScope)).toBe(false);
     const devShmExt4Bind = `${validMountInfo}\n55 30 8:2 /data /dev/shm rw,relatime - ext4 /dev/sdb1 rw`;
     expect(isLinuxSeatSandboxMountInfo(devShmExt4Bind, linuxScope)).toBe(false);
     const nonRootTmpfsHomeBind = [
