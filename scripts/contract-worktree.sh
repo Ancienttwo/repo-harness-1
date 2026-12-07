@@ -236,10 +236,10 @@ resolve_upstream_base() {
 
 bootstrap_worktree_runtime() {
   # A fresh linked worktree needs package-local dependencies for the
-  # verification gates.
+  # verification gates. bunfig.toml links them to Bun's global store, so the
+  # worktree gets links, not copies. copyfile fills a missing store entry even
+  # when the Bun cache sits on another volume, where clonefile fails (ENOTSUP).
   local worktree_path="$1"
-  local package_root
-  package_root="$(cd "$helper_dir/.." && pwd)"
 
   if [[ -f "$worktree_path/package.json" ]] \
     && { [[ -f "$worktree_path/bun.lock" ]] || [[ -f "$worktree_path/bun.lockb" ]]; } \
@@ -247,14 +247,9 @@ bootstrap_worktree_runtime() {
     && [[ ! -d "$worktree_path/node_modules" ]]; then
     [[ "${contract_worktree_start_json:-0}" -eq 1 ]] \
       || printf '%s\n' "[ContractWorktree] Installing dependencies (gates resolve archctx package-locally)"
-    if ! (cd "$worktree_path" && bun install --frozen-lockfile >/dev/null); then
+    if ! (cd "$worktree_path" && bun install --frozen-lockfile --backend=copyfile >/dev/null); then
       echo "[ContractWorktree] bun install --frozen-lockfile failed; no verification gate can run in this worktree" >&2
       return 1
-    fi
-    if ! "${BUN_BIN:-bun}" -e 'const { writeNodeModulesInstallReceipt } = await import(process.argv[1]);
-      writeNodeModulesInstallReceipt(process.argv[2]);' \
-      "$package_root/src/effects/state/coordination-worktree-topology.ts" "$worktree_path"; then
-      echo "[ContractWorktree] warning: failed to write node_modules install receipt; unattended closeout will keep node_modules/" >&2
     fi
   fi
 

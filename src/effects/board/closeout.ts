@@ -71,9 +71,9 @@ export interface BoardCloseoutInput extends GhInput {
    * `runs/hook-events.jsonl.archive/<ts>-<uuid>.jsonl`,
    * `runs/continuation/attempts.jsonl`, empty `runs/continuation/attempts.lock/`
    * directory, `state/agent-notice*`, `state/circuit-breaker.json`,
-   * `state/protected-paths.json`, `failures/latest.jsonl`), and `node_modules/`
-   * verified against `node_modules/.rh-install-receipt.json`. Fail closed on
-   * unproven `node_modules/`, opaque build trees (`dist/`, `build/`, `coverage/`,
+   * `state/protected-paths.json`, `failures/latest.jsonl`), and a `node_modules/`
+   * that holds only links into itself or Bun's global store. Fail closed on
+   * any other `node_modules/`, opaque build trees (`dist/`, `build/`, `coverage/`,
    * `.next/`), wildcard runtime outputs (`runs/verification-*`,
    * `runs/junit/*.xml`, `runs/task-agent-outbox/*`), `.ai/harness/checks/*`,
    * symlinks, and any other ignored entry.
