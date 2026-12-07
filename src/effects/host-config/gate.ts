@@ -17,6 +17,8 @@ import {
   expectedFromCommitted,
   sameExpected,
   type ExpectedFile,
+  type CodegraphRetiredMarker,
+  type CodegraphRetirementHost,
   type FileBaseline,
   type FileCommitted,
   type FileFormat,
@@ -91,7 +93,8 @@ import {
   type PathEntry,
 } from './whole-path';
 import { locatedText, observeDeclaredFragments, settleDelegatedFragments, type HostConfigFragmentDeclaration, type HostConfigUnattributedDiff } from './delegated';
-import { restoreHostConfigFiles, snapshotHostConfigWrite } from './transaction-files';
+import { validCodegraphRetiredMarker } from './ledger-validation';
+import { activeHostConfigFileTransaction, restoreHostConfigFiles, snapshotHostConfigWrite } from './transaction-files';
 
 export interface HostConfigFileChange {
   readonly path: string;
@@ -205,6 +208,8 @@ export interface HostConfigRevertEntry {
   readonly action: 'removed' | 'restored' | 'text_removed' | 'released' | 'already_absent' | 'kept_edited' | 'failed';
   /** The selectors of the fragments that stay in a kept file. */
   readonly kept?: readonly string[];
+  /** The selectors whose lookup was refused or unreadable during revert (unparseable file, ambiguous entry, unsupported spelling). */
+  readonly uninspected?: readonly string[];
   /** The selectors whose text changes in a file that also keeps edited fragments. */
   readonly changed?: readonly string[];
   /** The vault copy of the file that rh replaced, when a kept record has one: the user's way back. */
@@ -383,6 +388,13 @@ export interface HostConfigGate {
    * copy, recorded before the write; GC never deletes it.
    */
   removeEditedBlock(path: string, options?: { readonly dryRun?: boolean }): HostConfigBlockRemoval;
+  /**
+   * Record durable per-host proof in the ledger that the one-shot CodeGraph
+   * host-config retirement ran for `host` in `release`. Requires an active
+   * host-config file transaction so rollback leaves no marker. Returns `true`
+   * when written and `false` when the host already carries a marker.
+   */
+  recordCodegraphRetired(host: CodegraphRetirementHost, release: string, options?: { readonly at?: string }): boolean;
 }
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -2004,6 +2016,7 @@ interface FragmentRevert {
   readonly content: string;
   readonly removed: readonly FragmentRecord[];
   readonly kept: readonly string[];
+  readonly uninspected: readonly string[];
   readonly changed: readonly string[];
   /** Records that went with no edit, since their text was already at the inverse: the user changed the file there. */
   readonly atInverse: number;
@@ -2023,21 +2036,27 @@ interface FragmentRevert {
 function revertFragments(fileFormat: FileFormat | undefined, content: string, records: readonly FragmentRecord[], all: readonly FragmentRecord[], backup: string | null): FragmentRevert {
   const removed: FragmentRecord[] = [];
   const kept: string[] = [];
+  const uninspected: string[] = [];
   const changed: string[] = [];
   let atInverse = 0;
   let restored = false;
   for (const record of records) {
     const format = fragmentFormat(fileFormat, record.selector);
-    // A file that the strategy can no longer read keeps every fragment.
+    // A file that the strategy can no longer read keeps every fragment and marks the selector uninspected.
     const located = format ? locatedText(format, content, record.selector) : undefined;
-    if (format && located !== undefined && isInverse(format, record, located, backup)) {
+    if (!format || located === undefined) {
+      kept.push(record.selector);
+      uninspected.push(record.selector);
+      continue;
+    }
+    if (isInverse(format, record, located, backup)) {
       // The text is already what the revert would leave: only the record goes.
       removed.push(record);
       atInverse += 1;
       continue;
     }
-    const intact = format !== null && record.inserted !== '' && located === record.inserted;
-    if (!format || !intact || (record.kind !== 'add' && backup === null)) {
+    const intact = record.inserted !== '' && located === record.inserted;
+    if (!intact || (record.kind !== 'add' && backup === null)) {
       kept.push(record.selector);
       continue;
     }
@@ -2047,7 +2066,7 @@ function revertFragments(fileFormat: FileFormat | undefined, content: string, re
     removed.push(record);
     restored ||= record.kind !== 'add';
   }
-  return { content, removed, kept, changed, atInverse, restored };
+  return { content, removed, kept, uninspected, changed, atInverse, restored };
 }
 
 /**
@@ -2123,8 +2142,15 @@ function backupIsBaseline(input: FileRevertInput): boolean {
 function planRevertWrite(input: FileRevertInput): FileRevertPlan {
   const { path, kind, own, all, filtered } = input;
   const format = input.format ?? fileFormatOf(path);
+  const selectors = own.map((entry) => entry.selector);
+  const uninspectedEntry = (): HostConfigRevertEntry => ({
+    path,
+    action: 'kept_edited',
+    kept: selectors,
+    ...(selectors.length ? { uninspected: selectors } : {}),
+  });
   // A dangling link is still there, so the file is not absent: it and its records stay.
-  if (!input.existed && input.requestedPresent) return { entry: { path, action: 'kept_edited', kept: own.map((entry) => entry.selector) }, write: null, record: 'keep', removed: [] };
+  if (!input.existed && input.requestedPresent) return { entry: uninspectedEntry(), write: null, record: 'keep', removed: [] };
   if (!input.existed && (!filtered || input.preserveContainer)) {
     return { entry: { path, action: 'already_absent' }, write: null, record: own.length === all.length ? 'drop' : 'keep', removed: own };
   }
@@ -2135,16 +2161,19 @@ function planRevertWrite(input: FileRevertInput): FileRevertPlan {
     // The file is exactly what rh last wrote over its backup: with only `add` fragments, the backup is the file without rh's bytes.
     return { entry: { path, action: 'text_removed' }, write: { kind: 'replace', content: backup, restores: all.some((record) => record.kind !== 'add') }, record: 'drop', removed: all };
   }
-  if (!input.existed || input.bytes === null) return { entry: { path, action: 'kept_edited', kept: own.map((entry) => entry.selector) }, write: null, record: 'keep', removed: [] };
+  if (!input.existed || input.bytes === null) return { entry: uninspectedEntry(), write: null, record: 'keep', removed: [] };
   const original = decode(input.bytes, path);
   const result = revertFragments(format, original, own, all, input.hasBackup ? decode(input.backup(), path) : null);
   const removed = new Set(result.removed);
   const remaining = all.filter((entry) => !removed.has(entry));
   const textChanged = result.content !== original;
   const content = Buffer.from(result.content, 'utf8');
-  const withKept = (action: HostConfigRevertEntry['action']): HostConfigRevertEntry => result.kept.length
-    ? { path, action, kept: result.kept, ...(textChanged ? { changed: result.changed } : {}) }
-    : { path, action };
+  const withKept = (action: HostConfigRevertEntry['action']): HostConfigRevertEntry => ({
+    path,
+    action,
+    ...(result.kept.length ? { kept: result.kept, ...(textChanged ? { changed: result.changed } : {}) } : {}),
+    ...(result.uninspected.length ? { uninspected: result.uninspected } : {}),
+  });
   if (input.preserveContainer && !remaining.length) {
     return { entry: withKept(textChanged ? 'text_removed' : 'released'), write: textChanged ? { kind: 'replace', content, restores: false } : null, record: 'drop', removed: result.removed };
   }
@@ -2691,6 +2720,32 @@ function refusePreview(): never {
   throw new HostConfigError('host_config_invalid_state', 'a preview gate writes nothing');
 }
 
+function recordCodegraphRetired(
+  paths: HostConfigPaths,
+  host: CodegraphRetirementHost,
+  release: string,
+  options: { readonly at?: string } = {},
+): boolean {
+  if (activeHostConfigFileTransaction() === undefined) {
+    throw new HostConfigError('host_config_invalid_state', 'recording a CodeGraph retirement marker requires an active host-config file transaction');
+  }
+  const marker: CodegraphRetiredMarker = { host, release, at: options.at ?? new Date().toISOString() };
+  if (!validCodegraphRetiredMarker(host, marker)) {
+    throw new HostConfigError('host_config_invalid_state', `invalid CodeGraph retirement marker for host ${String(host)}`);
+  }
+  const ledger = readLedger(paths);
+  if (ledger.codegraph_retired?.[host] !== undefined) return false;
+  ensurePrivateDirectory(paths.root);
+  writeLedger(paths, {
+    ...ledger,
+    codegraph_retired: {
+      ...(ledger.codegraph_retired ?? {}),
+      [host]: marker,
+    },
+  });
+  return true;
+}
+
 export function openHostConfigGate(options: HostConfigGateOptions = {}): HostConfigGate {
   const env = options.env ?? process.env;
   const paths = hostConfigPaths(env);
@@ -2715,6 +2770,7 @@ export function openHostConfigGate(options: HostConfigGateOptions = {}): HostCon
       keepUserPaths: refusePreview, adoptReplacedPath: refusePreview, adopt: refusePreview, removeUnrecordedText: refusePreview,
       revert: (only, revertOptions) => revertFiles(paths, only, { ...revertOptions, dryRun: true }, read, user),
       removeEditedBlock: (path) => removeEditedBlock(paths, path, true, read, resolveFile),
+      recordCodegraphRetired: refusePreview,
       recorded,
     };
   }
@@ -2741,6 +2797,7 @@ export function openHostConfigGate(options: HostConfigGateOptions = {}): HostCon
     removeUnrecordedText: (path, expectedSha256, removals) => removeUnrecordedText(paths, path, expectedSha256, removals),
     recorded,
     removeEditedBlock: (path, removeOptions) => removeEditedBlock(paths, path, removeOptions?.dryRun === true, read, resolveFile),
+    recordCodegraphRetired: (host, release, recordOptions) => recordCodegraphRetired(paths, host, release, recordOptions),
   };
 }
 

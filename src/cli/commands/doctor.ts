@@ -8,8 +8,17 @@
 
 import { bunGlobalPackageRoot, expectedSkillProjections, skillLinkMatches, type SkillProjection } from '../installer/skill-projection';
 import { defaultPluginSelection, installStateStatus, readInstallState, type InstallState } from '../installer/install-profile';
-import { openHostConfigGate } from '../../effects/host-config/gate';
+import {
+  antigravityGlobalRulesHostPath,
+  antigravityHostPath,
+  antigravityMcpConfigHostPath,
+  openHostConfigGate,
+} from '../../effects/host-config/gate';
 import { ownedPath, pathRecordIsCurrent, pathRecordKey, readPathRecords } from '../../effects/host-config/path-records';
+import { hostConfigPaths, readLedger, resolveHostPath, type HostConfigPaths } from '../../effects/host-config/store';
+import { CODEGRAPH_RETIREMENT_HOSTS, type CodegraphRetirementHost, type HostConfigLedger } from '../../core/host-config/types';
+import { isPathInside } from '../../effects/path-containment';
+import { requireHome } from '../../effects/repo-harness-home';
 import { enabledPlugins, readRecordedInstallState, type InstallProfile } from '../../effects/host-config/install-state';
 import { REMOTE_ONLY_GUIDANCE } from '../installer/command-environment';
 import { installSelectionCommand, type PluginId, type PluginSelection } from '../../core/skill-surface/plugin-manifest';
@@ -835,6 +844,91 @@ export function decorateAdvisorTimerDoctorCheck(
   };
 }
 
+/**
+ * Hosts covered by this install from the host-config ledger and path records,
+ * intersected with doctor's target argument. Never probes the filesystem to
+ * guess whether a host is installed.
+ */
+function recordedCodegraphRetirementHosts(
+  env: NodeJS.ProcessEnv,
+  paths: HostConfigPaths,
+  ledger: HostConfigLedger,
+  target: DoctorTarget,
+): CodegraphRetirementHost[] {
+  const allowed: readonly CodegraphRetirementHost[] = target === 'both' ? CODEGRAPH_RETIREMENT_HOSTS : [target];
+  const recordedFiles = new Set<string>([
+    ...Object.keys(ledger.files),
+    ...ledger.fragments.map((fragment) => fragment.file),
+  ]);
+  const hasPathHost = (host: CodegraphRetirementHost) => Object.values(ledger.paths).some((record) => record.host === host);
+  const hasAnyFile = (candidates: readonly string[]) => candidates.some((file) => recordedFiles.has(file));
+  const hasFileUnder = (root: string) => [...recordedFiles].some((file) => isPathInside(root, file));
+  return allowed.filter((host) => {
+    if (hasPathHost(host)) return true;
+    if (recordedFiles.size === 0) return false;
+    const home = requireHome(env);
+    if (host === 'codex') {
+      const codexFiles = [
+        path.join(home, '.codex', 'config.toml'),
+        path.join(home, '.codex', 'hooks.json'),
+        path.join(home, '.codex', 'AGENTS.md'),
+      ].map((file) => resolveHostPath(paths, file));
+      return hasAnyFile(codexFiles) || hasFileUnder(resolveHostPath(paths, path.join(home, '.codex')));
+    }
+    if (host === 'claude') {
+      const claudeFiles = [
+        path.join(home, '.claude', 'settings.json'),
+        path.join(home, '.claude.json'),
+        path.join(home, '.claude', 'CLAUDE.md'),
+      ].map((file) => resolveHostPath(paths, file));
+      return hasAnyFile(claudeFiles) || hasFileUnder(resolveHostPath(paths, path.join(home, '.claude')));
+    }
+    return hasAnyFile([
+      antigravityHostPath(env, paths),
+      antigravityGlobalRulesHostPath(env, paths),
+      antigravityMcpConfigHostPath(env, paths),
+    ]);
+  });
+}
+
+/**
+ * Report installed hosts missing a durable CodeGraph host-config retirement
+ * marker in the host-config ledger. Skipped on the cloud profile (returns null).
+ */
+export function checkCodegraphRetirement(
+  env: NodeJS.ProcessEnv = process.env,
+  target: DoctorTarget = 'both',
+): DoctorCheckResult | null {
+  const id = 'codegraph-retirement';
+  const describe = 'CodeGraph host-config retirement markers';
+  try {
+    const installed = readRecordedInstallState(env);
+    if (installed?.profile === 'cloud') return null;
+    const paths = hostConfigPaths(env);
+    const ledger = readLedger(paths);
+    const hosts = recordedCodegraphRetirementHosts(env, paths, ledger, target);
+    if (hosts.length === 0) {
+      return installed === null
+        ? { id, describe, status: 'na', detail: 'no install state; run: rh install' }
+        : { id, describe, status: 'na', detail: 'no installed hosts in scope' };
+    }
+    const retired = ledger.codegraph_retired;
+    const missing = hosts.filter((host) => retired?.[host] === undefined);
+    if (missing.length > 0) {
+      const remedy = installed !== null
+        ? 'run: rh update'
+        : missing.length === 1 && missing[0] === 'antigravity'
+          ? 'run: rh update --target antigravity'
+          : 'run: rh install, then rh update';
+      return { id, describe, status: 'warn', detail: `missing retirement marker for: ${missing.join(', ')}; ${remedy}` };
+    }
+    const recorded = hosts.map((host) => `${host} (${retired![host]!.release})`).join(', ');
+    return { id, describe, status: 'ok', detail: `recorded for ${recorded}` };
+  } catch (error) {
+    return { id, describe, status: 'fail', detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** The recorded install profile, and on the cloud profile the commands that fail closed there. */
 function checkInstallProfile(env: NodeJS.ProcessEnv, localOnlyCommands: () => readonly string[]): DoctorCheckResult & { profile: InstallProfile | null } {
   const id = 'install-profile';
@@ -876,6 +970,10 @@ export function runDoctor(ports: DoctorPorts, cwd: string = process.cwd(), targe
     }
   }
   checks.push(checkCodexTrustState(), ...checkAntigravityHooks(process.env, cloud), checkAntigravityGlobalRules(), checkAntigravitySkills());
+  if (!cloud) {
+    const codegraphRetirement = checkCodegraphRetirement(process.env, target);
+    if (codegraphRetirement) checks.push(codegraphRetirement);
+  }
   checks.push(...checkArchitectureProjectionSelection(process.env));
   checks.push(checkSecurityConfig(securityReport));
   checks.push(checkTypedHookRoutes(cwd));
