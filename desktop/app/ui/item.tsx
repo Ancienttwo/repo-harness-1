@@ -22,6 +22,8 @@ export interface ItemProps {
   onPress?: () => void;
   /** The current one of a list (a sidebar's open conversation). */
   selected?: boolean;
+  /** For a row that shows and hides something (a `Collapsible` trigger): whether it is shown now. */
+  expanded?: boolean;
   disabled?: boolean;
   accessibilityLabel?: string;
   testID?: string;
@@ -43,13 +45,19 @@ export function Item(props: ItemProps) {
       focusable={pressable() && !props.disabled}
       disabled={Boolean(props.disabled)}
       accessibilityLabel={props.accessibilityLabel}
-      accessibilityState={pressable() ? { selected: Boolean(props.selected), disabled: Boolean(props.disabled) } : undefined}
+      accessibilityState={
+        pressable()
+          ? { selected: Boolean(props.selected), disabled: Boolean(props.disabled), expanded: props.expanded }
+          : undefined
+      }
       onPress={props.disabled ? undefined : props.onPress}
       class={cn(
         "flex-row items-center rounded-md border",
         props.size === "sm" ? "gap-2.5 px-4 py-3" : "gap-4 p-4",
         VARIANT_CLASSES[props.variant ?? "default"],
-        pressable() && cn("hover:bg-accent/50 active:bg-accent", focusRing),
+        // Light washes stay at `accent/30` and `accent/50`, so a status badge or a link on the row keeps 4.5:1 while it
+        // is hovered or pressed (theme.test.tsx); dark `accent` is deep enough for the full press wash.
+        pressable() && cn("hover:bg-accent/30 active:bg-accent/50 dark:hover:bg-accent/50 dark:active:bg-accent", focusRing),
         props.selected && "bg-accent",
         props.disabled && "opacity-50",
         motion.color,
