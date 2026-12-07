@@ -1514,6 +1514,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         homeDir: home,
         tmpDir: scratch,
         repoRoot: repo,
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: scratch },
         commandArgv: [process.execPath, '-e', probeScript],
         platform: 'linux',
       });
@@ -1521,7 +1522,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
       const real = spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
         cwd: repo,
-        env: { ...prepared.env, HOME: home, TMPDIR: scratch, [SEAT_SANDBOX_ENV]: 'linux' },
+        env: prepared.env,
         encoding: 'utf8',
       });
       expect(real.status, real.stderr).toBe(0);
