@@ -10,7 +10,7 @@ import { globalContextPath, globalRuntimeContextHosts, inspectUnrecordedGlobalRu
 import { legacyRepositoryExcludesPath } from './repository-excludes';
 import { isHistoricalRetiredAgentRecord, readInstallState, retiredAgentRecordCheck, withHostConfigTransaction } from './install-profile';
 import { applyAntigravitySeatAgentRetirement, planAntigravitySeatAgentRetirement } from './targets/antigravity';
-import { installStatePendingMigration, migrateInstallState, planInstallStateMigration } from './install-state-migration';
+import { assertNoUnmigratedArchitectureHostConfig, installStatePendingMigration, migrateInstallState, planInstallStateMigration } from './install-state-migration';
 import type { PathRecord } from '../../core/host-config/types';
 import { antigravityDirMatches, partitionPathRecords, pathRecordRoot, pathRecordsDigest, readPathRecords, writePathRecords, type PathRecords } from '../../effects/host-config/path-records';
 import { InstallStateError, installProfileStatePath } from '../../effects/host-config/install-state';
@@ -23,8 +23,6 @@ import {
   antigravityGlobalRulesHostPath,
   antigravityHooksPath,
   antigravityHostPath,
-  antigravityMcpConfigHostPath,
-  antigravityMcpConfigPath,
   antigravitySkillsDirHostPath,
   checkAntigravityPath,
   checkAntigravityRecordPath,
@@ -318,7 +316,8 @@ function runUserUninstallLocked(opts: UninstallOptions): UninstallResult {
   let codexMigration: ReturnType<typeof planCodexConfigMigration>;
   let jsonMigration: ReturnType<typeof planJsonConfigMigration>;
   try {
-    if (!opts.dryRun) migrateInstallState(env);
+    if (opts.dryRun) assertNoUnmigratedArchitectureHostConfig(env);
+    else migrateInstallState(env);
     const targets = hostConfigFiles(home, opts.target);
     if (!opts.dryRun && targets.codex) migrateCodexConfigRecords(env);
     if (!opts.dryRun && targets.json.length) migrateJsonConfigRecords(env, targets.json);
@@ -330,10 +329,7 @@ function runUserUninstallLocked(opts: UninstallOptions): UninstallResult {
   const hostPaths = [...(files.codex ? [files.codex] : []), ...files.json, ...(opts.target === 'both' && gate.recorded(lock.path).length ? [lock.path] : [])];
   const paths = hostConfigPaths(env);
   const currentLedger = (opts.dryRun ? readProjectedLedger : readLedger)(paths);
-  const antigravityMcp = antigravityMcpConfigHostPath(env, paths);
-  const includeAntigravityMcp = opts.target === 'antigravity' || (opts.target === 'both' && Boolean(currentLedger.files[antigravityMcp]));
   const antigravityChecks: [string, 'regular file' | 'directory'][] = [];
-  if (includeAntigravityMcp) antigravityChecks.push([antigravityMcp, 'regular file']);
   const includesAntigravity = opts.target === 'antigravity' || opts.target === 'both';
   if (opts.target === 'antigravity') {
     antigravityChecks.push(
@@ -364,7 +360,6 @@ function runUserUninstallLocked(opts: UninstallOptions): UninstallResult {
     }
     if (seatAgents.rootBlocked) return result();
   }
-  if (includeAntigravityMcp) hostPaths.push(antigravityMcpConfigPath(env));
   // The Global Working Rules files go by the ledger too. Two host paths that name one file are one revert.
   const rulesAdoptions = new Map<string, HostConfigAdoption>();
   const resolvedHostPaths = new Set<string>();

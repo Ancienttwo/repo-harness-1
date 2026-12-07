@@ -1,4 +1,5 @@
 import { parseJsonText } from '../../core/evidence/file-syntax';
+import { HostConfigError } from '../../core/host-config/types';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { retryWindowsSharingRace } from '../../effects/atomic-append';
 import { requireHome } from '../../effects/repo-harness-home';
@@ -58,4 +59,14 @@ export function saveConfigurationReceipt(receipt: ConfigurationReceipt, root: st
   const path = configurationReceiptPath(root);
   if (receipt.changes.length || receipt.pending) writePrivateConfiguration(path, `${JSON.stringify(receipt, null, 2)}\n`, root);
   else { assertConfigurationPath(path, root); if (existsSync(path)) unlinkSync(path); }
+}
+
+const PRE_040_UPGRADE_GUIDANCE = 'update to 0.40.0 first (rh update --version 0.40.0), then update to this release';
+
+/** Fail-closed upgrade error for an unmigrated pre-0.40.0 architecture host-config record. */
+export function unmigratedPre040RecordError(recordLabel: string, storePath: string): HostConfigError {
+  return new HostConfigError(
+    'host_config_invalid_state',
+    `unmigrated pre-0.40.0 architecture host-config record (${recordLabel}) in ${storePath}; ${PRE_040_UPGRADE_GUIDANCE}`,
+  );
 }

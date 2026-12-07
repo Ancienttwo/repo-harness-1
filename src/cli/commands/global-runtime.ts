@@ -37,7 +37,6 @@ import { gitChildEnv } from "../../effects/git/runner";
 import { leftoverCheckWarning } from "./upgrade";
 import { skillTreeSha256 } from "../../effects/skill-tree-integrity";
 import {
-  formatRetiredCodegraphHostConfigEntry,
   formatRetiredWazaHostSurfaceEntry,
   ownerForInstallPath,
   withHostConfigTransaction,
@@ -47,9 +46,9 @@ import {
   requireInstallState,
   retireAgentFleet,
   retireClaudeHookAdapters,
-  retireCodegraphHostConfig,
   retireWazaHostSurfaces,
 } from "../installer/install-profile";
+import { assertNoUnmigratedArchitectureHostConfig } from "../installer/install-state-migration";
 import {
   enabledPlugins,
   readRecordedInstallState,
@@ -947,7 +946,7 @@ function reconcileWithInstalledCandidate(
     host_adapters: opts.profile !== 'cloud' && opts.hostAdapters !== false,
     external_skills: opts.externalSkills === true,
     obsidian_skills: opts.obsidianSkills === true,
-    // Protocol 3 candidates (0.39.0..0.39.2) require boolean `codegraph`; disable on pinned rollback.
+    // Protocol 3 wire field; retired at the next protocol bump.
     codegraph: false,
     report_language: opts.reportLanguage,
     ...(opts.overrides?.length ? { overrides: opts.overrides } : {}),
@@ -1563,20 +1562,6 @@ export function configureProtectedHelperPlatform(
   }
 }
 
-export const RETIRED_CODEGRAPH_HOST_CONFIG_STEP = 'retire CodeGraph host configuration';
-
-function retireCodegraphHostConfigStep(env: NodeJS.ProcessEnv, transaction: string, target: InstallTargetSpec): GlobalRuntimeStep | null {
-  const step = RETIRED_CODEGRAPH_HOST_CONFIG_STEP;
-  try {
-    const entries = retireCodegraphHostConfig(env, transaction, target);
-    if (!entries.length) return null;
-    const detail = entries.map(formatRetiredCodegraphHostConfigEntry).join('; ');
-    return { step, status: 'ok', detail };
-  } catch (error) {
-    return { step, status: 'failed', detail: error instanceof Error ? error.message : String(error) };
-  }
-}
-
 export const RETIRED_WAZA_HOST_SURFACES_STEP = 'retire Waza host surfaces';
 
 function retireWazaHostSurfacesStep(env: NodeJS.ProcessEnv, transaction: string, target: InstallTargetSpec): GlobalRuntimeStep | null {
@@ -1824,6 +1809,7 @@ class RuntimeSetupFailure extends Error {
 export function runGlobalRuntimeSetup(opts: GlobalRuntimeOptions = {}): GlobalRuntimeResult {
   const env = opts.env ?? process.env;
   requireHome(env);
+  assertNoUnmigratedArchitectureHostConfig(env);
   if (opts.transaction !== undefined) return withHostConfigFileTransaction(opts.transaction, () => runGlobalRuntimeSetupInTransaction(opts));
   if (opts.plugins === undefined) requireInstallState(env);
   const profile = opts.profile ?? readRecordedInstallState(env)?.profile ?? 'local';
@@ -2077,15 +2063,6 @@ function runGlobalRuntimeSetupInTransaction(opts: GlobalRuntimeOptions): GlobalR
     steps.push(...syncCrossReviewSkills(sourceRoot, target, env, plugins, opts.transaction));
   } else {
     steps.push({ step: "cross-review skills", status: "skipped", detail: "cross-review and peer-runtime plugins not selected" });
-  }
-
-  // One-shot migration strictly in `rh update`: remove unchanged rh-recorded CodeGraph host entries for the selected target inside the file transaction.
-  if (updateMode && opts.hostAdapters !== false && opts.transaction !== undefined && steps.every((step) => step.status !== "failed")) {
-    const retirement = retireCodegraphHostConfigStep(env, opts.transaction, target);
-    if (retirement) {
-      steps.push(retirement);
-      if (retirement.status === "failed") return finalizeRuntimeResult(steps);
-    }
   }
 
   if (profile === 'cloud') {

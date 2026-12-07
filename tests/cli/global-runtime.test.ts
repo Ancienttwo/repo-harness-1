@@ -3,7 +3,7 @@ import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { RETIRED_CODEGRAPH_HOST_CONFIG_STEP, RETIRED_WAZA_HOST_SURFACES_STEP, runGlobalRuntimeSetup, removeBrainRootConfiguration, updateLeftoverSummary, updateRegisteredUpgradeSummary } from '../../src/cli/commands/global-runtime';
+import { RETIRED_WAZA_HOST_SURFACES_STEP, runGlobalRuntimeSetup, removeBrainRootConfiguration, updateLeftoverSummary, updateRegisteredUpgradeSummary } from '../../src/cli/commands/global-runtime';
 import { checkSkillProjection } from '../../src/cli/commands/doctor';
 import { installStateStatus, readInstallState, RETIRED_WAZA_SKILL_NAMES } from '../../src/cli/installer/install-profile';
 import { antigravitySkillRoot, hostSkillRoot, providerSkillLock, stagedSkillRoot } from '../../src/effects/host-skill-roots';
@@ -20,8 +20,9 @@ import { installStateFixturePath } from '../helpers/install-ownership';
 import { version as PACKAGE_VERSION } from '../../package.json';
 import { bunBootstrapRecordPath, importBunBootstrapRecord } from '../../src/effects/host-config/tools';
 import { sha256Prefixed } from '../../src/core/evidence/sha256';
-import { antigravityMcpConfigPath, openHostConfigGate, openRepositoryFileGate } from '../../src/effects/host-config/gate';
-import { hostConfigPaths, readLedger } from '../../src/effects/host-config/store';
+import { openHostConfigGate, openRepositoryFileGate } from '../../src/effects/host-config/gate';
+import { hostConfigPaths, readLedger, writeLedger } from '../../src/effects/host-config/store';
+import { HostConfigError } from '../../src/core/host-config/types';
 import { jsonFragment } from '../../src/core/host-config/json-fragment';
 import { tomlFragment } from '../../src/core/host-config/toml-fragment';
 import { HC_MIN_VERSION } from '../../src/core/terminal/herdr-pin';
@@ -577,8 +578,9 @@ describe('Bun bootstrap record import', () => {
   });
 });
 
-describe('one-shot CodeGraph host-config retirement in rh update', () => {
-  function withCodegraphHome(run: (ctx: {
+describe('pre-0.40.0 CodeGraph upgrade fail-closed and post-0.40.0 pass-through', () => {
+  // Real v0.39.2 protocol-5 ledger shape (captured from v0.39.2 openHostConfigGate) and its real v0.40.0 post-retirement state.
+  function seedReal0392Home(run: (ctx: {
     root: string;
     home: string;
     bin: string;
@@ -587,11 +589,13 @@ describe('one-shot CodeGraph host-config retirement in rh update', () => {
     claudeJson: string;
     claudeSettings: string;
     antigravityMcp: string;
-    codexUser: string;
+    codexInstalled: string;
+    codexEdited: string;
     claudeJsonUser: string;
+    claudeSettingsUser: string;
     antigravityUser: string;
   }) => void): void {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'rh-retire-codegraph-')));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'rh-pre040-codegraph-')));
     registerArchitecturePlugin();
     const home = join(root, 'home');
     const bin = join(root, 'bin');
@@ -610,266 +614,180 @@ describe('one-shot CodeGraph host-config retirement in rh update', () => {
       chmodSync(join(bin, 'bun'), 0o755);
       writeFakeHc(bin);
       seedGlobalPackageFixture(env);
-      recordPluginSelection(env, ['architecture']);
 
       const codexConfig = join(home, '.codex', 'config.toml');
       const claudeJson = join(home, '.claude.json');
       const claudeSettings = join(home, '.claude', 'settings.json');
-      const antigravityMcp = antigravityMcpConfigPath(env);
+      const antigravityMcp = join(home, '.gemini', 'config', 'mcp_config.json');
+
       const codexUser = 'default_mode_request_user_input = true\n\n[profiles.user]\nmodel = "user-model"\n';
-      const claudeJsonUser = '{\n  "numStartups": 1,\n  "mcpServers": {\n    "user": {\n      "command": "user-mcp"\n    }\n  }\n}\n';
+      const codexFragment = '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp", "--path", "."]\n';
+      const codexInstalled = `${codexUser}${codexFragment}`;
+      const codexEdited = `${codexUser}[mcp_servers.codegraph]\ncommand = "/custom/codegraph"\nargs = ["serve", "--mcp", "--path", "."]\n`;
+      const claudeJsonUser = '{\n  "numStartups": 1,\n  "mcpServers": {\n    "user": {\n      "command": "user-mcp"\n    },\n    "codegraph-custom": {\n      "command": "/custom/codegraph"\n    }\n  }\n}\n';
+      const claudeJsonFragment = '"codegraph": {\n      "type": "stdio",\n      "command": "codegraph",\n      "args": [\n        "serve",\n        "--mcp",\n        "--path",\n        "."\n      ]\n    }';
+      const claudeJsonInstalled = '{\n  "numStartups": 1,\n  "mcpServers": {\n    "user": {\n      "command": "user-mcp"\n    },\n    "codegraph-custom": {\n      "command": "/custom/codegraph"\n    },\n    ' + claudeJsonFragment + '\n  }\n}\n';
       const claudeSettingsUser = '{\n  "permissions": {\n    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n';
+      const claudeSettingsInstalled = '{\n  "permissions": {\n    "allow": [\n      "Bash(ls)",\n      "mcp__codegraph__*"\n    ]\n  }\n}\n';
       const antigravityUser = '{\n  "mcpServers": {\n    "personal": {\n      "command": "my-tool"\n    }\n  }\n}\n';
+      const antigravityFragment = '"codegraph": {\n      "command": "codegraph",\n      "args": [\n        "serve",\n        "--mcp",\n        "--path",\n        "."\n      ]\n    }';
+      const antigravityInstalled = '{\n  "mcpServers": {\n    "personal": {\n      "command": "my-tool"\n    },\n    ' + antigravityFragment + '\n  }\n}\n';
+
       for (const [file, content] of [
-        [codexConfig, codexUser],
-        [claudeJson, claudeJsonUser],
-        [claudeSettings, claudeSettingsUser],
-        [antigravityMcp, antigravityUser],
+        [codexConfig, codexInstalled],
+        [claudeJson, claudeJsonInstalled],
+        [claudeSettings, claudeSettingsInstalled],
+        [antigravityMcp, antigravityInstalled],
       ] as const) {
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, content);
       }
-      const gate = openHostConfigGate({ env });
-      gate.apply([
-        { path: codexConfig, fragments: [{ owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', strategy: tomlFragment, value: '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp"]\n' }] },
-        { path: claudeJson, backup: 'overrides-only', fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { type: 'stdio', command: 'codegraph', args: ['serve', '--mcp'] } }] },
-        { path: claudeSettings, fragments: [{ owner: 'architecture', selector: 'permissions.allow[mcp__codegraph__*]', kind: 'add', strategy: jsonFragment, value: 'mcp__codegraph__*' }] },
-        { path: antigravityMcp, fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { command: 'codegraph', args: ['serve', '--mcp'] } }] },
-      ]);
-      run({ root, home, bin, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexUser, claudeJsonUser, antigravityUser });
+
+      // v0.39.2 install-state (protocol 5, core.version 0.39.2) and ledger (protocol 5).
+      const statePath = installStateFixturePath(env);
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({
+        protocol: 5,
+        core: { version: '0.39.2' },
+        plugins: [{ id: 'architecture', version: '0.39.2' }],
+        selection: ['architecture'],
+        profile: 'local',
+        transaction_id: 'seeded-0-39-2',
+        applied_at: '2026-12-01T00:00:00.000Z',
+        previous: null,
+      }, null, 2) + '\n');
+
+      const ledgerPaths = hostConfigPaths(env);
+      mkdirSync(ledgerPaths.root, { recursive: true });
+      writeLedger(ledgerPaths, {
+        protocol: 5,
+        files: {
+          [codexConfig]: {
+            kind: 'text_block',
+            baseline: { state: 'known', existed: true, sha256: sha256Prefixed(codexUser) },
+            committed: { type: 'file', sha256: sha256Prefixed(codexInstalled) },
+            backup: sha256Prefixed(codexUser),
+            external_change: false,
+            format: 'toml',
+          },
+          [claudeJson]: {
+            kind: 'text_block',
+            baseline: { state: 'known', existed: true, sha256: sha256Prefixed(claudeJsonUser) },
+            committed: { type: 'file', sha256: sha256Prefixed(claudeJsonInstalled) },
+            backup: null,
+            external_change: false,
+            format: 'json',
+          },
+          [claudeSettings]: {
+            kind: 'text_block',
+            baseline: { state: 'known', existed: true, sha256: sha256Prefixed(claudeSettingsUser) },
+            committed: { type: 'file', sha256: sha256Prefixed(claudeSettingsInstalled) },
+            backup: sha256Prefixed(claudeSettingsUser),
+            external_change: false,
+            format: 'json',
+          },
+          [antigravityMcp]: {
+            kind: 'text_block',
+            baseline: { state: 'known', existed: true, sha256: sha256Prefixed(antigravityUser) },
+            committed: { type: 'file', sha256: sha256Prefixed(antigravityInstalled) },
+            backup: null,
+            external_change: false,
+            format: 'json',
+          },
+        },
+        fragments: [
+          { file: codexConfig, owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', inserted: codexFragment },
+          { file: claudeJson, owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', inserted: claudeJsonFragment },
+          { file: claudeSettings, owner: 'architecture', selector: 'permissions.allow[mcp__codegraph__*]', kind: 'add', inserted: '"mcp__codegraph__*"' },
+          { file: antigravityMcp, owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', inserted: antigravityFragment },
+        ],
+        directories: [],
+        paths: {},
+        retired: [],
+        recovery: [],
+        tools: {},
+      });
+
+      run({ root, home, bin, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexInstalled, codexEdited, claudeJsonUser, claudeSettingsUser, antigravityUser });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }
 
-  test('same-version rh update removes all 4 unchanged rh-recorded entries and second update is an idempotent no-op, while rh install and --no-hooks skip it', () => {
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexUser, claudeJsonUser, antigravityUser }) => {
-      // rh install (updateMode: false) must NOT run the one-shot retirement step.
-      const installed = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: false, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      });
-      expect(installed.exitCode, installed.stdout).toBe(0);
-      expect(installed.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP)).toBeUndefined();
-      expect(readFileSync(codexConfig, 'utf8')).toContain('[mcp_servers.codegraph]');
-      expect(JSON.parse(readFileSync(claudeJson, 'utf8')).mcpServers.codegraph).toBeDefined();
-      expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toContain('mcp__codegraph__*');
-      expect(JSON.parse(readFileSync(antigravityMcp, 'utf8')).mcpServers.codegraph).toBeDefined();
+  test('unmigrated 0.39.2 CodeGraph ledger fails closed before any host or config write and points through 0.40.0', () => {
+    seedReal0392Home(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp }) => {
+      const statePath = installStateFixturePath(env);
+      const ledgerPath = hostConfigPaths(env).ledger;
+      const watched = [codexConfig, claudeJson, claudeSettings, antigravityMcp, ledgerPath, statePath];
+      const before = watched.map((file) => readFileSync(file));
 
-      // rh update --no-hooks (hostAdapters: false) skips host-config retirement.
-      const noHooks = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: false, externalSkills: false,
-      });
-      expect(noHooks.exitCode, noHooks.stdout).toBe(0);
-      expect(noHooks.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP)).toBeUndefined();
-      expect(JSON.parse(readFileSync(antigravityMcp, 'utf8')).mcpServers.codegraph).toBeDefined();
-
-      // Same-version rh update removes all 4 unchanged CodeGraph entries and updates the ledger.
-      const updated = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      });
-      expect(updated.exitCode, updated.stdout).toBe(0);
-      const retireStep = updated.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP);
-      expect(retireStep?.status).toBe('ok');
-      for (const path of [codexConfig, claudeJson, claudeSettings, antigravityMcp]) {
-        expect(retireStep?.detail).toContain(path);
-      }
-      expect(readFileSync(codexConfig, 'utf8')).toBe(codexUser);
-      expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
-      expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toEqual(['Bash(ls)']);
-      expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
-      const ledger = readLedger(hostConfigPaths(env));
-      expect(ledger.fragments.filter((fragment) => fragment.owner === 'architecture')).toEqual([]);
-      expect(ledger.files[antigravityMcp]).toBeUndefined();
-
-      // Second rh update is an idempotent no-op.
-      const second = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      });
-      expect(second.exitCode, second.stdout).toBe(0);
-      expect(second.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP)).toBeUndefined();
-      expect(readFileSync(codexConfig, 'utf8')).toBe(codexUser);
-      expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
-      expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
-    });
-  }, 30_000);
-
-  test('post-removal failure rolls back all 4 host files (including Antigravity mcp_config.json) and the ledger', () => {
-    withCodegraphHome(({ root, bin, env, codexConfig, claudeJson, claudeSettings, antigravityMcp }) => {
-      // Fail deterministic step AFTER RETIRED_CODEGRAPH_HOST_CONFIG_STEP: unlink the launcher symlink before writing a failing hc.
-      rmSync(join(bin, 'hc'));
-      writeFileSync(join(bin, 'hc'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "hc ${HC_MIN_VERSION}"; exit 0; fi\necho "injected post-retirement failure" >&2\nexit 1\n`);
-      chmodSync(join(bin, 'hc'), 0o755);
-
-      const beforeCodex = readFileSync(codexConfig);
-      const beforeClaudeJson = readFileSync(claudeJson);
-      const beforeClaudeSettings = readFileSync(claudeSettings);
-      const beforeAntigravity = readFileSync(antigravityMcp);
-      const beforeLedger = readFileSync(hostConfigPaths(env).ledger);
-
-      const failed = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      });
-      expect(failed.exitCode).toBe(1);
-      expect(failed.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP)?.status).toBe('ok');
-      expect(failed.steps.some((step) => step.status === 'failed')).toBe(true);
-      expect(readFileSync(codexConfig)).toEqual(beforeCodex);
-      expect(readFileSync(claudeJson)).toEqual(beforeClaudeJson);
-      expect(readFileSync(claudeSettings)).toEqual(beforeClaudeSettings);
-      expect(readFileSync(antigravityMcp)).toEqual(beforeAntigravity);
-      expect(readFileSync(hostConfigPaths(env).ledger)).toEqual(beforeLedger);
-    });
-  }, 30_000);
-
-  test('user-edited entries stay untouched with kept_edited reported and corrupt ledger fails closed', () => {
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp }) => {
-      const editedCodex = 'default_mode_request_user_input = true\n[mcp_servers.codegraph]\ncommand = "/user/codegraph"\n';
-      const editedAntigravity = '{\n  "mcpServers": {\n    "personal": { "command": "my-tool" },\n    "codegraph": { "command": "/user/codegraph" }\n  }\n}\n';
-      writeFileSync(codexConfig, editedCodex);
-      writeFileSync(antigravityMcp, editedAntigravity);
-
-      const updated = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      });
-      expect(updated.exitCode, updated.stdout).toBe(0);
-      const retireStep = updated.steps.find((step) => step.step === RETIRED_CODEGRAPH_HOST_CONFIG_STEP);
-      expect(retireStep?.status).toBe('ok');
-      expect(retireStep?.detail).toContain(`kept_edited ${codexConfig}`);
-      expect(retireStep?.detail).toContain(`kept_edited ${antigravityMcp}`);
-      expect(readFileSync(codexConfig, 'utf8')).toBe(editedCodex);
-      expect(readFileSync(antigravityMcp, 'utf8')).toBe(editedAntigravity);
-      expect(JSON.parse(readFileSync(claudeJson, 'utf8')).mcpServers.codegraph).toBeUndefined();
-      expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toEqual(['Bash(ls)']);
-
-      // Corrupt ledger fails closed before any host-file write.
-      writeFileSync(hostConfigPaths(env).ledger, '{corrupt-ledger');
       expect(() => runGlobalRuntimeSetup({
         cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      })).toThrow();
-      expect(readFileSync(codexConfig, 'utf8')).toBe(editedCodex);
-      expect(readFileSync(antigravityMcp, 'utf8')).toBe(editedAntigravity);
+      })).toThrow(HostConfigError);
+      expect(() => runGlobalRuntimeSetup({
+        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
+      })).toThrow(`mcp_servers.codegraph in ${codexConfig}`);
+      expect(() => runGlobalRuntimeSetup({
+        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
+      })).toThrow('rh update --version 0.40.0');
+
+      const cli = join(import.meta.dir, '../../src/cli/index.ts');
+      const dryRun = spawnSync(process.execPath, ['--no-env-file', cli, 'update', '--no-cli', '--dry-run', '--json'], { cwd: root, env, encoding: 'utf8' });
+      expect(dryRun.status).not.toBe(0);
+      expect(dryRun.stdout + dryRun.stderr).toContain('rh update --version 0.40.0');
+
+      // Zero writes across all 4 host config files, ledger, and install-state.
+      expect(watched.map((file) => readFileSync(file))).toEqual(before);
     });
   }, 30_000);
 
-  test('targeted rh update --target codex|claude|antigravity retires only the selected host and skips --target antigravity --no-hooks', () => {
-    const cli = join(import.meta.dir, '../../src/cli/index.ts');
-    const runCli = (cwd: string, env: NodeJS.ProcessEnv, args: string[]) =>
-      spawnSync(process.execPath, ['--no-env-file', cli, ...args], { cwd, env, encoding: 'utf8' });
+  test('post-0.40.0 migrated ledger succeeds, keeps user-custom CodeGraph entries, and still rejects intact partial-target remnants', () => {
+    seedReal0392Home(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexEdited, claudeJsonUser, claudeSettingsUser, antigravityUser }) => {
+      const statePath = installStateFixturePath(env);
+      const ledgerPaths = hostConfigPaths(env);
 
-    // --target codex touches only ~/.codex/config.toml; Claude and Antigravity stay byte-identical.
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexUser }) => {
-      recordPluginSelection(env, []);
-      const beforeClaudeJson = readFileSync(claudeJson);
-      const beforeClaudeSettings = readFileSync(claudeSettings);
-      const beforeAntigravity = readFileSync(antigravityMcp);
-      const res = runCli(root, env, ['update', '--no-cli', '--no-sync-skill', '--target', 'codex', '--json']);
-      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-      expect(readFileSync(codexConfig, 'utf8')).toBe(codexUser);
-      expect(readFileSync(claudeJson)).toEqual(beforeClaudeJson);
-      expect(readFileSync(claudeSettings)).toEqual(beforeClaudeSettings);
-      expect(readFileSync(antigravityMcp)).toEqual(beforeAntigravity);
-    });
+      // Simulate a partial 0.40.0 update (core.version bumped to 0.40.0, but Claude still holds intact rh-written bytes): must still fail closed.
+      writeFileSync(statePath, JSON.stringify({
+        protocol: 5,
+        core: { version: '0.40.0' },
+        plugins: [{ id: 'architecture', version: '0.40.0' }],
+        selection: ['architecture'],
+        profile: 'local',
+        transaction_id: 'migrated-0-40-0',
+        applied_at: '2026-12-06T00:00:00.000Z',
+        previous: null,
+      }, null, 2) + '\n');
+      expect(() => runGlobalRuntimeSetup({
+        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
+      })).toThrow('rh update --version 0.40.0');
 
-    // --target claude touches only ~/.claude.json and ~/.claude/settings.json; Codex and Antigravity stay byte-identical.
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, claudeJsonUser }) => {
-      recordPluginSelection(env, []);
-      const beforeCodex = readFileSync(codexConfig);
-      const beforeAntigravity = readFileSync(antigravityMcp);
-      const res = runCli(root, env, ['update', '--no-cli', '--no-sync-skill', '--target', 'claude', '--json']);
-      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-      expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
-      expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toEqual(['Bash(ls)']);
-      expect(readFileSync(codexConfig)).toEqual(beforeCodex);
-      expect(readFileSync(antigravityMcp)).toEqual(beforeAntigravity);
-    });
-
-    // --target antigravity --no-hooks skips retirement; --target antigravity removes only Antigravity mcp_config.json.
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, antigravityUser }) => {
-      const beforeCodex = readFileSync(codexConfig);
-      const beforeClaudeJson = readFileSync(claudeJson);
-      const beforeClaudeSettings = readFileSync(claudeSettings);
-      const beforeAntigravity = readFileSync(antigravityMcp);
-
-      const noHooks = runCli(root, env, ['update', '--target', 'antigravity', '--no-hooks', '--json']);
-      expect(noHooks.status, `${noHooks.stdout}\n${noHooks.stderr}`).toBe(0);
-      expect(readFileSync(antigravityMcp)).toEqual(beforeAntigravity);
-
-      const agy = runCli(root, env, ['update', '--target', 'antigravity', '--json']);
-      expect(agy.status, `${agy.stdout}\n${agy.stderr}`).toBe(0);
-      const parsed = JSON.parse(agy.stdout) as { exitCode: number; lines: string[] };
-      expect(parsed.lines.some((line) => line.includes('text_removed') && line.includes(antigravityMcp))).toBe(true);
-      expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
-      expect(readLedger(hostConfigPaths(env)).files[antigravityMcp]).toBeUndefined();
-      expect(readFileSync(codexConfig)).toEqual(beforeCodex);
-      expect(readFileSync(claudeJson)).toEqual(beforeClaudeJson);
-      expect(readFileSync(claudeSettings)).toEqual(beforeClaudeSettings);
-    });
-  }, 60_000);
-
-  test('cloud update previews and retires recorded CodeGraph entries with adapters off', () => {
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp }) => {
-      recordPluginSelection(env, ['architecture'], ['architecture'], 'cloud');
-      const paths = [codexConfig, claudeJson, claudeSettings, antigravityMcp];
-      const cli = join(import.meta.dir, '../../src/cli/index.ts');
-      const preview = (extra: string[]) => {
-        const result = spawnSync(process.execPath, [cli, 'update', '--dry-run', '--json', ...extra], { cwd: root, env, encoding: 'utf8' });
-        expect(result.status, result.stdout + result.stderr).toBe(0);
-        return JSON.parse(result.stdout).host_config.items.filter(({ selector }: { selector: string }) => selector.includes('codegraph'));
-      };
-      expect(preview([]).map(({ path, action }: { path: string; action: string }) => [path, action]))
-        .toEqual(paths.map(path => [path, 'remove']));
-      expect(preview(['--no-hooks'])).toEqual([]);
+      // Now place the exact post-0.40.0 migrated state: unchanged entries removed by 0.40.0, user-edited Codex kept_edited, and unrecorded custom entries preserved.
+      writeFileSync(codexConfig, codexEdited);
+      writeFileSync(claudeJson, claudeJsonUser);
+      writeFileSync(claudeSettings, claudeSettingsUser);
+      writeFileSync(antigravityMcp, antigravityUser);
+      const current = readLedger(ledgerPaths);
+      const { [antigravityMcp]: _droppedAntigravity, ...remainingFiles } = current.files;
+      writeLedger(ledgerPaths, {
+        ...current,
+        files: {
+          ...remainingFiles,
+          [claudeJson]: { ...remainingFiles[claudeJson]!, committed: { type: 'file', sha256: sha256Prefixed(claudeJsonUser) } },
+          [claudeSettings]: { ...remainingFiles[claudeSettings]!, committed: { type: 'file', sha256: sha256Prefixed(claudeSettingsUser) } },
+        },
+        fragments: current.fragments.filter((fragment) => fragment.file === codexConfig),
+      });
 
       const updated = runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, externalSkills: false,
+        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
       });
       expect(updated.exitCode, updated.stdout + updated.stderr).toBe(0);
-      expect(updated.steps.find(step => step.step === 'install host adapters')?.status).toBe('skipped');
-      expect(readLedger(hostConfigPaths(env)).fragments.filter(fragment => fragment.owner === 'architecture')).toEqual([]);
+      expect(updated.steps.some((step) => step.step.toLowerCase().includes('codegraph'))).toBe(false);
+      expect(readFileSync(codexConfig, 'utf8')).toBe(codexEdited);
+      expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
+      expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
     });
-  }, 60_000);
-
-  test('rh update --dry-run previews ledger-gated CodeGraph retirements per --target (including --target antigravity) without writing', () => {
-    const cli = join(import.meta.dir, '../../src/cli/index.ts');
-    withCodegraphHome(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp }) => {
-      // Edit Codex entry to prove dry-run reports host_config_user_value_kept for edited entries and remove for unchanged entries.
-      const editedCodex = 'default_mode_request_user_input = true\n[mcp_servers.codegraph]\ncommand = "/user/codegraph"\n';
-      writeFileSync(codexConfig, editedCodex);
-      const snapshots = [codexConfig, claudeJson, claudeSettings, antigravityMcp, hostConfigPaths(env).ledger].map((file) => readFileSync(file));
-
-      const dryRun = (args: string[]) => {
-        const res = spawnSync(process.execPath, ['--no-env-file', cli, 'update', ...args, '--dry-run', '--json'], { cwd: root, env, encoding: 'utf8' });
-        expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-        return JSON.parse(res.stdout).host_config.items as Array<{ path: string; selector: string; action: string }>;
-      };
-
-      const bothItems = dryRun(['--no-cli']);
-      expect(bothItems).toContainEqual({ path: codexConfig, selector: 'mcp_servers.codegraph', action: 'host_config_user_value_kept' });
-      expect(bothItems).toContainEqual({ path: claudeJson, selector: 'mcpServers.codegraph', action: 'remove' });
-      expect(bothItems).toContainEqual({ path: claudeSettings, selector: 'permissions.allow[mcp__codegraph__*]', action: 'remove' });
-      expect(bothItems).toContainEqual({ path: antigravityMcp, selector: 'mcpServers.codegraph', action: 'remove' });
-
-      const codexItems = dryRun(['--no-cli', '--target', 'codex']);
-      expect(codexItems).toContainEqual({ path: codexConfig, selector: 'mcp_servers.codegraph', action: 'host_config_user_value_kept' });
-      expect(codexItems.some((item) => item.path === claudeJson || item.path === claudeSettings || item.path === antigravityMcp)).toBe(false);
-
-      const claudeItems = dryRun(['--no-cli', '--target', 'claude']);
-      expect(claudeItems).toContainEqual({ path: claudeJson, selector: 'mcpServers.codegraph', action: 'remove' });
-      expect(claudeItems).toContainEqual({ path: claudeSettings, selector: 'permissions.allow[mcp__codegraph__*]', action: 'remove' });
-      expect(claudeItems.some((item) => item.path === codexConfig || item.path === antigravityMcp)).toBe(false);
-
-      const agyItems = dryRun(['--target', 'antigravity']);
-      expect(agyItems).toContainEqual({ path: antigravityMcp, selector: 'mcpServers.codegraph', action: 'remove' });
-      expect(agyItems.some((item) => item.path === codexConfig || item.path === claudeJson || item.path === claudeSettings)).toBe(false);
-
-      const noHooksItems = dryRun(['--no-cli', '--no-hooks']);
-      expect(noHooksItems.some((item) => item.selector.includes('codegraph'))).toBe(false);
-      const agyNoHooksItems = dryRun(['--target', 'antigravity', '--no-hooks']);
-      expect(agyNoHooksItems.some((item) => item.selector.includes('codegraph'))).toBe(false);
-
-      // Dry-run wrote zero bytes to host files or ledger.
-      expect([codexConfig, claudeJson, claudeSettings, antigravityMcp, hostConfigPaths(env).ledger].map((file) => readFileSync(file))).toEqual(snapshots);
-    });
-  }, 60_000);
+  }, 30_000);
 });
 
 describe('one-shot Waza host-surface retirement in rh update', () => {

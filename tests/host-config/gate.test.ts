@@ -5,10 +5,11 @@ import { dirname, join, relative } from 'node:path';
 import { MANAGED_TAG } from '../../src/core/adoption/managed-hook-config';
 import type { FragmentEdit, HostConfigStrategy, HostPath } from '../../src/core/host-config/types';
 import {
+  ANTIGRAVITY_HOOK_SELECTOR,
   AntigravityHooksPathError,
   antigravityAgentsDirPath,
   antigravityGlobalRulesPath,
-  antigravityMcpConfigPath,
+  antigravityHooksPath,
   antigravitySkillsDirPath,
   openHostConfigGate,
   resolveUserConfigFile,
@@ -30,7 +31,6 @@ import {
 } from '../../src/effects/host-config/whole-path';
 import { hostConfigPaths, hostConfigPathsAt, migrateLedgerSchema, parseLedger, putVault, readProjectedLedger, replaceTarget } from '../../src/effects/host-config/store';
 import { withHostConfigFileTransaction } from '../../src/effects/host-config/transaction-files';
-import { CODEGRAPH_PERMISSION_RULE, CODEGRAPH_PERMISSION_SELECTOR } from '../../src/core/host-config/claude-config';
 import { hookRenderingKey, jsonFragment, removeJsonFragment, removeJsonHookCommand } from '../../src/core/host-config/json-fragment';
 import { sha256Prefixed } from '../../src/core/evidence/sha256';
 import { tomlFragment } from '../../src/core/host-config/toml-fragment';
@@ -341,8 +341,8 @@ test('user links are followed: the real file is written and the link stays', () 
 
 const RULES = '<!-- BEGIN: repo-harness global-working-rules -->\nrules\n<!-- END: repo-harness global-working-rules -->';
 test.each([
-  ['an empty JSON document', 'c.json', [{ selector: 'mcpServers.codegraph', strategy: jsonFragment, value: { command: 'cg' } }], '{}\n'],
-  ['a blank TOML file', 'c.toml', [{ selector: 'mcp_servers.codegraph', strategy: tomlFragment, value: '[mcp_servers.codegraph]\ncommand = "cg"\n' }], '\n'],
+  ['an empty JSON document', 'c.json', [{ selector: 'statusLine', strategy: jsonFragment, value: { type: 'command', command: 'rh statusline' } }], '{}\n'],
+  ['a blank TOML file', 'c.toml', [{ selector: 'default_mode_request_user_input', strategy: tomlFragment, value: 'default_mode_request_user_input = true\n' }], '\n'],
   ['a blank Markdown file', 'c.md', [{ selector: 'global-working-rules', strategy: markedBlock, value: RULES }], '\n'],
 ] as const)('a file that rh created and the user reset to %s loses only its records; the revert does not unlink it', (_name, name, fragments, reset) => {
   const f = fixture();
@@ -364,7 +364,7 @@ test('reinstall across separate apply calls keeps a user-reset Claude settings f
       { owner: 'core', selector: 'statusLine', kind: 'add', strategy: jsonFragment, value: { type: 'command', command: 'rh statusline' } },
     ] }]).written).toEqual([path]);
     expect(f.gate().apply([{ path, fragments: [
-      { owner: 'architecture', selector: CODEGRAPH_PERMISSION_SELECTOR, kind: 'add', strategy: jsonFragment, value: CODEGRAPH_PERMISSION_RULE },
+      { owner: 'core', selector: 'permissions.allow[Bash(git status)]', kind: 'add', strategy: jsonFragment, value: 'Bash(git status)' },
     ] }]).written).toEqual([path]);
   };
   install();
@@ -400,34 +400,35 @@ test.each([
   expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({});
 });
 
-test('reinstall after a partial TOML reset keeps the file on revert', () => {
+test('reinstall after a TOML reset keeps the file on revert', () => {
   const f = fixture();
   const path = join(f.home, '.codex', 'config.toml');
   const root = 'default_mode_request_user_input = true\n';
   const install = () => f.gate().apply([{ path, fragments: [
     { owner: 'core', selector: 'default_mode_request_user_input', kind: 'add', strategy: tomlFragment, value: root },
-    { owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', strategy: tomlFragment, value: '[mcp_servers.codegraph]\ncommand = "cg"\n' },
   ] }]);
 
   install();
-  writeFileSync(path, root);
+  writeFileSync(path, '# user note\n');
   install();
   f.gate().revert([path]);
   expect(existsSync(path)).toBe(true);
-  expect(readFileSync(path, 'utf8').trim()).toBe('');
+  expect(readFileSync(path, 'utf8')).toBe('# user note\n');
 });
 
 test('a created file with one fragment the user took out and one intact: the revert takes out the intact text and keeps the file', () => {
   const f = fixture();
-  const path = join(f.home, 'c.toml');
-  const root = 'default_mode_request_user_input = true\n';
+  const path = join(f.home, 'c.json');
+  const stop = { hooks: [{ type: 'command', command: `: ${MANAGED_TAG}; repo-harness-hook Stop --route default` }] };
   f.gate().apply([{ path, fragments: [
-    { owner: 'o1', selector: 'default_mode_request_user_input', kind: 'add', strategy: tomlFragment, value: root },
-    { owner: 'o1', selector: 'mcp_servers.codegraph', kind: 'add', strategy: tomlFragment, value: '[mcp_servers.codegraph]\ncommand = "cg"\n' },
+    { owner: 'o1', selector: 'hooks.Stop[default]', kind: 'add', strategy: jsonFragment, value: stop },
+    { owner: 'o1', selector: 'statusLine', kind: 'add', strategy: jsonFragment, value: { type: 'command', command: 'rh statusline' } },
   ] }]);
-  writeFileSync(path, readFileSync(path, 'utf8').replace(root, ''));
+  const { at, removed, inserted } = removeJsonFragment(readFileSync(path, 'utf8'), 'statusLine');
+  const raw = readFileSync(path, 'utf8');
+  writeFileSync(path, raw.slice(0, at) + inserted + raw.slice(at + removed.length));
   expect(f.gate().revert([path])).toEqual([{ path, action: 'text_removed' }]);
-  expect({ exists: existsSync(path), bytes: readFileSync(path, 'utf8').trim(), recorded: Object.keys(f.ledger().files) }).toEqual({ exists: true, bytes: '', recorded: [] });
+  expect({ exists: existsSync(path), parsed: JSON.parse(readFileSync(path, 'utf8')), recorded: Object.keys(f.ledger().files) }).toEqual({ exists: true, parsed: {}, recorded: [] });
 });
 
 test('a linked config whose target has no extension reverts by the format recorded at write time; a dangling link keeps its records', () => {
@@ -1561,33 +1562,6 @@ test.each(['git-managed HOME', 'bare repository with --work-tree=HOME', 'linked 
   expect(staged).toContain('.claude/agents/rh.md');
 });
 
-test.each(['.gemini', 'config', 'mcp_config.json'] as const)('Antigravity MCP refuses a symlink at %s', (linked) => {
-  if (process.platform === 'win32') return;
-  const f = fixture();
-  const env = { HOME: f.home };
-  const path = antigravityMcpConfigPath(env);
-  const change: HostConfigFileChange = { path, fragments: [{
-    owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment,
-    value: { command: 'codegraph', args: ['serve', '--mcp', '--path', '.'] },
-  }] };
-  const gate = f.gate();
-  gate.apply([change]);
-  const before = readFileSync(path);
-  const gemini = join(f.home, '.gemini');
-  const entries = { '.gemini': gemini, config: join(gemini, 'config'), 'mcp_config.json': path };
-  const entry = entries[linked];
-  const parked = join(f.home, 'parked');
-  renameSync(entry, parked);
-  symlinkSync(parked, entry, entry === path ? 'file' : 'dir');
-
-  expect(() => resolveUserConfigFile(env, path)).toThrow(AntigravityHooksPathError);
-  expect(() => gate.apply([change])).toThrow(AntigravityHooksPathError);
-  expect(() => gate.revert([path])).toThrow(AntigravityHooksPathError);
-  expect(() => gate.revert()).toThrow(AntigravityHooksPathError);
-  expect(readFileSync(path)).toEqual(before);
-  expect(f.ledger().fragments).toContainEqual(expect.objectContaining({ file: path, selector: 'mcpServers.codegraph' }));
-});
-
 test.skipIf(process.platform === 'win32')('Antigravity AGENTS.md and narrow skills root enforce no-symlink guards and preserve ~/.gemini/config', () => {
   const f = fixture();
   const env = { HOME: f.home };
@@ -1805,25 +1779,25 @@ test('Windows whole-path links and preimages use directory junctions and move-as
   expect(() => stagePathEntry(dest, { type: 'symlink', target: fileTarget }, `${dest}.file-link`, ops)).toThrow('EPERM');
 });
 
-test.skipIf(process.platform === 'win32')('Antigravity MCP revert inside a file transaction persists its snapshot and restores file and ledger on rollback', () => {
+test.skipIf(process.platform === 'win32')('Antigravity hooks revert inside a file transaction persists its snapshot and restores file and ledger on rollback', () => {
   const f = fixture();
   const env = { HOME: f.home };
-  const path = antigravityMcpConfigPath(env);
+  const path = antigravityHooksPath(env);
   mkdirSync(dirname(path), { recursive: true });
-  const userOriginal = '{"mcpServers":{"personal":{"command":"my-tool"}}}\n';
+  const userOriginal = '{"personal":{"command":"my-hook"}}\n';
   writeFileSync(path, userOriginal);
   const gate = f.gate();
   gate.apply([{ path, fragments: [{
-    owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment,
-    value: { command: 'codegraph', args: ['serve', '--mcp', '--path', '.'] },
+    owner: 'core', selector: ANTIGRAVITY_HOOK_SELECTOR, kind: 'add', strategy: jsonFragment,
+    value: { command: 'repo-harness-hook' },
   }] }]);
   const beforeBytes = readFileSync(path);
   const paths = hostConfigPaths(env);
   const beforeLedger = readFileSync(paths.ledger);
-  const tx = join(f.home, 'tx-antigravity-mcp-revert');
+  const tx = join(f.home, 'tx-antigravity-hooks-revert');
   mkdirSync(tx, { recursive: true });
 
-  const reverted = withHostConfigFileTransaction(tx, () => gate.revert([path], { owner: 'architecture' }));
+  const reverted = withHostConfigFileTransaction(tx, () => gate.revert([path], { owner: 'core' }));
   expect(reverted).toEqual([{ path, action: 'text_removed' }]);
   expect(readFileSync(path, 'utf8')).toBe(userOriginal);
   expect(existsSync(join(tx, 'host-config-files.json'))).toBe(true);
@@ -1834,7 +1808,7 @@ test.skipIf(process.platform === 'win32')('Antigravity MCP revert inside a file 
   expect(rollback.unresolved).toEqual([]);
   expect(readFileSync(path)).toEqual(beforeBytes);
   expect(f.ledger().files[path]).toBeDefined();
-  expect(gate.recorded(path)).toMatchObject([{ owner: 'architecture', selector: 'mcpServers.codegraph' }]);
+  expect(gate.recorded(path)).toMatchObject([{ owner: 'core', selector: ANTIGRAVITY_HOOK_SELECTOR }]);
 });
 
 test('rollbackWholePaths recreates rh-created parent directories removed by retire revert without creating unowned parents', () => {

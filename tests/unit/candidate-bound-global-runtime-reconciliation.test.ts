@@ -31,10 +31,10 @@ import {
 import { sha256Hex, sha256Prefixed } from '../../src/core/evidence/sha256';
 import { EMPTY_LEDGER, HostConfigError } from '../../src/core/host-config/types';
 import { globalRuntimeScope, runtimeTransactionRoot } from '../../src/effects/locking/runtime-transaction-lock';
-import { antigravityMcpConfigPath, openHostConfigGate, planPathRevertEntry } from '../../src/effects/host-config/gate';
+import { openHostConfigGate, planPathRevertEntry } from '../../src/effects/host-config/gate';
 import { jsonFragment } from '../../src/core/host-config/json-fragment';
 import { tomlFragment } from '../../src/core/host-config/toml-fragment';
-import { RETIRED_CODEGRAPH_HOST_CONFIG_STEP, RETIRED_WAZA_HOST_SURFACES_STEP, runGlobalRuntimeSetup } from '../../src/cli/commands/global-runtime';
+import { RETIRED_WAZA_HOST_SURFACES_STEP, runGlobalRuntimeSetup } from '../../src/cli/commands/global-runtime';
 import { antigravitySkillRoot, hostSkillRoot, providerSkillLock, stagedSkillRoot } from '../../src/effects/host-skill-roots';
 import { pathRecordKey, readPathRecords } from '../../src/effects/host-config/path-records';
 import { hostConfigPaths, projectedLedgerPaths, readLedger, vaultPath, writeLedger } from '../../src/effects/host-config/store';
@@ -350,7 +350,6 @@ describe('candidate-bound global runtime reconciliation', () => {
         host_adapters: true,
         external_skills: false,
         obsidian_skills: false,
-        codegraph: false,
       };
       const result = runCandidateChild(request, env);
       expect(result.status).toBe(0);
@@ -398,7 +397,6 @@ describe('candidate-bound global runtime reconciliation', () => {
         host_adapters: true,
         external_skills: false,
         obsidian_skills: false,
-        codegraph: false,
       };
       const forgedBackup = join(home, '.repo-harness', 'transactions', 'install-forged');
       mkdirSync(forgedBackup);
@@ -464,7 +462,7 @@ describe('candidate-bound global runtime reconciliation', () => {
         const transaction = beginInstallHostTransaction([], env);
         const result = runCandidateChild({
           protocol: 3, parent_token: 'd'.repeat(64), candidate, cwd, target: 'claude', sync_skill: false, host_adapters: true,
-          external_skills: false, obsidian_skills: false, codegraph: false,
+          external_skills: false, obsidian_skills: false,
           transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
           overrides: [{ path: realpathSync(settings), selector }],
         }, env);
@@ -514,7 +512,6 @@ describe('candidate-bound global runtime reconciliation', () => {
         host_adapters: true,
         external_skills: false,
         obsidian_skills: false,
-        codegraph: false,
       });
       const publish = (request: CandidateReconciliationRequest, lock: ParentLock, lockOwnerToken: string): void => {
         publishCandidateReconciliationCapability({
@@ -590,7 +587,6 @@ describe('candidate-bound global runtime reconciliation', () => {
         host_adapters: profile === 'local',
         external_skills: false,
         obsidian_skills: false,
-        codegraph: false,
       };
       const result = runCandidateChild(request, {
         ...env,
@@ -681,7 +677,7 @@ describe('candidate-bound global runtime reconciliation', () => {
         const transaction = beginInstallHostTransaction([hostConfigPaths(env).ledger, installStateFixturePath(env)], env);
         const result = runCandidateChild({
           protocol: 3, parent_token: 'b'.repeat(64), candidate, cwd, target: 'codex', sync_skill: true,
-          host_adapters: true, external_skills: false, obsidian_skills: false, codegraph: false,
+          host_adapters: true, external_skills: false, obsidian_skills: false,
           transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
         }, env);
         expect(result.status, String(result.stderr)).toBe(0);
@@ -776,7 +772,7 @@ describe('candidate-bound global runtime reconciliation', () => {
         const transaction = beginInstallHostTransaction([hostConfigPaths(env).ledger, statePath], env);
         const result = runCandidateChild({
           protocol: 3, parent_token: 'b'.repeat(64), candidate, cwd, target: 'codex', sync_skill: true,
-          host_adapters: true, external_skills: false, obsidian_skills: false, codegraph: false,
+          host_adapters: true, external_skills: false, obsidian_skills: false,
           transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
         }, env);
         expect(result.status, String(result.stderr)).toBe(0);
@@ -842,7 +838,7 @@ describe('candidate-bound global runtime reconciliation', () => {
       const transaction = beginInstallHostTransaction([paths.ledger], env);
       const result = runCandidateChild({
         protocol: 3, parent_token: 'b'.repeat(64), candidate, cwd: root, target: 'codex', sync_skill: false,
-        host_adapters: true, external_skills: false, obsidian_skills: false, codegraph: false,
+        host_adapters: true, external_skills: false, obsidian_skills: false,
         transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
       }, env);
       expect(result.status, String(result.stderr)).toBe(0);
@@ -908,7 +904,7 @@ describe('candidate-bound global runtime reconciliation', () => {
       const transaction = beginInstallHostTransaction([paths.ledger], env);
       const result = runCandidateChild({
         protocol: 3, parent_token: 'b'.repeat(64), candidate, cwd: root, target: 'codex', sync_skill: false,
-        host_adapters: true, external_skills: false, obsidian_skills: false, codegraph: false,
+        host_adapters: true, external_skills: false, obsidian_skills: false,
         transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
       }, env);
       expect(result.status, String(result.stderr)).toBe(0);
@@ -950,7 +946,7 @@ describe('candidate-bound global runtime reconciliation', () => {
       writeFileSync(source, unmodified.replace(anchor, `    throw new Error('fixture failed after fleet retirement');\n${anchor}`));
       const run = (transaction: ReturnType<typeof beginInstallHostTransaction>) => runCandidateChild({
         protocol: 3, parent_token: 'b'.repeat(64), candidate: candidatePackageIdentity(candidateRoot), cwd: root,
-        target: 'codex', sync_skill: false, host_adapters: true, external_skills: false, obsidian_skills: false, codegraph: false,
+        target: 'codex', sync_skill: false, host_adapters: true, external_skills: false, obsidian_skills: false,
         transaction_id: sha256Prefixed(transaction.backup_root), transaction_backup_root: transaction.backup_root,
       }, env);
       const transaction = beginInstallHostTransaction([paths.ledger], env);
@@ -1626,11 +1622,13 @@ function checkpoint(step: string) {
     }
   }, 30_000);
 
-  test('predecessor-to-candidate reconciliation removes all 4 gate-recorded CodeGraph entries, surfaces stderr notice, is idempotent, and rolls back on failure', () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-harness-candidate-codegraph-retire-')));
+  test('real v0.39.2 CodeGraph ledger fails closed when skipping v0.40.0, and succeeds with user-custom entries preserved after migrating through real v0.40.0', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-harness-candidate-codegraph-gate-')));
     const home = join(root, 'home');
     const repo = join(root, 'repo');
     const bin = join(root, 'bin');
+    const v0392Dir = join(root, 'v0392');
+    const v0400Dir = join(root, 'v0400');
     const bunInstall = join(home, '.bun');
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -1639,20 +1637,33 @@ function checkpoint(step: string) {
       PATH: `${bin}:${fakeHcBin}:/usr/bin:/bin`,
       REPO_HARNESS_BUN_EXECUTABLE: join(bin, 'bun'),
     };
+    const extractCommit = (commit: string, dest: string) => {
+      mkdirSync(dest, { recursive: true });
+      const archive = spawnSync('git', ['archive', commit, 'package.json', 'src', 'assets', 'scripts', 'agents', 'interfaces'], {
+        cwd: ROOT, env, maxBuffer: 32 * 1024 * 1024,
+      });
+      expect(archive.status, archive.stderr.toString()).toBe(0);
+      const extract = spawnSync('tar', ['-xf', '-', '-C', dest], { input: archive.stdout, env });
+      expect(extract.status, extract.stderr.toString()).toBe(0);
+      symlinkSync(join(ROOT, 'node_modules'), join(dest, 'node_modules'), 'dir');
+    };
     try {
       mkdirSync(home, { recursive: true });
       mkdirSync(repo, { recursive: true });
       mkdirSync(bin, { recursive: true });
       writeShellExecutableFixture(root, join(bin, 'bun'), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.4.4; fi\nexit 0\n');
       const candidate = fixtureCandidate(root);
-      writeCoreOnlyInstallState(home);
+
+      // Extract unmodified released v0.39.2 (29d80fd4f) and v0.40.0 (9b4921dc1) to produce authentic ledgers without inventing shapes.
+      extractCommit('29d80fd4f6228fb25cb3eb59a9f09d2b27bfa29a', v0392Dir);
+      extractCommit('9b4921dc123e5dcd16030937875c0d7df17ab617', v0400Dir);
 
       const codexConfig = join(home, '.codex', 'config.toml');
       const claudeJson = join(home, '.claude.json');
       const claudeSettings = join(home, '.claude', 'settings.json');
-      const antigravityMcp = antigravityMcpConfigPath(env);
+      const antigravityMcp = join(home, '.gemini', 'config', 'mcp_config.json');
       const codexUser = 'default_mode_request_user_input = true\n\n[profiles.user]\nmodel = "user-model"\n';
-      const claudeJsonUser = '{\n  "numStartups": 1,\n  "mcpServers": {\n    "user": {\n      "command": "user-mcp"\n    }\n  }\n}\n';
+      const claudeJsonUser = '{\n  "numStartups": 1,\n  "mcpServers": {\n    "user": {\n      "command": "user-mcp"\n    },\n    "codegraph-custom": {\n      "command": "/custom/codegraph"\n    }\n  }\n}\n';
       const claudeSettingsUser = '{\n  "permissions": {\n    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n';
       const antigravityUser = '{\n  "mcpServers": {\n    "personal": {\n      "command": "my-tool"\n    }\n  }\n}\n';
       for (const [file, content] of [
@@ -1664,78 +1675,104 @@ function checkpoint(step: string) {
         mkdirSync(join(file, '..'), { recursive: true });
         writeFileSync(file, content);
       }
-      openHostConfigGate({ env }).apply([
-        { path: codexConfig, fragments: [{ owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', strategy: tomlFragment, value: '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp"]\n' }] },
-        { path: claudeJson, backup: 'overrides-only', fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { type: 'stdio', command: 'codegraph', args: ['serve', '--mcp'] } }] },
-        { path: claudeSettings, fragments: [{ owner: 'architecture', selector: 'permissions.allow[mcp__codegraph__*]', kind: 'add', strategy: jsonFragment, value: 'mcp__codegraph__*' }] },
-        { path: antigravityMcp, fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { command: 'codegraph', args: ['serve', '--mcp'] } }] },
-      ]);
 
-      const runReconcile = (extra: { includeLegacyCodegraphFlag?: boolean; pathPrefix?: string }) => {
+      // Seed the real v0.39.2 ledger + install-state using unmodified v0.39.2 code.
+      const seed0392Script = join(root, 'seed-0392.ts');
+      writeFileSync(seed0392Script, [
+        `import { openHostConfigGate, antigravityMcpConfigPath } from ${JSON.stringify(join(v0392Dir, 'src/effects/host-config/gate.ts'))};`,
+        `import { tomlFragment } from ${JSON.stringify(join(v0392Dir, 'src/core/host-config/toml-fragment.ts'))};`,
+        `import { jsonFragment } from ${JSON.stringify(join(v0392Dir, 'src/core/host-config/json-fragment.ts'))};`,
+        `import { writeFileSync, mkdirSync, readFileSync } from 'fs';`,
+        `import { dirname, join } from 'path';`,
+        `const env = process.env;`,
+        `const home = env.HOME!;`,
+        `const codexConfig = join(home, '.codex', 'config.toml');`,
+        `const claudeJson = join(home, '.claude.json');`,
+        `const claudeSettings = join(home, '.claude', 'settings.json');`,
+        `const antigravityMcp = antigravityMcpConfigPath(env);`,
+        `openHostConfigGate({ env }).apply([`,
+        `  { path: codexConfig, fragments: [{ owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', strategy: tomlFragment, value: '[mcp_servers.codegraph]\\ncommand = "codegraph"\\nargs = ["serve", "--mcp", "--path", "."]\\n' }] },`,
+        `  { path: claudeJson, backup: 'overrides-only', fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { type: 'stdio', command: 'codegraph', args: ['serve', '--mcp', '--path', '.'] } }] },`,
+        `  { path: claudeSettings, fragments: [{ owner: 'architecture', selector: 'permissions.allow[mcp__codegraph__*]', kind: 'add', strategy: jsonFragment, value: 'mcp__codegraph__*' }] },`,
+        `  { path: antigravityMcp, fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { command: 'codegraph', args: ['serve', '--mcp', '--path', '.'] } }] },`,
+        `]);`,
+        `// User customizes Codex [mcp_servers.codegraph] before upgrading.`,
+        `writeFileSync(codexConfig, readFileSync(codexConfig, 'utf8').replace('command = "codegraph"', 'command = "/custom/codegraph"'));`,
+        `const statePath = join(home, '.repo-harness', 'install-state.json');`,
+        `mkdirSync(dirname(statePath), { recursive: true });`,
+        `writeFileSync(statePath, JSON.stringify({ protocol: 5, core: { version: '0.39.2' }, plugins: [], selection: [], profile: 'local', transaction_id: 'v0392-install', applied_at: '2026-12-01T00:00:00.000Z', previous: null }, null, 2) + '\\n');`,
+      ].join('\n'));
+      const seeded = spawnSync(process.execPath, ['--no-env-file', seed0392Script], { cwd: v0392Dir, env, encoding: 'utf8' });
+      expect(seeded.status, `${seeded.stdout}\n${seeded.stderr}`).toBe(0);
+
+      const editedCodex = readFileSync(codexConfig, 'utf8');
+      expect(editedCodex).toContain('command = "/custom/codegraph"');
+
+      const runReconcile = (legacyCodegraphFlag?: boolean) => {
         const tx = beginInstallHostTransaction([hostConfigPaths(env).ledger, installStateFixturePath(env)], env);
         const parentToken = createHash('sha256').update(randomUUID()).digest('hex');
-        const request: CandidateReconciliationRequest = {
-          protocol: 3,
+        const request = {
+          protocol: 3 as const,
           transaction_id: sha256Prefixed(tx.backup_root),
           transaction_backup_root: tx.backup_root,
           parent_token: parentToken,
           candidate,
           cwd: repo,
-          target: 'both',
+          target: 'both' as const,
           sync_skill: false,
           host_adapters: true,
           external_skills: false,
           obsidian_skills: false,
-          ...(extra.includeLegacyCodegraphFlag ? { codegraph: true } : {}),
-        };
-        const run = runCandidateChild(request, {
-          ...env,
-          ...(extra.pathPrefix ? { PATH: `${extra.pathPrefix}:${env.PATH}` } : {}),
-        });
+          ...(legacyCodegraphFlag !== undefined ? { codegraph: legacyCodegraphFlag } : {}),
+        } as CandidateReconciliationRequest;
+        const run = runCandidateChild(request, env);
         if (run.status === 0) commitInstallHostTransaction(tx);
         else rollbackInstallHostTransaction(tx);
         return run;
       };
 
-      // Failure AFTER RETIRED_CODEGRAPH_HOST_CONFIG_STEP rolls back all 4 files (including Antigravity) and the ledger.
-      const failBin = join(root, 'fail-hc');
-      mkdirSync(failBin, { recursive: true });
-      writeShellExecutableFixture(root, join(failBin, 'hc'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "hc ${HC_MIN_VERSION}"; exit 0; fi\necho "injected post-retirement failure" >&2\nexit 1\n`);
-      const beforeCodex = readFileSync(codexConfig);
-      const beforeClaudeJson = readFileSync(claudeJson);
-      const beforeClaudeSettings = readFileSync(claudeSettings);
-      const beforeAntigravity = readFileSync(antigravityMcp);
-      const beforeLedger = readFileSync(hostConfigPaths(env).ledger);
-      const failed = runReconcile({ includeLegacyCodegraphFlag: true, pathPrefix: failBin });
-      expect(failed.status).not.toBe(0);
-      expect(readFileSync(codexConfig)).toEqual(beforeCodex);
-      expect(readFileSync(claudeJson)).toEqual(beforeClaudeJson);
-      expect(readFileSync(claudeSettings)).toEqual(beforeClaudeSettings);
-      expect(readFileSync(antigravityMcp)).toEqual(beforeAntigravity);
-      expect(readFileSync(hostConfigPaths(env).ledger)).toEqual(beforeLedger);
+      // 1. Upgrading straight from v0.39.2 to the candidate (skipping v0.40.0) fails closed before any write and points to 0.40.0.
+      const watched = [codexConfig, claudeJson, claudeSettings, antigravityMcp, hostConfigPaths(env).ledger, installStateFixturePath(env)];
+      const beforeDirect = watched.map((file) => readFileSync(file));
+      const direct = runReconcile(true);
+      expect(direct.status).not.toBe(0);
+      expect(String(direct.stderr)).toContain(`mcp_servers.codegraph in ${codexConfig}`);
+      expect(String(direct.stderr)).toContain('rh update --version 0.40.0');
+      expect(watched.map((file) => readFileSync(file))).toEqual(beforeDirect);
 
-      // Predecessor 0.39.2-style request carrying `codegraph: true` removes all 4 entries and surfaces stderr notice.
-      const first = runReconcile({ includeLegacyCodegraphFlag: true });
-      expect(first.status, `${first.stderr}\n${first.stdout}`).toBe(0);
-      expect(first.stderr).toContain(`[runtime] ok: ${RETIRED_CODEGRAPH_HOST_CONFIG_STEP}`);
-      for (const file of [codexConfig, claudeJson, claudeSettings, antigravityMcp]) {
-        expect(first.stderr).toContain(file);
-      }
-      expect(readFileSync(codexConfig, 'utf8')).toBe(codexUser);
+      // 2. Migrate the exact same fixture through unmodified v0.40.0 first.
+      const migrate0400Script = join(root, 'migrate-0400.ts');
+      writeFileSync(migrate0400Script, [
+        `import { retireCodegraphHostConfig } from ${JSON.stringify(join(v0400Dir, 'src/cli/installer/install-profile.ts'))};`,
+        `import { mkdirSync, writeFileSync } from 'fs';`,
+        `import { join } from 'path';`,
+        `const env = process.env;`,
+        `const home = env.HOME!;`,
+        `const tx = join(home, 'tx-v0400');`,
+        `mkdirSync(tx, { recursive: true });`,
+        `const retired = retireCodegraphHostConfig(env, tx, 'both');`,
+        `console.log(JSON.stringify(retired));`,
+        `writeFileSync(join(home, '.repo-harness', 'install-state.json'), JSON.stringify({ protocol: 5, core: { version: '0.40.0' }, plugins: [], selection: [], profile: 'local', transaction_id: 'v0400-update', applied_at: '2026-12-06T00:00:00.000Z', previous: null }, null, 2) + '\\n');`,
+      ].join('\n'));
+      const migrated0400 = spawnSync(process.execPath, ['--no-env-file', migrate0400Script], { cwd: v0400Dir, env, encoding: 'utf8' });
+      expect(migrated0400.status, `${migrated0400.stdout}\n${migrated0400.stderr}`).toBe(0);
+      expect(readFileSync(codexConfig, 'utf8')).toBe(editedCodex);
       expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
       expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toEqual(['Bash(ls)']);
       expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
-      expect(readLedger(hostConfigPaths(env)).fragments.filter((fragment) => fragment.owner === 'architecture')).toEqual([]);
-      expect(readLedger(hostConfigPaths(env)).files[antigravityMcp]).toBeUndefined();
 
-      // Second reconciliation (without `codegraph` field) is an idempotent no-op.
-      const second = runReconcile({ includeLegacyCodegraphFlag: false });
-      expect(second.status, `${second.stderr}\n${second.stdout}`).toBe(0);
-      expect(second.stderr).not.toContain(RETIRED_CODEGRAPH_HOST_CONFIG_STEP);
+      // 3. Upgrade the v0.40.0-migrated fixture to the candidate (with a v0.40.0 parent emitting codegraph: false): succeeds, keeps user-custom entries, does not run cleanup again.
+      const after0400 = runReconcile(false);
+      expect(after0400.status, `${after0400.stderr}\n${after0400.stdout}`).toBe(0);
+      expect(String(after0400.stderr).toLowerCase()).not.toContain('retire codegraph');
+      expect(readFileSync(codexConfig, 'utf8')).toBe(editedCodex);
+      expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
+      expect(JSON.parse(readFileSync(claudeJson, 'utf8')).mcpServers['codegraph-custom']).toEqual({ command: '/custom/codegraph' });
+      expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   test.each(['local', 'cloud'] as const)('pinned %s update accepts a released protocol 3 candidate', (profile) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-harness-pinned-rollback-')));
@@ -1756,7 +1793,7 @@ function checkpoint(step: string) {
       mkdirSync(cwd, { recursive: true });
       mkdirSync(bin, { recursive: true });
       mkdirSync(join(pkgRoot, 'src', 'cli'), { recursive: true });
-      writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: 'repo-harness', version: '0.39.2' }));
+      writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: 'repo-harness', version: '0.40.0' }));
       writeCoreOnlyInstallState(home, profile);
       const stubEntry = [
         'import { writeFileSync } from "fs";',
@@ -1799,7 +1836,7 @@ function checkpoint(step: string) {
         env,
         target: profile === 'cloud' ? 'claude' : 'both',
         installCli: true,
-        installSpec: 'repo-harness@0.39.2',
+        installSpec: 'repo-harness@0.40.0',
         updateMode: true,
         syncSkill: true,
         hostAdapters: true,
@@ -1817,7 +1854,7 @@ function checkpoint(step: string) {
       expect(result.steps).toContainEqual(expect.objectContaining({
         step: 'reconcile installed candidate runtime',
         status: 'ok',
-        detail: expect.stringContaining('candidate=0.39.2'),
+        detail: expect.stringContaining('candidate=0.40.0'),
       }));
       const captured = JSON.parse(readFileSync(capturedPath, 'utf8'));
       expect(captured.request.codegraph).toBe(false);

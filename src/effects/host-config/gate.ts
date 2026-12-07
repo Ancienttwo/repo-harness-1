@@ -69,7 +69,6 @@ import { isPathInside } from '../path-containment';
 import { antigravityAgentRoot, antigravitySkillRoot, bunGlobalPackageRoot, resolvesIntoGlobalPackage, syncSkillRoots } from '../host-skill-roots';
 import { requireHome } from '../repo-harness-home';
 import { jsonFragment } from '../../core/host-config/json-fragment';
-import { CODEGRAPH_MCP_SELECTOR } from '../../core/host-config/claude-config';
 import { antigravityDirMatches, canonicalAntigravityDir, pathRecordHostRoot, pathRecordIsCurrent, pathRecordProof } from './path-records';
 import {
   discardStagedEntry,
@@ -403,20 +402,12 @@ function antigravityGlobalRulesPathAt(home: string): string {
   return join(home, '.gemini', 'config', 'AGENTS.md');
 }
 
-function antigravityMcpConfigPathAt(home: string): string {
-  return join(home, '.gemini', 'config', 'mcp_config.json');
-}
-
 export function antigravityHooksPath(env: NodeJS.ProcessEnv): string {
   return antigravityHooksPathAt(requireHome(env));
 }
 
 export function antigravityGlobalRulesPath(env: NodeJS.ProcessEnv): string {
   return antigravityGlobalRulesPathAt(requireHome(env));
-}
-
-export function antigravityMcpConfigPath(env: NodeJS.ProcessEnv): string {
-  return antigravityMcpConfigPathAt(requireHome(env));
 }
 
 export function antigravitySkillsDirPath(env: NodeJS.ProcessEnv): string {
@@ -434,10 +425,6 @@ export function antigravityHostPath(env: NodeJS.ProcessEnv, paths = hostConfigPa
 
 export function antigravityGlobalRulesHostPath(env: NodeJS.ProcessEnv, paths = hostConfigPaths(env)): HostPath {
   return antigravityGlobalRulesPathAt(resolveHostPath(paths, requireHome(env))) as HostPath;
-}
-
-export function antigravityMcpConfigHostPath(env: NodeJS.ProcessEnv, paths = hostConfigPaths(env)): HostPath {
-  return antigravityMcpConfigPathAt(resolveHostPath(paths, requireHome(env))) as HostPath;
 }
 
 export function antigravitySkillsDirHostPath(env: NodeJS.ProcessEnv, paths = hostConfigPaths(env)): HostPath {
@@ -475,8 +462,6 @@ interface AntigravityGuardedPaths {
   readonly hooksRequested: string;
   readonly rules: HostPath;
   readonly rulesRequested: string;
-  readonly mcp: HostPath;
-  readonly mcpRequested: string;
   readonly skillsDir: HostPath;
   readonly skillsDirRequested: string;
   readonly agentsDir: HostPath;
@@ -493,8 +478,6 @@ function antigravityGuardedPaths(env: NodeJS.ProcessEnv, paths: HostConfigPaths)
     hooksRequested: antigravityHooksPathAt(home),
     rules: antigravityGlobalRulesPathAt(resolvedHome) as HostPath,
     rulesRequested: antigravityGlobalRulesPathAt(home),
-    mcp: antigravityMcpConfigPathAt(resolvedHome) as HostPath,
-    mcpRequested: antigravityMcpConfigPathAt(home),
     skillsDirRequested: antigravitySkillRoot(home),
     agentsDirRequested: antigravityAgentRoot(home),
     get skillsDir(): HostPath {
@@ -733,7 +716,6 @@ function userConfigFiles(env: NodeJS.ProcessEnv, paths: HostConfigPaths, antigra
   const guarded = [
     [antigravity.hooks, antigravity.hooksRequested],
     [antigravity.rules, antigravity.rulesRequested],
-    [antigravity.mcp, antigravity.mcpRequested],
     [piRules, piGlobalRulesPathAt(requireHome(env))],
   ] as const;
   const checkFile = (path: HostPath): void => {
@@ -767,10 +749,6 @@ export function resolveUserConfigFile(env: NodeJS.ProcessEnv, target: string, pa
 
 function isAntigravityFragment(fragment: { readonly owner: string; readonly selector: string }): boolean {
   return fragment.owner === 'core' && fragment.selector === ANTIGRAVITY_HOOK_SELECTOR;
-}
-
-function isAntigravityCodegraphFragment(fragment: { readonly owner: string; readonly selector: string }): boolean {
-  return fragment.owner === 'architecture' && fragment.selector === CODEGRAPH_MCP_SELECTOR;
 }
 
 /** Two aliases of one file are one path. */
@@ -885,12 +863,10 @@ interface FileMutationScope {
   readonly saveLedger?: typeof writeLedger;
 }
 
-function planGuardedJsonFile(path: HostPath, content: string, fragments: readonly FragmentRequest[], recorded: readonly FragmentRecord[], mcp: boolean): FilePlan {
+function planAntigravityHooksFile(path: HostPath, content: string, fragments: readonly FragmentRequest[], recorded: readonly FragmentRecord[]): FilePlan {
   const requests = fragments.map((request): FragmentRequest => {
-    const allowed = mcp ? isAntigravityCodegraphFragment(request) : isAntigravityFragment(request);
-    if (!allowed || request.strategy !== jsonFragment || request.kind === 'override' || request.selected) {
-      const member = mcp ? 'CodeGraph MCP' : 'repo-harness hook';
-      throw new HostConfigError('host_config_invalid_state', `${path}: only the ${member} member can be installed`);
+    if (!isAntigravityFragment(request) || request.strategy !== jsonFragment || request.kind === 'override' || request.selected) {
+      throw new HostConfigError('host_config_invalid_state', `${path}: only the repo-harness hook member can be installed`);
     }
     return { ...request, kind: jsonFragment.locate(content, request.selector) ? 'refresh' : 'add' };
   });
@@ -912,8 +888,7 @@ function applyChanges(paths: HostConfigPaths, changes: readonly HostConfigFileCh
   for (const [index, change] of changes.entries()) {
     const path = targets[index]!;
     const isHooks = path === antigravity?.hooks;
-    const isMcp = path === antigravity?.mcp;
-    const guarded = isHooks || isMcp || path === antigravity?.rules || path === user?.piRules;
+    const guarded = isHooks || path === antigravity?.rules || path === user?.piRules;
     user?.checkFile(path);
     if (path === user?.piRules) {
       const conflict = piRulesPrecedenceConflict(path);
@@ -923,7 +898,7 @@ function applyChanges(paths: HostConfigPaths, changes: readonly HostConfigFileCh
     const preimage = expectedOf(observation, path);
     const content = decode(bytes, path);
     const recorded = fragments.filter((entry) => entry.file === path);
-    const plan = isHooks || isMcp ? planGuardedJsonFile(path, content, change.fragments, recorded, isMcp)
+    const plan = isHooks ? planAntigravityHooksFile(path, content, change.fragments, recorded)
       : planFile(path, content, change.fragments, recorded);
     skipped.push(...plan.skipped);
     const unchanged = plan.result === content;
@@ -946,7 +921,7 @@ function applyChanges(paths: HostConfigPaths, changes: readonly HostConfigFileCh
     const createdDirs = unchanged ? [] : missingDirectories(path);
     user?.checkFile(path);
     const removesUserBytes = plan.fragments.some((fragment) => fragment.action === 'override');
-    const backup = isMcp || (change.backup === 'overrides-only' && !removesUserBytes) ? null : backupUserBytes(paths, baseline, preimage, bytes, removesUserBytes);
+    const backup = change.backup === 'overrides-only' && !removesUserBytes ? null : backupUserBytes(paths, baseline, preimage, bytes, removesUserBytes);
     snapshotHostConfigWrite(path, preimage, bytes, unchanged ? bytes : result);
     fragments = [...fragments.filter((entry) => entry.file !== path), ...fileFragments(plan, recorded)];
     if (!guarded) directories = [...directories, ...createdDirs];
@@ -2242,8 +2217,7 @@ function revertFiles(paths: HostConfigPaths, only: readonly string[] | undefined
     if (seen.has(path) || (!record && !options.requireJsonObject)) continue;
     seen.add(path);
     const isHooks = path === user?.antigravity.hooks;
-    const isMcp = path === user?.antigravity.mcp;
-    const fragmentOnly = isHooks || isMcp;
+    const fragmentOnly = isHooks;
     // The fragment ledger does not prove ownership of a Pi file recreated with the same bytes.
     const preserveContainer = fragmentOnly || (path === user?.piRules && record.kind === 'created');
     user?.checkFile(path);
@@ -2254,8 +2228,7 @@ function revertFiles(paths: HostConfigPaths, only: readonly string[] | undefined
     }
     if (!record) continue;
     const all = ledger.fragments.filter((entry) => entry.file === path);
-    const own = all.filter((entry) => matchesFilter(entry, filter) && (!fragmentOnly || (entry.kind === 'add'
-      && (isHooks ? isAntigravityFragment(entry) : isAntigravityCodegraphFragment(entry)))));
+    const own = all.filter((entry) => matchesFilter(entry, filter) && (!fragmentOnly || (entry.kind === 'add' && isAntigravityFragment(entry))));
     if ((filtered || fragmentOnly) && !own.length) continue;
     const committed = isCommitted(record, current);
     const revert = planFileRevert({

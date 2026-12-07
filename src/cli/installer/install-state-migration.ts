@@ -1,12 +1,13 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { isRecord } from '../../core/evidence/is-record';
 import type { PathRecord } from '../../core/host-config/types';
-import { hostConfigPaths, migrateLedgerSchema, projectedLedgerPaths, repositoryLedgers } from '../../effects/host-config/store';
+import { hostConfigPaths, migrateLedgerSchema, observeFile, projectedLedgerPaths, readProjectedLedger, repositoryLedgers } from '../../effects/host-config/store';
 import { partitionPathRecords, pathRecordHost, pathRecordIsCurrent, pathRecordKey, writePathRecords, type PathRecords } from '../../effects/host-config/path-records';
 import { adoptedIdentity } from '../../effects/host-config/whole-path';
 import { migrateCodexConfigRecords } from './codex-config-migration';
-import { agentFleetTargetPaths, fleetReceiptPath, isHistoricalRetiredAgentRecord, isHistoricalRetiredWazaRuleRecord, isLegacyOwnershipSurface, isRetiredLegacyCodegraphSurface, recoverRetiredAgentFleet, recoverRetiredWazaRules, retiredAgentFleetTargets, retiredAgentRecordCheck, retiredWazaRuleRecordCheck, validPiPackage, writeState, type InstallState } from './install-profile';
+import { configurationReceiptPath, hostConfigurationRoot, readRawConfigurationReceipt, unmigratedPre040RecordError } from './configuration-ownership';
+import { agentFleetTargetPaths, fleetReceiptPath, isHistoricalRetiredAgentRecord, isHistoricalRetiredWazaRuleRecord, isLegacyOwnershipSurface, recoverRetiredAgentFleet, recoverRetiredWazaRules, retiredAgentFleetTargets, retiredAgentRecordCheck, retiredWazaRuleRecordCheck, validPiPackage, writeState, type InstallState } from './install-profile';
 import { enabledPlugins, installProfileStatePath, InstallStateError, invalidOwnership, parseProtocol3InstallState, parseProtocol4InstallState, readRawInstallState, type InstallProfile, type Protocol3Snapshot, type RecordedInstallSnapshot } from '../../effects/host-config/install-state';
 import { requireHome } from '../../effects/repo-harness-home';
 import { adoptPiPackage, piPackageEntryPresent } from './pi-package';
@@ -26,6 +27,94 @@ export function installStatePendingMigration(env: NodeJS.ProcessEnv): boolean {
   const raw = readRawInstallState(env);
   const path = installProfileStatePath(env);
   return parseProtocol3InstallState(raw, path) !== null || parseProtocol4InstallState(raw, path) !== null;
+}
+
+function isVersionAtLeast040(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const prerelease = match[4];
+  if (major > 0) return true;
+  if (minor > 40) return true;
+  return minor === 40 && prerelease === undefined;
+}
+
+function fragmentStillIntactOnDisk(file: string, inserted: string): boolean {
+  if (inserted === '') return false;
+  const { observation, bytes } = observeFile(file);
+  if (!observation.existed || bytes === null) return false;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).includes(inserted);
+  } catch {
+    return false;
+  }
+}
+
+function isRetiredPre040ArchitecturePath(path: string, env: NodeJS.ProcessEnv): boolean {
+  const bunRoot = env.BUN_INSTALL ?? join(requireHome(env), '.bun');
+  const binDir = join(bunRoot, 'bin');
+  const pkgScopeDir = join(bunRoot, 'install', 'global', 'node_modules', '@colbymchenry');
+  return (dirname(path) === binDir && !['archctx', 'rh', 'repo-harness'].includes(basename(path)))
+    || dirname(path) === pkgScopeDir;
+}
+
+/**
+ * Read-only fail-closed check before any host or config write: rejects hosts
+ * whose ledger, receipt, or protocol-3 manifest still holds an unmigrated
+ * pre-0.40.0 architecture host-config record, directing the user through 0.40.0.
+ * User-edited entries already preserved as `kept_edited` by a >=0.40.0 update
+ * pass without mutating disk.
+ */
+export function assertNoUnmigratedArchitectureHostConfig(env: NodeJS.ProcessEnv): void {
+  const statePath = installProfileStatePath(env);
+  const rawState = readRawInstallState(env);
+  const legacy = parseProtocol3InstallState(rawState, statePath);
+  if (legacy !== null) {
+    for (const surface of [...legacy.current.manifest, ...(legacy.previous?.manifest ?? [])]) {
+      if (!isRecord(surface) || surface.owner !== 'architecture' || typeof surface.path !== 'string') continue;
+      if (typeof surface.managed_marker === 'string' && surface.managed_marker.endsWith('-config-projection')) {
+        throw unmigratedPre040RecordError(`${surface.managed_marker} in ${surface.path}`, statePath);
+      }
+      if (isRetiredPre040ArchitecturePath(surface.path, env)) {
+        throw unmigratedPre040RecordError(surface.path, statePath);
+      }
+    }
+  }
+
+  const home = hostConfigurationRoot(env);
+  const receiptPath = configurationReceiptPath(home);
+  const rawReceipt = readRawConfigurationReceipt(home);
+  if (isRecord(rawReceipt) && rawReceipt.protocol === 1 && Array.isArray(rawReceipt.changes)) {
+    const codexPath = join(home, '.codex', 'config.toml');
+    const claudePaths = new Set([join(home, '.claude.json'), join(home, '.claude', 'settings.json')]);
+    for (const entry of rawReceipt.changes) {
+      if (!isRecord(entry) || entry.active !== true || typeof entry.selector !== 'string' || typeof entry.path !== 'string') continue;
+      if (entry.path === codexPath && entry.selector.startsWith('mcp_servers.') && entry.selector !== 'mcp_servers.repo_harness') {
+        throw unmigratedPre040RecordError(`${entry.selector} in ${entry.path}`, receiptPath);
+      }
+      if (claudePaths.has(entry.path) && (entry.selector.startsWith('mcpServers.') || entry.selector.startsWith('allowedTools.'))) {
+        throw unmigratedPre040RecordError(`${entry.selector} in ${entry.path}`, receiptPath);
+      }
+    }
+  }
+
+  const stateAtLeast040 = isRecord(rawState) && rawState.protocol === 5
+    && isRecord(rawState.core) && typeof rawState.core.version === 'string'
+    && isVersionAtLeast040(rawState.core.version);
+  const ledgerPaths = hostConfigPaths(env);
+  const ledger = readProjectedLedger(ledgerPaths, isLegacyIdentityExcluded);
+  for (const fragment of ledger.fragments) {
+    if (fragment.owner !== 'architecture') continue;
+    if (!stateAtLeast040 || fragmentStillIntactOnDisk(fragment.file, fragment.inserted)) {
+      throw unmigratedPre040RecordError(`${fragment.selector} in ${fragment.file}`, ledgerPaths.ledger);
+    }
+  }
+  for (const [key, record] of Object.entries(ledger.paths)) {
+    if (record.owner === 'architecture' && isRetiredPre040ArchitecturePath(key, env)) {
+      throw unmigratedPre040RecordError(key, ledgerPaths.ledger);
+    }
+  }
 }
 
 /** The fleet files that the user keeps, by path; null without a receipt. A malformed receipt stops: rh must not overwrite those files. */
@@ -54,7 +143,6 @@ function isLegacyIdentityExcluded(key: string, record: PathRecord): boolean {
 /** One manifest surface as a path record, or as a Pi package source; null for a section record or a marker that never proved currency. */
 function convertSurface(env: NodeJS.ProcessEnv, surface: Record<string, unknown>, statePath: string):
   { readonly key: string; readonly record: PathRecord } | { readonly pi: string } | null {
-  if (isRetiredLegacyCodegraphSurface(surface, env)) return null;
   const path = surface.path as string;
   if (surface.type === 'pi-package') return { pi: path };
   const marker = surface.managed_marker;
@@ -96,6 +184,7 @@ function checkedPiSources(env: NodeJS.ProcessEnv, snapshot: RecordedInstallSnaps
  * leaves a state that the next run migrates again.
  */
 export function migrateInstallState(env: NodeJS.ProcessEnv, parentTransaction?: string, profile?: InstallProfile): void {
+  assertNoUnmigratedArchitectureHostConfig(env);
   // The ledger gains its `paths` map before any gate or path-record write reads it; each repository ledger moves with it.
   migrateLedgerSchema(hostConfigPaths(env), isLegacyIdentityExcluded);
   recoverRetiredAgentFleet(env, parentTransaction);
@@ -124,6 +213,7 @@ export interface InstallStateMigrationPlan {
 }
 
 export function planInstallStateMigration(env: NodeJS.ProcessEnv): InstallStateMigrationPlan | null {
+  assertNoUnmigratedArchitectureHostConfig(env);
   const statePath = installProfileStatePath(env);
   const raw = readRawInstallState(env);
   const legacy = parseProtocol3InstallState(raw, statePath);
