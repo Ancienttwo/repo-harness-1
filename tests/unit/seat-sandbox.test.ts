@@ -167,6 +167,32 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     expect(tmpEqBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqBwrap[i + 1] === '/home/dev')).toBe(true);
     expect(tmpEqBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqBwrap[i + 1] === '/tmp')).toBe(false);
 
+    // When HOME lives inside a shared writable /tmp or TMPDIR === HOME (test fixtures),
+    // enclosing writable --bind mounts shadow --tmpfs HOME and HOME/.ssh; skip --remount-ro
+    // on shadowed targets while keeping unshadowed /dev (and isolated /tmp) ro.
+    const shadowedHomeBwrap = buildBwrapArgv(buildSeatSandboxProfile({
+      host: 'claude',
+      editScope: 'workspace',
+      homeDir: '/tmp/test-home',
+      tmpDir: '/tmp',
+      managedWorktreeRoot: '/tmp',
+      repoRoot: '/tmp/test-repo',
+    }), ['/usr/bin/claude']);
+    expect(shadowedHomeBwrap.some((arg, i) => arg === '--remount-ro' && shadowedHomeBwrap[i + 1] === '/dev')).toBe(true);
+    expect(shadowedHomeBwrap.some((arg, i) => arg === '--remount-ro' && shadowedHomeBwrap[i + 1] === '/tmp/test-home')).toBe(false);
+    expect(shadowedHomeBwrap.some((arg, i) => arg === '--remount-ro' && shadowedHomeBwrap[i + 1] === '/tmp/test-home/.ssh')).toBe(false);
+    const tmpEqHomeBwrap = buildBwrapArgv(buildSeatSandboxProfile({
+      host: 'antigravity',
+      editScope: 'tmp_only',
+      homeDir: '/tmp/test-home',
+      tmpDir: '/tmp/test-home',
+      repoRoot: '/tmp/test-repo',
+    }), ['/usr/bin/agy']);
+    expect(tmpEqHomeBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqHomeBwrap[i + 1] === '/dev')).toBe(true);
+    expect(tmpEqHomeBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqHomeBwrap[i + 1] === '/tmp')).toBe(true);
+    expect(tmpEqHomeBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqHomeBwrap[i + 1] === '/tmp/test-home')).toBe(false);
+    expect(tmpEqHomeBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqHomeBwrap[i + 1] === '/tmp/test-home/.ssh')).toBe(false);
+
     const landlock = buildLandlockRuleset(profile);
     expect(landlock.minAbi).toBe(3);
     expect(landlock.handledAccessFs).toEqual(LANDLOCK_FS_ACCESS_FLAGS);
@@ -1352,29 +1378,57 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         readLinuxMountInfo: () => codexMountWritableSubmount,
       })).toBeNull();
 
-      // Linked git worktree: bidirectional .git <-> gitdir/commondir authorizes common .git writable mount.
-      const mainGitDir = join(root, 'main-repo/.git');
-      const wtGitDir = join(mainGitDir, 'worktrees/wt-1');
-      const wtRepo = join(root, 'wt-1');
-      mkdirSync(join(mainGitDir, 'objects'), { recursive: true });
-      mkdirSync(wtGitDir, { recursive: true });
-      mkdirSync(wtRepo, { recursive: true });
-      writeFileSync(join(mainGitDir, 'HEAD'), 'ref: refs/heads/main\n');
-      writeFileSync(join(wtRepo, '.git'), `gitdir: ${wtGitDir}\n`);
-      writeFileSync(join(wtGitDir, 'gitdir'), `${join(wtRepo, '.git')}\n`);
-      writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
-      const wtMountInfo = [
-        '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-        `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
-        `45 29 8:1 ${wtRepo} ${wtRepo} rw,relatime - ext4 /dev/sda1 rw`,
-        `46 29 8:1 ${mainGitDir} ${mainGitDir} rw,relatime - ext4 /dev/sda1 rw`,
-      ].join('\n');
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
-        platform: 'linux',
-        repoRoot: wtRepo,
-        host: 'claude',
-        readLinuxMountInfo: () => wtMountInfo,
-      })).toBe('linux');
+      // Checkout-controlled `.git` metadata (forged fake-gitdir/commondir or an external linked-worktree
+      // common `.git` mount outside repoRoot/tmpdir) never whitelists an external writable mount.
+      if (process.platform !== 'win32') {
+        const extRoot = realpathSync(mkdtempSync(join('/var/tmp', 'rh-ext-git-')));
+        try {
+          const extGitDir = join(extRoot, 'main-repo/.git');
+          const extWtGitDir = join(extGitDir, 'worktrees/wt-1');
+          mkdirSync(join(extGitDir, 'objects'), { recursive: true });
+          mkdirSync(extWtGitDir, { recursive: true });
+          writeFileSync(join(extGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+
+          const forgedRepo = join(root, 'forged-repo');
+          const fakeGitDir = join(forgedRepo, 'fake-gitdir');
+          mkdirSync(fakeGitDir, { recursive: true });
+          writeFileSync(join(forgedRepo, '.git'), `gitdir: ${fakeGitDir}\n`);
+          writeFileSync(join(fakeGitDir, 'gitdir'), `${join(forgedRepo, '.git')}\n`);
+          writeFileSync(join(fakeGitDir, 'commondir'), `${extGitDir}\n`);
+          const forgedMountInfo = [
+            '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+            `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
+            `45 29 8:1 ${forgedRepo} ${forgedRepo} rw,relatime - ext4 /dev/sda1 rw`,
+            `46 29 8:1 ${extGitDir} ${extGitDir} rw,relatime - ext4 /dev/sda1 rw`,
+          ].join('\n');
+          expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+            platform: 'linux',
+            repoRoot: forgedRepo,
+            host: 'claude',
+            readLinuxMountInfo: () => forgedMountInfo,
+          })).toBeNull();
+
+          const wtRepo = join(root, 'wt-1');
+          mkdirSync(wtRepo, { recursive: true });
+          writeFileSync(join(wtRepo, '.git'), `gitdir: ${extWtGitDir}\n`);
+          writeFileSync(join(extWtGitDir, 'gitdir'), `${join(wtRepo, '.git')}\n`);
+          writeFileSync(join(extWtGitDir, 'commondir'), '../..\n');
+          const wtMountInfo = [
+            '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+            `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
+            `45 29 8:1 ${wtRepo} ${wtRepo} rw,relatime - ext4 /dev/sda1 rw`,
+            `46 29 8:1 ${extGitDir} ${extGitDir} rw,relatime - ext4 /dev/sda1 rw`,
+          ].join('\n');
+          expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+            platform: 'linux',
+            repoRoot: wtRepo,
+            host: 'claude',
+            readLinuxMountInfo: () => wtMountInfo,
+          })).toBeNull();
+        } finally {
+          rmSync(extRoot, { recursive: true, force: true });
+        }
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1417,6 +1471,48 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       });
       expect(real.status, real.stderr).toBe(0);
       expect(real.stdout).toBe('null');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const linuxBwrapUsable = process.platform === 'linux'
+    && spawnSync('bwrap', ['--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore' }).status === 0;
+
+  test.skipIf(!linuxBwrapUsable)('live Linux bwrap launch succeeds with --remount-ro and passes detectActiveSeatSandbox against real /proc/self/mountinfo', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-linux-live-')));
+    try {
+      const home = join(root, 'home');
+      const repo = join(root, 'repo');
+      const scratch = join(root, 'seat-tmp');
+      for (const dir of [home, repo, scratch]) mkdirSync(dir, { recursive: true });
+
+      const probeModule = join(import.meta.dir, '../../src/effects/runtime/seat-sandbox.ts');
+      const probeScript = [
+        `const { readFileSync } = await import('node:fs');`,
+        `const { detectActiveSeatSandbox } = await import(${JSON.stringify(probeModule)});`,
+        `const detected = detectActiveSeatSandbox(process.env, { repoRoot: ${JSON.stringify(repo)}, host: 'claude' });`,
+        `process.stdout.write(JSON.stringify({ detected, mountinfo: detected === 'linux' ? null : readFileSync('/proc/self/mountinfo', 'utf8') }));`,
+      ].join(' ');
+      const prepared = prepareSeatSandboxLaunch({
+        host: 'claude',
+        editScope: 'workspace',
+        homeDir: home,
+        tmpDir: scratch,
+        repoRoot: repo,
+        commandArgv: [process.execPath, '-e', probeScript],
+        platform: 'linux',
+      });
+      if (prepared.platform !== 'linux') throw new Error('Expected linux');
+
+      const real = spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
+        cwd: repo,
+        env: { ...prepared.env, HOME: home, TMPDIR: scratch, [SEAT_SANDBOX_ENV]: 'linux' },
+        encoding: 'utf8',
+      });
+      expect(real.status, real.stderr).toBe(0);
+      const parsed = JSON.parse(real.stdout) as { detected: string | null; mountinfo: string | null };
+      expect(parsed.detected, parsed.mountinfo ?? '').toBe('linux');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

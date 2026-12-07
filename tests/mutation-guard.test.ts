@@ -1131,6 +1131,35 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       );
       expect(envOverrideDenied.exitCode).toBe(2);
       expect(envOverrideDenied.stderr).toContain('[UserFileGuard]');
+
+      // Checkout-controlled forged `.git` -> fake-gitdir -> commondir pointing to an external writable dir fails closed.
+      const extGitRoot = realpathSync(mkdtempSync(join('/var/tmp', 'rh-ext-git-')));
+      try {
+        const extGitDir = join(extGitRoot, 'ext-git');
+        mkdirSync(join(extGitDir, 'objects'), { recursive: true });
+        writeFileSync(join(extGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+        const forgedRepo = join(root, 'forged-repo');
+        const fakeGitDir = join(forgedRepo, 'fake-gitdir');
+        mkdirSync(fakeGitDir, { recursive: true });
+        writeFileSync(join(forgedRepo, '.git'), `gitdir: ${fakeGitDir}\n`);
+        writeFileSync(join(fakeGitDir, 'gitdir'), `${join(forgedRepo, '.git')}\n`);
+        writeFileSync(join(fakeGitDir, 'commondir'), `${extGitDir}\n`);
+        const forgedGitMountInfo = [
+          '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+          `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
+          `45 29 8:1 ${forgedRepo} ${forgedRepo} rw,relatime - ext4 /dev/sda1 rw`,
+          `46 29 8:1 ${extGitDir} ${extGitDir} rw,relatime - ext4 /dev/sda1 rw`,
+        ].join('\n');
+        const forgedDenied = runBashMutationGuard(
+          { repoRoot: forgedRepo, payload: { cwd: forgedRepo, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'claude' }), env },
+          'linux',
+          { readLinuxMountInfo: () => forgedGitMountInfo },
+        );
+        expect(forgedDenied.exitCode).toBe(2);
+        expect(forgedDenied.stderr).toContain('[UserFileGuard]');
+      } finally {
+        rmSync(extGitRoot, { recursive: true, force: true });
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -1154,43 +1154,6 @@ function defaultReadLinuxMountInfo(): string | null {
   }
 }
 
-/**
- * Resolve a linked git worktree's common `.git` directory without spawning `git`,
- * requiring the bidirectional worktree back-pointer (`<gitdir>/gitdir` -> `<repo>/.git`)
- * plus real `HEAD` file and `objects/` directory so a forged `.git` file cannot
- * authorize arbitrary paths.
- */
-function resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot: string, canonicalHome: string): string | null {
-  try {
-    const dotGitPath = join(canonicalRepoRoot, '.git');
-    const dotGitStat = lstatSync(dotGitPath, { throwIfNoEntry: false });
-    if (dotGitStat === undefined || dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) return null;
-    const match = /^gitdir:\s*(.+?)\s*$/u.exec(readFileSync(dotGitPath, 'utf8'));
-    if (match === null) return null;
-    const gitdir = realpathSync(resolve(canonicalRepoRoot, match[1]!));
-
-    const backPointerFile = join(gitdir, 'gitdir');
-    const backPointerStat = lstatSync(backPointerFile, { throwIfNoEntry: false });
-    if (backPointerStat === undefined || backPointerStat.isSymbolicLink() || !backPointerStat.isFile()) return null;
-    const backPointer = resolve(gitdir, readFileSync(backPointerFile, 'utf8').trim());
-    if (basename(backPointer) !== '.git' || realpathSync(dirname(backPointer)) !== canonicalRepoRoot) return null;
-
-    const commonDirFile = join(gitdir, 'commondir');
-    const commonDirStat = lstatSync(commonDirFile, { throwIfNoEntry: false });
-    if (commonDirStat === undefined || commonDirStat.isSymbolicLink() || !commonDirStat.isFile()) return null;
-    const commonDir = realpathSync(resolve(gitdir, readFileSync(commonDirFile, 'utf8').trim()));
-    if (commonDir === '/' || commonDir === canonicalHome) return null;
-    const headStat = lstatSync(join(commonDir, 'HEAD'), { throwIfNoEntry: false });
-    const objectsStat = lstatSync(join(commonDir, 'objects'), { throwIfNoEntry: false });
-    if (headStat === undefined || !headStat.isFile() || objectsStat === undefined || !objectsStat.isDirectory()) {
-      return null;
-    }
-    return commonDir;
-  } catch {
-    return null;
-  }
-}
-
 function resolveAuthorizedLinuxSandboxScope(input: {
   readonly repoRoot: string;
   readonly host: SeatSandboxHost;
@@ -1241,13 +1204,15 @@ function resolveAuthorizedLinuxSandboxScope(input: {
       repoHarnessHomeDir: defaultRhHome,
     });
 
-    const verifiedGitCommonDir = resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot, canonicalHome);
+    // Never trust checkout-controlled `.git` metadata to authorize external writable mounts
+    // outside `repoRoot` / `managedWorktreeRoot` / `tmpdir`: primary checkouts keep `.git`
+    // inside `repoRoot`, while linked worktrees with an external writable common `.git` mount
+    // fail closed so full `UserFileGuard` continues protecting that external `.git` directory.
     const allowedWritableDirs = [...new Set([
       ...profile.writableDirs,
       ...(canonicalPosixTmp !== null ? [join(canonicalPosixTmp, 'rh-triage')] : []),
       ...repoHarnessSandboxWritableDirs(defaultRhHome),
       ...discoverOptionalHostWritableDirs(input.host, canonicalHome, 'linux'),
-      ...(verifiedGitCommonDir !== null ? [verifiedGitCommonDir] : []),
     ])].filter(dir => dir !== '/' && dir !== canonicalHome);
 
     const linuxSocket = discoverLinuxHerdrSocketPath(canonicalHome, input.env);

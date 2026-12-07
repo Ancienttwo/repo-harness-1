@@ -738,12 +738,21 @@ export function buildBwrapArgv(
 
   // Freeze ephemeral tmpfs overlays read-only after child binds are established;
   // per bwrap(1), --remount-ro affects only the named mount point and leaves
-  // explicitly bound writable submounts beneath it writable.
-  args.push('--remount-ro', '/dev');
-  args.push('--remount-ro', profile.sshDir);
-  args.push('--remount-ro', profile.homeDir);
+  // explicitly bound writable submounts beneath it writable. Skip any overlay
+  // shadowed by an enclosing writable --bind (e.g. test fixtures placing HOME
+  // under shared writable /tmp or TMPDIR === HOME), where --remount-ro would
+  // fail with EINVAL/ENOENT on a non-mountpoint (and mountinfo verification
+  // fails closed back to full UserFileGuard).
+  const remountIfVisibleMount = (target: string): void => {
+    if (!topWritableDirs.some(dir => isUnderOrEqual(target, dir))) {
+      args.push('--remount-ro', target);
+    }
+  };
+  remountIfVisibleMount('/dev');
+  remountIfVisibleMount(profile.sshDir);
+  remountIfVisibleMount(profile.homeDir);
   if (isolateSystemTmp && profile.tmpDir !== profile.systemTmpDir) {
-    args.push('--remount-ro', profile.systemTmpDir);
+    remountIfVisibleMount(profile.systemTmpDir);
   }
   for (const hiddenDir of profile.hiddenOverlayDirs) {
     args.push('--remount-ro', hiddenDir);
