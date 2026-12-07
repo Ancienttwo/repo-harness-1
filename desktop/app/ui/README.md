@@ -31,8 +31,9 @@ The kit reads these Paper & Ink extensions as well:
 
 | Token | Used by |
 | --- | --- |
-| `success`, `warning` | the status fills: the `/15` tint of `Badge` `success` / `warning`, and the runs of `ProgressSegments` |
-| `success-text`, `warning-text`, `danger-text` | status words: `Badge`, `Alert`, toasts, `FieldError`, destructive menu rows |
+| `success`, `warning`, `info` | the status fills: the `/15` tint of `Badge` `success` / `warning` / `info`, and the runs of `ProgressSegments` |
+| `success-text`, `warning-text`, `danger-text`, `info-text` | status words: `Badge`, `Alert`, toasts, `FieldError`, destructive menu rows; `StatusIcon` marks |
+| `brand-text` | `StatusIcon` `accent` (a status that asks for the user) |
 
 Screens may also read the remaining Paper & Ink roles (`strong`, `recessed`, `fill`, `rh-accent*`, `brand-text`,
 `agent-*`, `terminal*`, `info*`); `DESIGN.md` § 1 lists them.
@@ -49,8 +50,8 @@ Names follow shadcn/ui. Files are kebab-case as in a shadcn/ui project (`button.
 
 | shadcn/ui | Kit | Built on | Notes |
 | --- | --- | --- | --- |
-| Button | `Button`, `buttonVariants()` | `nsh/base` `Button` | variants `default` `destructive` `outline` `secondary` `ghost` `link`; sizes `default` `xs` `sm` `lg` `icon` `icon-xs` `icon-sm` `icon-lg`; `loading` shows a `Spinner` |
-| Badge | `Badge` | `View` | + `success`, `warning`, `danger` (kit extension: `/15` status tints) |
+| Button | `Button`, `buttonVariants()` | `nsh/base` `Button` | variants `default` `destructive` `outline` `secondary` `ghost` `link`, + `overlay` (kit extension); sizes `default` `xs` `sm` `lg` `icon` `icon-xs` `icon-sm` `icon-lg`; `loading` shows a `Spinner`; `role="link"` for one that opens a page |
+| Badge | `Badge`, `StatusIcon` | `View` | + `success`, `warning`, `danger`, `info` (kit extension: `/15` status tints); `overPicture` puts an opaque `card` pill under it; `StatusIcon` (kit extension) marks a status beside its words |
 | Card | `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardAction`, `CardContent`, `CardFooter` | `View` | + `size` `sm` / `xs` and `variant` `muted` / `warning` for dense panels |
 | Alert | `Alert`, `AlertTitle`, `AlertDescription` | `View` | + `success`, `warning`; `live` announces it |
 | Input, Textarea, Label | `Input`, `Textarea`, `Label` | `nsh/base` `Input` | `invalid` draws the destructive ring; + `mono` on `Input` and `Textarea` sets the mono family (kit extension) |
@@ -66,7 +67,7 @@ Names follow shadcn/ui. Files are kebab-case as in a shadcn/ui project (`button.
 | Sheet | `Sheet`, `SheetHeader`, `SheetTitle`, `SheetDescription`, `SheetContent`, `SheetFooter` | `ModalLayer` (`nsh/base` `Dialog`) | its ✕ takes the focus as it opens |
 | Sonner | `Toaster`, `Toast` | `nsh/base` `ToastStack`, `Toast` | types `info` `success` `warning` `error` |
 | Sidebar | `Sidebar`, `SidebarHeader`, `SidebarContent`, `SidebarFooter`, `SidebarGroup`, `SidebarGroupLabel`, `SidebarMenu`, `SidebarMenuButton`, `SidebarMenuBadge`, `SidebarSeparator` | `View` + `Button` | no provider or collapse state: the app's columns are `ResizablePanelGroup` |
-| Item | `Item`, `ItemMedia`, `ItemContent`, `ItemTitle`, `ItemDescription`, `ItemActions`, `ItemGroup`, `ItemSeparator`, `ItemHeader` | `View` | pressable when it has `onPress` |
+| Item | `Item`, `ItemMedia`, `ItemContent`, `ItemTitle`, `ItemDescription`, `ItemActions`, `ItemGroup`, `ItemSeparator`, `ItemHeader` | `View` | pressable when it has `onPress`; + `warning` (kit extension); `ItemTitle` / `ItemDescription` `wrap` shows the whole text |
 | Empty | `Empty`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle`, `EmptyDescription`, `EmptyContent` | `View` | |
 | Collapsible | `Collapsible`, `CollapsibleTrigger` | `nsh/base` `Collapsible` | |
 | Progress, Spinner, Skeleton | `Progress`, `ProgressSegments`, `Spinner`, `Skeleton` | `nsh/base` `Progress` | + `label` on `Progress` and `Spinner`; `ProgressSegments`, a rail split into status runs (kit extensions) |
@@ -96,9 +97,15 @@ NSH has no DOM, no `asChild` and no CSS cascade, so a few shapes differ. Each ke
 - **`leading-snug` where shadcn/ui writes `leading-none`** (`Badge`, `Label`, `Switch`, `Checkbox`, `RadioGroup`,
   `DialogTitle`, `CardTitle`): an NSH `Text` clips its glyphs to its line box, so a 1.0 line height cuts the
   descenders (`g`, `y`) at 100 % scale on Windows. Kit text never uses `leading-none`.
-- **Kit extensions** (marked above): `Badge` / `Alert` `success` and `warning`, `Badge` `danger`, `ProgressSegments`, `Card` `size` / `variant`, `TabsList`
-  `chips`, `Progress` / `Spinner` `label`, `Input` `mono` (an identifier in the mono family), and a layout-only
-  `class` on `SidebarMenuButton` (`justify-center` for an icon-only row in the collapsed rail).
+- **Kit extensions** (marked above): `Badge` / `Alert` `success` and `warning`, `Badge` `danger` and `info`,
+  `ProgressSegments`, `Card` `size` / `variant`, `Item` `warning` (as `Card`'s, a row that waits on the user, outlined
+  in `warning-text`), `TabsList` `chips`, `Progress` / `Spinner` `label`, `Input` `mono` (an identifier in the mono
+  family), a layout-only `class` on `SidebarMenuButton` (`justify-center` for an icon-only row in the collapsed rail),
+  `Button` `overlay` (a transparent hit area over a picture: a ring on hover and while selected, never a fill; the hover
+  ring is two-tone, a `foreground` border in a `card` halo, so it holds `3:1` on any picture), `Button` `role`
+  (`link` for a button that opens a page), `Badge` `overPicture` (an opaque `card` pill under a badge drawn over a
+  picture), `ItemTitle` / `ItemDescription` `wrap` (the whole text, for a row no other view shows in full), and
+  `StatusIcon` (a status mark in the status's text step, so it holds `4.5:1` where the `warning` fill as a dot does not).
 
 ### Paper & Ink deviations
 

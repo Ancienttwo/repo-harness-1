@@ -3,7 +3,12 @@ import { Button as BaseButton } from "nsh/base";
 import { Spinner } from "./spinner";
 import { cn, focusRing, Foreground, motion, renderContent } from "./utils";
 
-export type ButtonVariant = "default" | "destructive" | "outline" | "secondary" | "ghost" | "link";
+/**
+ * shadcn/ui's variants, plus `overlay` (kit extension): a transparent hit area over a picture (a pixel scene). It draws
+ * no fill, so the picture under it stays visible, and only a ring: on hover a two-tone ring, a `foreground` border inside
+ * a `card` halo, so one of the two tones holds `3:1` on any pixel under it; `primary` while selected.
+ */
+export type ButtonVariant = "default" | "destructive" | "outline" | "secondary" | "ghost" | "link" | "overlay";
 export type ButtonSize = "default" | "xs" | "sm" | "lg" | "icon" | "icon-xs" | "icon-sm" | "icon-lg";
 
 // shadcn/ui new-york v4 `buttonVariants`, split into the box (the `nsh/base` Button) and its label's color, since a
@@ -18,6 +23,7 @@ const VARIANT_BOX: Readonly<Record<ButtonVariant, string>> = {
   secondary: "bg-secondary shadow-xs hover:bg-secondary/80",
   ghost: "hover:bg-accent dark:hover:bg-accent/50",
   link: "hover:opacity-80",
+  overlay: "border-2 hover:border-foreground hover:ring-2 hover:ring-card selected:border-primary",
 };
 
 const VARIANT_TEXT: Readonly<Record<ButtonVariant, string>> = {
@@ -27,6 +33,7 @@ const VARIANT_TEXT: Readonly<Record<ButtonVariant, string>> = {
   secondary: "text-secondary-foreground",
   ghost: "text-foreground",
   link: "text-link underline",
+  overlay: "text-foreground",
 };
 
 const SIZE_BOX: Readonly<Record<ButtonSize, string>> = {
@@ -46,15 +53,16 @@ export function buttonVariants(options: { variant?: ButtonVariant; size?: Button
   const size = options.size ?? "default";
   return cn(
     "flex-row shrink-0 items-center justify-center rounded-md border border-transparent",
-    variant === "link" ? "" : motion.press,
+    variant === "link" || variant === "overlay" ? "" : motion.press,
     motion.color,
     focusRing,
     SIZE_BOX[size],
     VARIANT_BOX[variant],
-    "selected:bg-accent disabled:opacity-50",
+    variant === "overlay" ? "" : "selected:bg-accent",
+    "disabled:opacity-50",
     // Dark `accent` matches the `secondary` fill and the outline's `input/30`: a selected button there takes `input`.
     // A link keeps `accent`, since its `link` text on `input` falls below 4.5:1.
-    variant === "link" ? "" : "dark:selected:bg-input",
+    variant === "link" || variant === "overlay" ? "" : "dark:selected:bg-input",
   );
 }
 
@@ -83,7 +91,7 @@ export interface ButtonProps {
   expanded?: boolean;
   /** It opens a menu or popover (`aria-haspopup`); `expanded` then says whether it is open. */
   hasPopup?: boolean;
-  /** `link` for a `link` button that opens a page outside the app (shadcn/ui's `<Button asChild><a>`). */
+  /** `link` for a button that opens a page outside the app (a URL, an issue on GitHub; shadcn/ui's `<Button asChild><a>`): screen readers list it with the links. */
   role?: "button" | "link";
   /** Required for the icon sizes, which have no text to read. */
   accessibilityLabel?: string;

@@ -81,9 +81,10 @@ const BODY_PAIRS: readonly Pair[] = [
 ];
 
 /**
- * Status text, 4.5:1. Paper & Ink keeps a fill step (`success`, `warning`, `destructive`) and a text step
- * (`success-text`, `warning-text`, `danger-text`) per status; the kit writes status words in the text step: on the page,
- * on a card and on the badges' own `/15` tint. White sits on the filled destructive button and badge.
+ * Status text, 4.5:1. Paper & Ink keeps a fill step (`success`, `warning`, `destructive`, `info`) and a text step
+ * (`success-text`, `warning-text`, `danger-text`, `info-text`) per status; the kit writes status words and `StatusIcon`
+ * marks in the text step: on the page, on a card and on the badges' own `/15` tint. `StatusIcon` `accent` draws in
+ * `brand-text`. White sits on the filled destructive button and badge.
  */
 function statusPairs(scheme: "light" | "dark"): readonly Pair[] {
   return [
@@ -96,22 +97,41 @@ function statusPairs(scheme: "light" | "dark"): readonly Pair[] {
     ["success-text", "success/15", "card"],
     ["warning-text", "warning/15", "card"],
     ["danger-text", "destructive/15", "card"],
+    ["info-text", "background"],
+    ["info-text", "card"],
+    ["info-text", "info/15", "card"],
+    ["brand-text", "background"],
+    ["brand-text", "card"],
     ["white", scheme === "light" ? "destructive" : "destructive/60", "card"],
   ];
 }
 
-/** Non-text marks, 3:1: the status fills used as dots and icons, on the page and on a card. */
+/**
+ * Non-text marks, 3:1: the status fills used as dots and icons, on the page and on a card; `Item` `warning`'s outline
+ * (`warning-text`) on the page and on a card.
+ */
 const MARK_PAIRS: readonly Pair[] = [
   ["success", "background"],
   ["success", "card"],
   ["destructive", "background"],
   ["destructive", "card"],
   ["ring", "background"],
+  ["warning-text", "background"],
+  ["warning-text", "card"],
 ];
 
 /** `Progress`'s `primary` run on its rail over a card: `primary/20` in light, `muted` in dark (`progress.tsx`). */
 function progressRunPair(scheme: "light" | "dark"): Pair {
   return ["primary", scheme === "light" ? "primary/20" : "muted", "card"];
+}
+
+/**
+ * `Button` `overlay`'s hover ring over a picture: a `foreground` border inside a `card` halo. Against a pixel of any
+ * color, the worse of the two tones' contrasts is lowest where they are equal, at the square root of the tones' own
+ * contrast; that floor holds 3:1 on any picture.
+ */
+function twoToneRingFloor(tokens: TokenMap): number {
+  return Math.sqrt(contrast(tokens, "foreground", "card"));
 }
 
 /**
@@ -153,7 +173,7 @@ function contrastColors(
   return (hi + 0.05) / (lo + 0.05);
 }
 
-const OPEN = { platform: "macos", width: 1000, height: 900 } as const;
+const OPEN = { platform: "macos", width: 1000, height: 1200 } as const;
 
 describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
   test("resolves the complete light and dark token sets and follows the OS appearance", async () => {
@@ -175,6 +195,7 @@ describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
       expect({ scheme, failures: contrastFailures(tokens, BODY_PAIRS, 4.5) }).toEqual({ scheme, failures: [] });
       expect({ scheme, failures: contrastFailures(tokens, statusPairs(scheme), 4.5) }).toEqual({ scheme, failures: [] });
       expect({ scheme, failures: contrastFailures(tokens, [...MARK_PAIRS, progressRunPair(scheme)], 3) }).toEqual({ scheme, failures: [] });
+      expect({ scheme, overlayRing: twoToneRingFloor(tokens) >= 3 }).toEqual({ scheme, overlayRing: true });
       expect({ scheme, failures: contrastFailures(tokens, SHADCN_TRADE_OFF_PAIRS, 4.3) }).toEqual({ scheme, failures: [] });
       expect({ scheme, failures: contrastFailures(tokens, PAPER_INK_TRADE_OFF_PAIRS, 2.6) }).toEqual({ scheme, failures: [] });
 
@@ -226,6 +247,33 @@ describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
           ),
         },
         {
+          pair: "Badge(warning, overPicture)",
+          ratio: contrastColors(
+            app.spanStyle("id:badge-warning-picture >> text:Warning on a picture").color,
+            app.viewStyle("id:badge-warning-picture")?.backgroundColor,
+            app.viewStyle("id:badge-warning-picture-underlay")?.backgroundColor,
+            "warning badge over a picture",
+          ),
+        },
+        {
+          pair: "Badge(outline, overPicture)",
+          ratio: contrastColors(
+            app.spanStyle("id:badge-outline-picture >> text:Outline on a picture").color,
+            app.viewStyle("id:badge-outline-picture")?.backgroundColor,
+            app.viewStyle("id:badge-outline-picture-underlay")?.backgroundColor,
+            "outline badge over a picture",
+          ),
+        },
+        {
+          pair: "Item(static) title on Card",
+          ratio: contrastColors(
+            app.spanStyle("id:item-static >> text:Static row").color,
+            app.viewStyle("id:item-static")?.backgroundColor,
+            app.viewStyle("id:item-card")?.backgroundColor,
+            "static item title",
+          ),
+        },
+        {
           pair: "Button(outline, selected)",
           ratio: contrastColors(
             app.spanStyle("id:btn-outline-selected >> text:Selected Outline").color,
@@ -244,6 +292,12 @@ describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
           ),
         },
       ];
+      // The badges' underlay is opaque, so no pixel of the picture under it shows through.
+      expect(app.viewStyle("id:badge-warning-picture-underlay")?.backgroundColor?.endsWith("ff")).toBe(true);
+      expect(app.viewStyle("id:badge-outline-picture-underlay")?.backgroundColor?.endsWith("ff")).toBe(true);
+      // A row without an action is static and shows at full opacity.
+      expect(app.viewStyle("id:item-static")?.effectiveOpacity).toBe(1);
+      expect(app.accessibility("id:item-static")?.role ?? null).not.toBe("button");
       const renderedFailures = renderedPairs
         .filter((entry) => entry.ratio < 4.5)
         .map((entry) => `${entry.pair}: ${entry.ratio.toFixed(2)}:1 < 4.5:1`);
@@ -271,7 +325,11 @@ describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
     expect(fill("btn-outline-selected")).toBe(LIGHT_TOKENS.accent);
     expect(fill("btn-link-selected")).toBe(LIGHT_TOKENS.accent);
     expect(fill("btn-link")).toBeNull();
+    // `overlay` marks its selection with a ring only: the picture under the hit area stays visible.
+    expect(fill("btn-overlay-selected")).toBeNull();
     expect(text("btn-link", "Link")).toBe(LIGHT_TOKENS.link);
+    expect(app.accessibility("id:btn-link")?.role).toBe("button");
+    expect(app.accessibility("id:btn-link-role")?.role).toBe("link");
     expect(fill("sidebar")).toBe(LIGHT_TOKENS.sidebar);
     expect(text("sidebar", "Section")).toBe(LIGHT_TOKENS["muted-foreground"]);
     expect(app.layout("id:btn-default")?.height).toBe(36);
@@ -284,6 +342,7 @@ describe("the kit's Paper & Ink theme (app/ui/README.md § Tokens)", () => {
     expect(fill("badge-destructive")).toBe(LIGHT_TOKENS.destructive);
     expect(text("badge-success", "Success")).toBe(LIGHT_TOKENS["success-text"]);
     expect(text("badge-warning", "Warning")).toBe(LIGHT_TOKENS["warning-text"]);
+    expect(text("badge-info", "Info")).toBe(LIGHT_TOKENS["info-text"]);
     expect(text("badge-danger", "Danger")).toBe(LIGHT_TOKENS["danger-text"]);
 
     // ProgressSegments: each run in its status fill, as wide as its share; an empty run draws nothing.

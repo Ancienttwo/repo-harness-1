@@ -20,11 +20,6 @@ const ICONS_DIR = join(ROOT, "assets/icons");
 const SCREEN_DIRS = ["app/shell", "app/features", "app/desktop", "app/components"];
 
 export const LEGACY_SCREENS = [
-  "app/features/board/BoardOffice.tsx",
-  "app/features/board/BoardPage.tsx",
-  "app/features/board/OfficeAdvisorDialog.tsx",
-  "app/features/board/OfficeSetupChecklist.tsx",
-  "app/features/board/TaskDrawer.tsx",
 ];
 
 // The shell files that mount whole pages. Each page leaves LEGACY_SCREENS in its own slice, so a host that imports a

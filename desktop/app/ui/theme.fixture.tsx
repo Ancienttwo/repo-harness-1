@@ -11,6 +11,8 @@ import {
   CardTitle,
   Input,
   Item,
+  ItemContent,
+  ItemTitle,
   ProgressSegments,
   Sidebar,
   SidebarGroup,
@@ -58,6 +60,8 @@ const SNAPSHOT_TOKENS = [
   "warning",
   "warning-text",
   "danger-text",
+  "info",
+  "info-text",
   "rh-accent",
   "brand-text",
   "rh-accent-tint",
@@ -88,6 +92,8 @@ mount(() => (
       <Button testID="btn-outline-selected" variant="outline" selected>Selected Outline</Button>
       <Button testID="btn-link" variant="link">Link</Button>
       <Button testID="btn-link-selected" variant="link" selected>Selected Link</Button>
+      <Button testID="btn-overlay-selected" variant="overlay" selected>Overlay</Button>
+      <Button testID="btn-link-role" variant="link" role="link">Opens a page</Button>
       <Button testID="btn-sm" size="sm">Small</Button>
       <Button testID="btn-lg" size="lg">Large</Button>
     </View>
@@ -100,7 +106,21 @@ mount(() => (
       <Badge testID="badge-success" variant="success">Success</Badge>
       <Badge testID="badge-warning" variant="warning">Warning</Badge>
       <Badge testID="badge-danger" variant="danger">Danger</Badge>
+      <Badge testID="badge-info" variant="info">Info</Badge>
     </View>
+
+    <View testID="picture" class="flex-row flex-wrap gap-2 bg-warning p-2">
+      <Badge testID="badge-warning-picture" variant="warning" overPicture>Warning on a picture</Badge>
+      <Badge testID="badge-outline-picture" variant="outline" overPicture>Outline on a picture</Badge>
+    </View>
+
+    <Card testID="item-card">
+      <Item testID="item-static" size="sm">
+        <ItemContent>
+          <ItemTitle wrap>Static row</ItemTitle>
+        </ItemContent>
+      </Item>
+    </Card>
 
     <Item testID="item-selected" selected onPress={() => {}}>
       <Badge testID="badge-on-selected" variant="outline">+2</Badge>
