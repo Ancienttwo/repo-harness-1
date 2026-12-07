@@ -125,6 +125,7 @@ const { pathRecordIsCurrent, pathRecordKey, readPathRecords } = require(
 const { openHostConfigGate } = require(path.join(SOURCE_DIR, "../../src/effects/host-config/gate.ts"));
 const { hostConfigPaths } = require(path.join(SOURCE_DIR, "../../src/effects/host-config/store.ts"));
 const { migrateReplacedAgents } = require(path.join(SOURCE_DIR, "../../src/cli/installer/replaced-agents-migration.ts"));
+const { isReleasedFleetFile } = require(path.join(SOURCE_DIR, "../../src/effects/upgrade/released-values.ts"));
 const ENV = { ...process.env, HOME };
 // The state check fails closed on a state that this package no longer reads.
 readInstallState(ENV);
@@ -229,23 +230,41 @@ function validateUserManagedCodex(agent, content) {
 }
 
 /**
- * One fleet file through the gate; an existing file keeps its mode. `replace` keeps a user file in the vault first.
+ * One fleet file through the gate; an existing file keeps its mode. `replace` keeps the existing file in the vault first
+ * and records `replaced`; `expected` requires the target bytes to still match that digest before writing.
  * A user link stays: the gate writes the file that it names only for rh's own record, and refuses a dangling link and `replace` through a link.
  */
-function writeAgent(targetPath, content, replace) {
+function writeAgent(targetPath, content, options = {}) {
+  const { replace = false, expected } = options;
   const stat = fs.statSync(targetPath, { throwIfNoEntry: false });
   const mode = stat?.isFile() ? stat.mode & 0o777 : undefined;
-  gate.writePaths([{ path: targetPath, owner: "core", entry: { type: "file", bytes: Buffer.from(content), ...(mode === undefined ? {} : { mode }) }, replace }], { transaction: process.env.REPO_HARNESS_RUNTIME_TRANSACTION });
+  gate.writePaths([{
+    path: targetPath,
+    owner: "core",
+    entry: { type: "file", bytes: Buffer.from(content), ...(mode === undefined ? {} : { mode }) },
+    ...(replace ? { replace: true } : {}),
+    ...(expected === undefined ? {} : { expected }),
+  }], { transaction: process.env.REPO_HARNESS_RUNTIME_TRANSACTION });
 }
 
 function shellQuote(value) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function compareAndWrite(targetPath, content, acceptedHash) {
+function isRegularFile(targetPath) {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    return !stat.isSymbolicLink() && stat.isFile();
+  } catch (_error) {
+    return false;
+  }
+}
+
+function compareAndWrite(target, acceptedHash) {
+  const { host, file, path: targetPath, content } = target;
   let existing = null;
   try {
-    existing = fs.readFileSync(targetPath, "utf8");
+    existing = fs.readFileSync(targetPath);
   } catch (_error) {
     if (force && fs.existsSync(targetPath)) return "backup-failed";
     existing = null;
@@ -253,7 +272,7 @@ function compareAndWrite(targetPath, content, acceptedHash) {
 
   if (existing === null) {
     // A link that now names another file than the one whose user bytes rh replaced stops this file only.
-    try { writeAgent(targetPath, content, false); } catch (error) {
+    try { writeAgent(targetPath, content); } catch (error) {
       if (error?.code !== "host_config_replacement_refused") throw error;
       return `refused (${error.message})`;
     }
@@ -263,12 +282,27 @@ function compareAndWrite(targetPath, content, acceptedHash) {
   const owned = recordOf(targetPath);
   const current = owned?.owner === "core" && (owned.kind === "created" || owned.kind === "replaced") && owned.committed.type === "file"
     && pathRecordIsCurrent(pathRecordKey(ENV, targetPath), owned);
+  const regular = isRegularFile(targetPath);
+  const matchesCurrent = existing.equals(Buffer.from(content));
+  const existingHash = sha256(existing);
 
-  if (existing === content && (!force || current)) return "up-to-date";
+  if (matchesCurrent && (!force || current)) return "up-to-date";
+
+  if (!force && !owned && !matchesCurrent && regular && isReleasedFleetFile(`${host}/${file}`, existing)) {
+    try {
+      writeAgent(targetPath, content, { replace: true, expected: existingHash });
+    } catch (error) {
+      if (error?.code === "host_config_replacement_refused" || error?.code === "host_config_target_changed") {
+        return `refused (${error.message})`;
+      }
+      return "backup-failed";
+    }
+    return "installed";
+  }
 
   if (force && !current) {
     try {
-      writeAgent(targetPath, content, true);
+      writeAgent(targetPath, content, { replace: true });
     } catch (error) {
       // A user-state refusal (a link that the user's word does not reach through) stops this file only.
       if (error?.code === "host_config_replacement_refused") return `refused (${error.message})`;
@@ -279,24 +313,47 @@ function compareAndWrite(targetPath, content, acceptedHash) {
     return `replaced (backup: ${copy}; restore: cp ${shellQuote(copy)} ${shellQuote(targetPath)})`;
   }
 
-  if (acceptedHash === sha256(existing)) return "user-managed";
+  if (acceptedHash === existingHash) return "user-managed";
 
   if (current) {
-    writeAgent(targetPath, content, false);
+    writeAgent(targetPath, content);
     return "installed";
   }
 
   return "drift";
 }
 
+function packagedVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(SOURCE_DIR, "../../package.json"), "utf8"));
+    return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "<current>";
+  } catch (_error) {
+    return "<current>";
+  }
+}
+
+function reportFailedEntries(entries) {
+  for (const entry of entries) {
+    console.error(`[fleet] ${entry.path}: ${entry.status}`);
+  }
+  if (force) {
+    console.error("[fleet] Move any linked target aside and fix unreadable files or permissions; to keep local edits instead, fill missing fleet files, move linked targets aside, repair invalid edits, and run `rh run install-agent-fleet --accept-user-managed`.");
+  } else {
+    console.error("[fleet] To replace, move any linked target aside and run `rh run install-agent-fleet --force`. To keep local edits, fill missing fleet files, move linked targets aside, repair invalid edits, and run `rh run install-agent-fleet --accept-user-managed`.");
+  }
+}
+
 const results = [];
+const preflightFailures = [];
 const prepared = [];
 
 for (const agent of MANAGED_AGENTS) {
+  const sourcePath = path.join(SOURCE_DIR, `${agent}.md`);
   const source = readSource(agent);
   if (!source.ok) {
     results.push({ host: "claude", file: `${agent}.md`, status: "source-missing" });
     results.push({ host: "codex", file: `${agent}.toml`, status: "source-missing" });
+    preflightFailures.push({ subject: sourcePath, status: "source-missing" });
     continue;
   }
 
@@ -305,12 +362,14 @@ for (const agent of MANAGED_AGENTS) {
   if (!validation.ok) {
     results.push({ host: "claude", file: `${agent}.md`, status: "source-invalid" });
     results.push({ host: "codex", file: `${agent}.toml`, status: "source-invalid" });
+    preflightFailures.push({ subject: sourcePath, status: "source-invalid" });
     continue;
   }
 
   const target = AGENT_TARGET_OVERRIDES[agent];
   if (!target) {
     results.push({ host: "codex", file: `${agent}.toml`, status: "invalid-target" });
+    preflightFailures.push({ subject: `codex/${agent}.toml`, status: "invalid-target" });
     continue;
   }
   const mapped = { sourceDescription: validation.sourceDescription, ...target };
@@ -319,6 +378,8 @@ for (const agent of MANAGED_AGENTS) {
 
 if (prepared.length !== MANAGED_AGENTS.length) {
   for (const entry of results) console.log(`[fleet] ${entry.host}/${entry.file}: ${entry.status}`);
+  for (const entry of preflightFailures) console.error(`[fleet] ${entry.subject}: ${entry.status}`);
+  console.error(`[fleet] Reinstall the package with \`rh update --version ${packagedVersion()}\` or fix the target type.`);
   process.exit(1);
 }
 
@@ -383,17 +444,19 @@ if (acceptUserManaged) {
 for (const target of targets) {
   const kept = recordOf(target.path);
   const acceptedHash = !force && kept?.kind === "user_managed" ? kept.committed.sha256 : undefined;
-  const status = compareAndWrite(target.path, target.content, acceptedHash);
-  results.push({ host: target.host, file: target.file, status });
+  const status = compareAndWrite(target, acceptedHash);
+  results.push({ host: target.host, file: target.file, path: target.path, status });
 }
 
-const failed = results.some((entry) => entry.status === "drift" || entry.status === "backup-failed" || entry.status.startsWith("refused"));
+const failedEntries = results.filter((entry) => entry.status === "drift" || entry.status === "backup-failed" || entry.status.startsWith("refused"));
+const failed = failedEntries.length > 0;
 // A forced run takes every fleet file back, so the user's claims on them go.
 if (force && !failed) gate.keepUserPaths("core", targets.map((target) => target.path), []);
 
 for (const entry of results) {
   console.log(`[fleet] ${entry.host}/${entry.file}: ${entry.status}`);
 }
+if (failed) reportFailedEntries(results.filter((entry) => entry.status !== "up-to-date"));
 
 process.exit(failed ? 1 : 0);
 NODE_EOF

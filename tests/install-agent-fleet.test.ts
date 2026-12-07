@@ -8,7 +8,7 @@ import { MANAGED_AGENTS, WRITABLE_AGENTS } from '../src/effects/terminal/task-ro
 import { installProfileHostMutationPaths } from "../src/cli/installer/install-profile";
 
 import { recordInstallOwnership } from "./helpers/install-ownership";
-import { pathRecordKey, readPathRecords } from "../src/effects/host-config/path-records";
+import { pathRecordIsCurrent, pathRecordKey, readPathRecords } from "../src/effects/host-config/path-records";
 import { openHostConfigGate } from "../src/effects/host-config/gate";
 import { hostConfigPaths, putVault } from "../src/effects/host-config/store";
 import { observeEntryIdentity } from "../src/effects/host-config/whole-path";
@@ -474,6 +474,7 @@ describe("install-agent-fleet", () => {
       expect(forced.stdout).toContain(`[fleet] claude/explorer.md: refused (this path is a link to ${existing}, and the user's word to replace a file does not reach through a link`);
       expect(forced.stdout).toContain(`[fleet] claude/deep-reasoner.md: refused (this path is a link to the missing ${dangling}, so rh creates nothing through it`);
       expect(forced.stdout).toContain("[fleet] claude/harness-evaluator.md: installed");
+      expect(forced.stderr).not.toContain("--force");
       const records = readPathRecords({ HOME: home });
       expect({ existing: readFileSync(existing, "utf8"), dangling: existsSync(dangling), recorded: [linked, unborn].map((path) => pathRecordKey({ HOME: home }, path) in records) })
         .toEqual({ existing: "mine\n", dangling: false, recorded: [false, false] });
@@ -543,6 +544,10 @@ describe("install-agent-fleet", () => {
       expect(res.status).not.toBe(0);
       expect(res.stdout).toContain("[fleet] claude/harness-evaluator.md: source-invalid");
       expect(res.stdout).toContain("[fleet] codex/harness-evaluator.toml: source-invalid");
+      expect(res.stderr).toMatch(/\[fleet\] .*\/agents\/fleet\/harness-evaluator\.md: source-invalid/);
+      expect(res.stderr).toContain("[fleet] Reinstall the package with `rh update --version <current>` or fix the target type.");
+      expect(res.stderr).not.toContain("--force");
+      expect(res.stderr).not.toContain("--accept-user-managed");
       expect(existsSync(join(home, ".claude/agents/harness-evaluator.md"))).toBe(false);
       expect(existsSync(join(home, ".codex/agents/harness-evaluator.toml"))).toBe(false);
       expect(existsSync(join(home, ".claude/agents/deep-reasoner.md"))).toBe(false);
@@ -997,6 +1002,155 @@ describe("install-agent-fleet", () => {
         const lastBodyLine = sourceBody.slice(sourceBody.lastIndexOf("\n") + 1);
         expect(toml).toContain(`${lastBodyLine}'''`);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("unrecorded 0.39.2 renders refresh changed explorer files as replaced records backed up in the vault, restore original bytes on revert, and leave unchanged up-to-date targets unrecorded", () => {
+    const { root, home } = setupFakeHome("install-agent-fleet-unrecorded-released");
+    try {
+      const claudeDir = join(home, ".claude/agents");
+      const codexDir = join(home, ".codex/agents");
+      mkdirSync(claudeDir, { recursive: true });
+      mkdirSync(codexDir, { recursive: true });
+      const gitBlob = (spec: string): Buffer<ArrayBuffer> => {
+        const res = spawnSync("git", ["cat-file", "blob", spec], { cwd: ROOT });
+        expect(res.status, res.stderr.toString()).toBe(0);
+        return Buffer.from(res.stdout);
+      };
+      const original0392 = new Map<string, Buffer<ArrayBuffer>>();
+      for (const agent of AGENTS) {
+        const claudeTarget = join(claudeDir, `${agent}.md`);
+        const codexTarget = join(codexDir, `${agent}.toml`);
+        const claudeBytes = gitBlob(`v0.39.2:agents/fleet/${agent}.md`);
+        const codexBytes = gitBlob(`v0.39.2:.codex/agents/${agent}.toml`);
+        original0392.set(claudeTarget, claudeBytes);
+        original0392.set(codexTarget, codexBytes);
+        writeFileSync(claudeTarget, claudeBytes);
+        writeFileSync(codexTarget, codexBytes);
+      }
+      expect(readPathRecords({ HOME: home })).toEqual({});
+
+      const res = runInstaller(home, FLEET_SOURCE_DIR);
+      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain("[fleet] claude/explorer.md: installed");
+      expect(res.stdout).toContain("[fleet] codex/explorer.toml: installed");
+      expect(res.stdout).toContain("[fleet] claude/deep-reasoner.md: up-to-date");
+      expect(res.stdout).toContain("[fleet] codex/deep-reasoner.toml: up-to-date");
+      expect(res.stdout).toContain("[fleet] claude/harness-evaluator.md: up-to-date");
+      expect(res.stdout).toContain("[fleet] codex/harness-evaluator.toml: up-to-date");
+
+      // Only the 2 changed explorer targets (v0.39.2 -> current) are replaced through the vault;
+      // the 4 unchanged up-to-date targets stay unrecorded (#3266).
+      const records = readPathRecords({ HOME: home });
+      expect(Object.keys(records)).toHaveLength(2);
+      const vault = hostConfigPaths({ HOME: home }).vault;
+      for (const agent of AGENTS) {
+        const claudeTarget = join(claudeDir, `${agent}.md`);
+        const codexTarget = join(codexDir, `${agent}.toml`);
+        expect(readFileSync(claudeTarget, "utf-8")).toBe(readFileSync(join(FLEET_SOURCE_DIR, `${agent}.md`), "utf-8"));
+        expect(readFileSync(codexTarget, "utf-8")).toBe(readFileSync(join(GOLDEN_CODEX_DIR, `${agent}.toml`), "utf-8"));
+        for (const target of [claudeTarget, codexTarget]) {
+          const key = pathRecordKey({ HOME: home }, target);
+          if (agent === "explorer") {
+            const expectedHash = sha256Prefixed(original0392.get(target)!);
+            const record = records[key];
+            expect(record).toMatchObject({
+              owner: "core",
+              kind: "replaced",
+              baseline: { state: "known", existed: true, sha256: expectedHash },
+              backup: expectedHash,
+            });
+            expect(record?.identity).toBeDefined();
+            expect(pathRecordIsCurrent(key, record!)).toBe(true);
+            expect(readFileSync(join(vault, expectedHash.slice("sha256:".length)))).toEqual(original0392.get(target)!);
+          } else {
+            expect(records[key]).toBeUndefined();
+          }
+        }
+      }
+
+      const rerun = runInstaller(home, FLEET_SOURCE_DIR);
+      expect(rerun.status, `${rerun.stdout}\n${rerun.stderr}`).toBe(0);
+      for (const agent of AGENTS) {
+        expect(rerun.stdout).toContain(`[fleet] claude/${agent}.md: up-to-date`);
+        expect(rerun.stdout).toContain(`[fleet] codex/${agent}.toml: up-to-date`);
+      }
+      expect(Object.keys(readPathRecords({ HOME: home }))).toHaveLength(2);
+
+      // Restoring/uninstalling reverts both replaced explorer files back to the exact original 0.39.2 bytes.
+      const explorerTargets = [join(claudeDir, "explorer.md"), join(codexDir, "explorer.toml")];
+      const reverted = openHostConfigGate({ env: { HOME: home } }).revertPaths(explorerTargets);
+      expect(reverted.map((entry) => entry.action)).toEqual(["restored", "restored"]);
+      for (const target of explorerTargets) {
+        const restoredBytes = readFileSync(target);
+        expect(restoredBytes).toEqual(original0392.get(target)!);
+        expect(sha256Prefixed(restoredBytes)).toBe(sha256Prefixed(original0392.get(target)!));
+      }
+      expect(readPathRecords({ HOME: home })).toEqual({});
+
+      // Plain --force on the same unrecorded 0.39.2 inputs takes the vault-backed path with the normal backup message.
+      const forced = runInstaller(home, FLEET_SOURCE_DIR, ["--force"]);
+      expect(forced.status, `${forced.stdout}\n${forced.stderr}`).toBe(0);
+      expect(forced.stdout).toContain("[fleet] claude/explorer.md: replaced (backup:");
+      expect(forced.stdout).toContain("[fleet] codex/explorer.toml: replaced (backup:");
+      for (const target of explorerTargets) {
+        const expectedHash = sha256Prefixed(original0392.get(target)!);
+        expect(readPathRecords({ HOME: home })[pathRecordKey({ HOME: home }, target)]).toMatchObject({
+          owner: "core",
+          kind: "replaced",
+          backup: expectedHash,
+        });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("unrecorded edited or near-match explorer.md and unrecorded symlink to a released render fail closed as drift and report non-up-to-date paths and recovery commands on stderr", () => {
+    const { root, home } = setupFakeHome("install-agent-fleet-unrecorded-drift");
+    try {
+      const claudeDir = join(home, ".claude/agents");
+      const codexDir = join(home, ".codex/agents");
+      const dotfilesDir = join(home, "dotfiles");
+      mkdirSync(claudeDir, { recursive: true });
+      mkdirSync(codexDir, { recursive: true });
+      mkdirSync(dotfilesDir, { recursive: true });
+      const releasedExplorerMd = spawnSync("git", ["cat-file", "blob", "v0.39.2:agents/fleet/explorer.md"], { cwd: ROOT }).stdout;
+      const releasedExplorerToml = spawnSync("git", ["cat-file", "blob", "v0.39.2:.codex/agents/explorer.toml"], { cwd: ROOT }).stdout;
+
+      // Seed deep-reasoner up-to-date so failure detail lists only non-up-to-date files.
+      const upToDateClaude = join(claudeDir, "deep-reasoner.md");
+      writeFileSync(upToDateClaude, readFileSync(join(FLEET_SOURCE_DIR, "deep-reasoner.md")));
+
+      // Near-match: 0.39.2 render plus one extra newline must not match a released render.
+      const claudeExplorer = join(claudeDir, "explorer.md");
+      const editedExplorer = Buffer.concat([releasedExplorerMd, Buffer.from("\n")]);
+      writeFileSync(claudeExplorer, editedExplorer);
+
+      // Unrecorded symlink pointing at exact 0.39.2 bytes must not be adopted through the link.
+      const linkedSource = join(dotfilesDir, "explorer.toml");
+      const codexExplorer = join(codexDir, "explorer.toml");
+      writeFileSync(linkedSource, releasedExplorerToml);
+      symlinkSync(linkedSource, codexExplorer);
+
+      const res = runInstaller(home, FLEET_SOURCE_DIR);
+      expect(res.status).toBe(1);
+      expect(res.stdout).toContain("[fleet] claude/explorer.md: drift");
+      expect(res.stdout).toContain("[fleet] codex/explorer.toml: drift");
+      expect(res.stderr).toContain(`[fleet] ${claudeExplorer}: drift`);
+      expect(res.stderr).toContain(`[fleet] ${codexExplorer}: drift`);
+      expect(res.stderr).toContain(`[fleet] ${join(claudeDir, "harness-evaluator.md")}: installed`);
+      expect(res.stderr).not.toContain(upToDateClaude);
+      expect(res.stderr).toContain(
+        "[fleet] To replace, move any linked target aside and run `rh run install-agent-fleet --force`. To keep local edits, fill missing fleet files, move linked targets aside, repair invalid edits, and run `rh run install-agent-fleet --accept-user-managed`.",
+      );
+      expect(readFileSync(claudeExplorer)).toEqual(editedExplorer);
+      expect(readFileSync(linkedSource)).toEqual(releasedExplorerToml);
+      const records = readPathRecords({ HOME: home });
+      expect(records[pathRecordKey({ HOME: home }, claudeExplorer)]).toBeUndefined();
+      expect(records[pathRecordKey({ HOME: home }, codexExplorer)]).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
