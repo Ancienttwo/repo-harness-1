@@ -781,8 +781,10 @@ export interface SeatSandboxAuthorizedScope {
   readonly allowedWritableFiles?: readonly string[];
   /** Protected write dirs/files that must never be targeted by writable mounts or SBPL write rules. */
   readonly protectedWritePaths?: readonly string[];
-  /** Existing protected paths inside writable dirs whose deepest covering Linux mount MUST be `ro` (and macOS SBPL must end write-denied). */
-  readonly requiredReadOnlyPaths?: readonly string[];
+  /** Protected directories inside writable dirs requiring covering `subpath` write-deny on macOS and `ro` mount on Linux. */
+  readonly requiredReadOnlyDirs?: readonly string[];
+  /** Protected files inside writable dirs requiring covering `subpath`/`literal` write-deny on macOS and `ro` mount on Linux. */
+  readonly requiredReadOnlyFiles?: readonly string[];
 }
 
 interface NormalizedAuthorizedScope {
@@ -790,7 +792,8 @@ interface NormalizedAuthorizedScope {
   readonly allowedDirs: readonly string[];
   readonly allowedFiles: ReadonlySet<string>;
   readonly protectedWritePaths: readonly string[];
-  readonly requiredReadOnlyPaths: readonly string[];
+  readonly requiredReadOnlyDirs: readonly string[];
+  readonly requiredReadOnlyFiles: readonly string[];
 }
 
 function isCanonicalPosixPath(value: string, forbidRoot = false): boolean {
@@ -831,17 +834,23 @@ function normalizeAuthorizedScope(scope: SeatSandboxAuthorizedScope): Normalized
     if (!isCanonicalPosixPath(protectedPath, true)) return null;
     protectedWritePaths.push(protectedPath);
   }
-  const requiredReadOnlyPaths: string[] = [];
-  for (const roPath of scope.requiredReadOnlyPaths ?? []) {
-    if (!isCanonicalPosixPath(roPath, true)) return null;
-    requiredReadOnlyPaths.push(roPath);
+  const requiredReadOnlyDirs: string[] = [];
+  for (const roDir of scope.requiredReadOnlyDirs ?? []) {
+    if (!isCanonicalPosixPath(roDir, true)) return null;
+    requiredReadOnlyDirs.push(roDir);
+  }
+  const requiredReadOnlyFiles: string[] = [];
+  for (const roFile of scope.requiredReadOnlyFiles ?? []) {
+    if (!isCanonicalPosixPath(roFile, true)) return null;
+    requiredReadOnlyFiles.push(roFile);
   }
   return {
     homeDir: scope.homeDir,
     allowedDirs,
     allowedFiles,
     protectedWritePaths,
-    requiredReadOnlyPaths,
+    requiredReadOnlyDirs,
+    requiredReadOnlyFiles,
   };
 }
 
@@ -852,7 +861,8 @@ function isTargetAuthorized(target: string, scope: NormalizedAuthorizedScope): b
 
 function isProtectedTarget(target: string, scope: NormalizedAuthorizedScope): boolean {
   return scope.protectedWritePaths.some(p => isUnderOrEqual(target, p))
-    || scope.requiredReadOnlyPaths.some(p => isUnderOrEqual(target, p));
+    || scope.requiredReadOnlyDirs.some(p => isUnderOrEqual(target, p))
+    || scope.requiredReadOnlyFiles.some(p => isUnderOrEqual(target, p));
 }
 
 type SbplExpr =
@@ -1010,10 +1020,14 @@ export function isSeatSandboxPolicyTextValid(policyText: string, scope?: SeatSan
 
   let seenAllowFileWrite = false;
   let seenDenyFileReadData = false;
-  const roDenied = new Map<string, boolean>();
+  const roDirDenied = new Map<string, boolean>();
+  const roFileDenied = new Map<string, boolean>();
   if (normalized !== null) {
-    for (const roPath of normalized.requiredReadOnlyPaths) {
-      roDenied.set(roPath, true);
+    for (const roDir of normalized.requiredReadOnlyDirs) {
+      roDirDenied.set(roDir, true);
+    }
+    for (const roFile of normalized.requiredReadOnlyFiles) {
+      roFileDenied.set(roFile, true);
     }
   }
 
@@ -1057,18 +1071,28 @@ export function isSeatSandboxPolicyTextValid(policyText: string, scope?: SeatSan
             ? normalized.allowedDirs.some(dir => dirAuthorizesSandboxTarget(dir, predArg.value, normalized.homeDir))
             : isTargetAuthorized(predArg.value, normalized);
           if (!ok) return false;
-          for (const roPath of normalized.requiredReadOnlyPaths) {
-            if ((predKind === 'subpath' && isUnderOrEqual(roPath, predArg.value))
-              || (predKind === 'literal' && predArg.value === roPath)) {
-              roDenied.set(roPath, false);
+          for (const roDir of normalized.requiredReadOnlyDirs) {
+            if (predKind === 'subpath' && isUnderOrEqual(roDir, predArg.value)) {
+              roDirDenied.set(roDir, false);
+            }
+          }
+          for (const roFile of normalized.requiredReadOnlyFiles) {
+            if ((predKind === 'subpath' && isUnderOrEqual(roFile, predArg.value))
+              || (predKind === 'literal' && predArg.value === roFile)) {
+              roFileDenied.set(roFile, false);
             }
           }
         }
       } else if (action === 'deny' && op === 'file-write*' && normalized !== null && predArg.kind === 'string') {
-        for (const roPath of normalized.requiredReadOnlyPaths) {
-          if ((predKind === 'subpath' && isUnderOrEqual(roPath, predArg.value))
-            || (predKind === 'literal' && predArg.value === roPath)) {
-            roDenied.set(roPath, true);
+        for (const roDir of normalized.requiredReadOnlyDirs) {
+          if (predKind === 'subpath' && isUnderOrEqual(roDir, predArg.value)) {
+            roDirDenied.set(roDir, true);
+          }
+        }
+        for (const roFile of normalized.requiredReadOnlyFiles) {
+          if ((predKind === 'subpath' && isUnderOrEqual(roFile, predArg.value))
+            || (predKind === 'literal' && predArg.value === roFile)) {
+            roFileDenied.set(roFile, true);
           }
         }
       }
@@ -1076,7 +1100,10 @@ export function isSeatSandboxPolicyTextValid(policyText: string, scope?: SeatSan
   }
 
   if (!seenAllowFileWrite || !seenDenyFileReadData) return false;
-  for (const denied of roDenied.values()) {
+  for (const denied of roDirDenied.values()) {
+    if (!denied) return false;
+  }
+  for (const denied of roFileDenied.values()) {
     if (!denied) return false;
   }
   return true;
@@ -1114,7 +1141,8 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
     const left = line.slice(0, sepIdx).split(' ');
     const right = line.slice(sepIdx + 3).split(' ');
     if (left.length < 6 || right.length < 1) return false;
-    const mountPoint = unescapeProcMountField(left[4]!);
+    const rawMountPoint = unescapeProcMountField(left[4]!);
+    const mountPoint = rawMountPoint.length > 1 ? rawMountPoint.replace(/\/+$/u, '') : rawMountPoint;
     const readOnly = left[5]!.split(',').includes('ro');
     const fsType = unescapeProcMountField(right[0]!);
     mounts.set(mountPoint, { readOnly, fsType });
@@ -1139,7 +1167,7 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
     return false;
   }
 
-  for (const roPath of normalized.requiredReadOnlyPaths) {
+  for (const roPath of [...normalized.requiredReadOnlyDirs, ...normalized.requiredReadOnlyFiles]) {
     let bestMountPoint: string | null = null;
     let bestReadOnly = false;
     for (const [mountPoint, entry] of mounts) {

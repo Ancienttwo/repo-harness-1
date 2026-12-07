@@ -1282,11 +1282,18 @@ function resolveAuthorizedSandboxScope(input: {
       ...profile.protectedWriteFiles,
     ])];
 
-    const requiredReadOnlyPaths: string[] = [];
-    for (const protectedPath of protectedWritePaths) {
-      if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedPath, canonicalHome))) continue;
-      if (input.platform === 'darwin' || lstatSync(protectedPath, { throwIfNoEntry: false }) !== undefined) {
-        requiredReadOnlyPaths.push(protectedPath);
+    const requiredReadOnlyDirs: string[] = [];
+    for (const protectedDir of profile.protectedWriteDirs) {
+      if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedDir, canonicalHome))) continue;
+      if (input.platform === 'darwin' || lstatSync(protectedDir, { throwIfNoEntry: false }) !== undefined) {
+        requiredReadOnlyDirs.push(protectedDir);
+      }
+    }
+    const requiredReadOnlyFiles: string[] = [];
+    for (const protectedFile of profile.protectedWriteFiles) {
+      if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedFile, canonicalHome))) continue;
+      if (input.platform === 'darwin' || lstatSync(protectedFile, { throwIfNoEntry: false }) !== undefined) {
+        requiredReadOnlyFiles.push(protectedFile);
       }
     }
 
@@ -1295,7 +1302,8 @@ function resolveAuthorizedSandboxScope(input: {
       allowedWritableDirs,
       allowedWritableFiles,
       protectedWritePaths,
-      requiredReadOnlyPaths,
+      requiredReadOnlyDirs,
+      requiredReadOnlyFiles,
     };
   } catch {
     return null;

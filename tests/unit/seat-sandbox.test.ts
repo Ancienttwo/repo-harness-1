@@ -1051,7 +1051,8 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         allowedWritableDirs: hostProfile.writableDirs,
         allowedWritableFiles: hostProfile.writableLiteralFiles,
         protectedWritePaths: hostProtected,
-        requiredReadOnlyPaths: hostProtected.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
+        requiredReadOnlyDirs: hostProfile.protectedWriteDirs.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
+        requiredReadOnlyFiles: hostProfile.protectedWriteFiles.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
       };
       const hostSbpl = renderSeatbeltProfile(hostProfile);
       expect(isSeatSandboxPolicyTextValid(hostSbpl, hostScope)).toBe(true);
@@ -1062,6 +1063,11 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         )).toBe(false);
         expect(isSeatSandboxPolicyTextValid(
           hostSbpl.replace('  (literal "/Users/dev/.codex/config.toml")\n', ''),
+          hostScope,
+        )).toBe(false);
+        // A literal deny on a protected directory does not protect its subtree and must fail closed.
+        expect(isSeatSandboxPolicyTextValid(
+          hostSbpl.replace('(subpath "/Users/dev/.codex/skills")', '(literal "/Users/dev/.codex/skills")'),
           hostScope,
         )).toBe(false);
       }
@@ -1119,7 +1125,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       homeDir: '/home/dev',
       allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.pi/agent'],
       protectedWritePaths: ['/home/dev/.pi/agent/extensions', '/home/dev/.pi/agent/settings.json'],
-      requiredReadOnlyPaths: ['/home/dev/.pi/agent/settings.json'],
+      requiredReadOnlyFiles: ['/home/dev/.pi/agent/settings.json'],
     };
     expect(isLinuxSeatSandboxMountInfo(piMountMissingRo, piScope)).toBe(false);
     const piMountWithRo = `${piMountMissingRo}\n46 45 8:1 /home/dev/.pi/agent/settings.json /home/dev/.pi/agent/settings.json ro,relatime - ext4 /dev/sda1 rw`;
@@ -1136,7 +1142,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       homeDir: '/home/dev',
       allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.codex'],
       protectedWritePaths: ['/home/dev/.codex/skills'],
-      requiredReadOnlyPaths: ['/home/dev/.codex/skills'],
+      requiredReadOnlyDirs: ['/home/dev/.codex/skills'],
     })).toBe(false);
 
     const rwRootMountInfo = [
@@ -1257,6 +1263,39 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         platform: 'darwin',
         repoRoot: repo,
         host: 'claude',
+        probeDarwinSeatbelt: () => true,
+      })).toBeNull();
+
+      // macOS Codex policy replacing protected dir (subpath ...) deny with (literal ...) must fail closed.
+      const preparedCodex = prepareSeatSandboxLaunch({
+        host: 'codex',
+        editScope: 'workspace',
+        homeDir: home,
+        tmpDir: root,
+        repoRoot: repo,
+        policyDir: policies,
+        commandArgv: ['/bin/true'],
+        platform: 'darwin',
+      });
+      if (preparedCodex.platform !== 'darwin') throw new Error('Expected darwin');
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: preparedCodex.policyPath, HOME: home, TMPDIR: root }, {
+        platform: 'darwin',
+        repoRoot: repo,
+        host: 'codex',
+        probeDarwinSeatbelt: () => true,
+      })).toBe('darwin');
+      const literalDirDenyPolicy = join(root, 'literal-dir-deny.sb');
+      const codexSkillsPath = join(home, '.codex/skills');
+      writeFileSync(
+        literalDirDenyPolicy,
+        preparedCodex.policyText.replace(`(subpath ${JSON.stringify(codexSkillsPath)})`, `(literal ${JSON.stringify(codexSkillsPath)})`),
+        { mode: 0o400 },
+      );
+      chmodSync(literalDirDenyPolicy, 0o400);
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: literalDirDenyPolicy, HOME: home, TMPDIR: root }, {
+        platform: 'darwin',
+        repoRoot: repo,
+        host: 'codex',
         probeDarwinSeatbelt: () => true,
       })).toBeNull();
 
