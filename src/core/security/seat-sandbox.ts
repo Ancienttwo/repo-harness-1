@@ -916,47 +916,146 @@ function isVerifiedLinuxPseudoMount(
   return false;
 }
 
+interface ParsedMountEntry {
+  readonly id: number;
+  readonly parentId: number;
+  readonly mountPoint: string;
+  readonly root: string;
+  readonly readOnly: boolean;
+  readonly fsType: string;
+}
+
+function parseMountId(raw: string): number | null {
+  if (!/^\d+$/u.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+/**
+ * Parse `/proc/self/mountinfo` and resolve the exact set of VFS-visible mounts
+ * using the `(mountId, parentId)` mount tree:
+ * - Fails closed (`null`) on malformed lines, non-canonical mount points,
+ *   ambiguous/missing `ro`/`rw` mount flags, duplicate mount IDs, ambiguous
+ *   sibling overmounts sharing `(parentId, mountPoint)`, missing/multiple roots,
+ *   or disconnected cycles.
+ * - Follows same-path overmount chains (`M -> S -> ... -> top`) and excludes
+ *   children attached to shadowed lower mounts.
+ * - Excludes sibling mounts attached to a parent mount at a path strictly below
+ *   another sibling mount on the same parent (hidden by ancestor-path overmount).
+ */
+function resolveVisibleLinuxMounts(mountInfoText: string): ReadonlyMap<string, ParsedMountEntry> | null {
+  const entries: ParsedMountEntry[] = [];
+  const byId = new Map<number, ParsedMountEntry>();
+  for (const rawLine of mountInfoText.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const sepIdx = line.indexOf(' - ');
+    if (sepIdx < 0) return null;
+    const left = line.slice(0, sepIdx).split(' ');
+    const right = line.slice(sepIdx + 3).split(' ');
+    if (left.length < 6 || right.length < 1) return null;
+    const id = parseMountId(left[0]!);
+    const parentId = parseMountId(left[1]!);
+    if (id === null || parentId === null || byId.has(id)) return null;
+    const root = unescapeProcMountField(left[3]!);
+    const rawMountPoint = unescapeProcMountField(left[4]!);
+    const mountPoint = rawMountPoint.length > 1 ? rawMountPoint.replace(/\/+$/u, '') : rawMountPoint;
+    if (!isCanonicalPosixPath(mountPoint)) return null;
+    const mountOpts = left[5]!.split(',');
+    const hasRo = mountOpts.includes('ro');
+    const hasRw = mountOpts.includes('rw');
+    if (hasRo === hasRw) return null;
+    const fsType = unescapeProcMountField(right[0]!);
+    const entry: ParsedMountEntry = { id, parentId, mountPoint, root, readOnly: hasRo, fsType };
+    entries.push(entry);
+    byId.set(id, entry);
+  }
+
+  const roots = entries.filter(entry => entry.parentId === entry.id || !byId.has(entry.parentId));
+  if (roots.length !== 1) return null;
+  const rootEntry = roots[0]!;
+  if (rootEntry.mountPoint !== '/') return null;
+
+  const childrenByParent = new Map<number, ParsedMountEntry[]>();
+  const seenParentMountPoints = new Set<string>();
+  for (const entry of entries) {
+    if (entry === rootEntry) continue;
+    const parent = byId.get(entry.parentId);
+    if (parent === undefined || !mountCoversPath(entry.mountPoint, parent.mountPoint)) return null;
+    const key = `${entry.parentId}\0${entry.mountPoint}`;
+    if (seenParentMountPoints.has(key)) return null;
+    seenParentMountPoints.add(key);
+    const list = childrenByParent.get(entry.parentId);
+    if (list !== undefined) list.push(entry);
+    else childrenByParent.set(entry.parentId, [entry]);
+  }
+
+  let reachableCount = 0;
+  const reachStack: ParsedMountEntry[] = [rootEntry];
+  while (reachStack.length > 0) {
+    const current = reachStack.pop()!;
+    reachableCount += 1;
+    const children = childrenByParent.get(current.id);
+    if (children !== undefined) {
+      for (const child of children) reachStack.push(child);
+    }
+  }
+  if (reachableCount !== entries.length) return null;
+
+  const visibleMounts = new Map<string, ParsedMountEntry>();
+  const worklist: ParsedMountEntry[] = [rootEntry];
+  while (worklist.length > 0) {
+    let top = worklist.pop()!;
+    while (true) {
+      const kids = childrenByParent.get(top.id);
+      const samePath = kids?.find(child => child.mountPoint === top.mountPoint);
+      if (samePath === undefined) break;
+      top = samePath;
+    }
+    visibleMounts.set(top.mountPoint, top);
+
+    const directChildren = childrenByParent.get(top.id) ?? [];
+    for (const child of directChildren) {
+      if (child.mountPoint === top.mountPoint) continue;
+      if (directChildren.some(other => other !== child && isStrictlyUnder(child.mountPoint, other.mountPoint))) {
+        continue;
+      }
+      worklist.push(child);
+    }
+  }
+
+  return visibleMounts;
+}
+
 /**
  * Verify from `/proc/self/mountinfo` text that Linux `bwrap` isolation is
- * active for `scope`:
- * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is a read-only
+ * active for `scope` using `(mountId, parentId)` VFS visibility resolution:
+ * 1. The mount graph is unambiguous and acyclic, excluding mounts hidden by
+ *    same-path or ancestor-path overmounts.
+ * 2. Visible `/` is read-only (`ro`) and visible `scope.homeDir` is a read-only
  *    (`ro`) root `tmpfs` overlay (`root === '/'`), preventing writes through
  *    `$HOME` even if an existing host `tmpfs` volume were bound there.
- * 2. Every topmost writable (`!ro`) mount is either a verified `/dev` or `/proc`
- *    pseudo-mount, or is within `scope.allowedWritableDirs` /
+ * 3. Every visible writable (`!ro`) mount is either a verified non-`tmpfs`
+ *    `/dev` or `/proc` pseudo-mount, or is within `scope.allowedWritableDirs` /
  *    `scope.allowedWritableFiles` and NOT equal to or beneath any protected or
  *    required read-only path.
- * 3. Every path in `scope.requiredReadOnlyDirs` and `scope.requiredReadOnlyFiles`
- *    is covered by a read-only deepest mount.
+ * 4. Every path in `scope.requiredReadOnlyDirs` and `scope.requiredReadOnlyFiles`
+ *    is covered by a read-only deepest visible mount.
  */
 export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSandboxAuthorizedScope): boolean {
   const normalized = normalizeAuthorizedScope(scope);
   if (normalized === null) return false;
 
-  const mounts = new Map<string, { readonly root: string; readonly readOnly: boolean; readonly fsType: string }>();
-  for (const rawLine of mountInfoText.split('\n')) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    const sepIdx = line.indexOf(' - ');
-    if (sepIdx < 0) return false;
-    const left = line.slice(0, sepIdx).split(' ');
-    const right = line.slice(sepIdx + 3).split(' ');
-    if (left.length < 6 || right.length < 1) return false;
-    const mountRoot = unescapeProcMountField(left[3]!);
-    const rawMountPoint = unescapeProcMountField(left[4]!);
-    const mountPoint = rawMountPoint.length > 1 ? rawMountPoint.replace(/\/+$/u, '') : rawMountPoint;
-    const readOnly = left[5]!.split(',').includes('ro');
-    const fsType = unescapeProcMountField(right[0]!);
-    mounts.set(mountPoint, { root: mountRoot, readOnly, fsType });
-  }
+  const visibleMounts = resolveVisibleLinuxMounts(mountInfoText);
+  if (visibleMounts === null) return false;
 
-  const rootMount = mounts.get('/');
-  const homeMount = mounts.get(normalized.homeDir);
+  const rootMount = visibleMounts.get('/');
+  const homeMount = visibleMounts.get(normalized.homeDir);
   if (!rootMount?.readOnly || !homeMount?.readOnly || homeMount.fsType !== 'tmpfs' || homeMount.root !== '/') {
     return false;
   }
 
-  for (const [mountPoint, entry] of mounts) {
+  for (const [mountPoint, entry] of visibleMounts) {
     if (entry.readOnly) continue;
     if (isVerifiedLinuxPseudoMount(mountPoint, entry)) continue;
     if (isProtectedTarget(mountPoint, normalized)) return false;
@@ -967,7 +1066,7 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
   for (const roPath of [...normalized.requiredReadOnlyDirs, ...normalized.requiredReadOnlyFiles]) {
     let bestMountPoint: string | null = null;
     let bestReadOnly = false;
-    for (const [mountPoint, entry] of mounts) {
+    for (const [mountPoint, entry] of visibleMounts) {
       if (!mountCoversPath(roPath, mountPoint)) continue;
       if (bestMountPoint === null || mountPoint.length > bestMountPoint.length) {
         bestMountPoint = mountPoint;

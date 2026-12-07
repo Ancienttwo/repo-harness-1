@@ -1096,7 +1096,8 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         expect(denied.stderr).toContain('[UserFileGuard]');
       }
 
-      // Writable submount beneath a read-only protected host directory (~/.codex/skills/my-skill) fails closed.
+      // Writable submount beneath a read-only protected host directory (~/.codex/skills/my-skill),
+      // or an overmounted writable parent hiding an earlier ro submount, fails closed.
       const codexDir = join(home, '.codex');
       const codexSkills = join(codexDir, 'skills');
       const codexSkillChild = join(codexSkills, 'my-skill');
@@ -1107,13 +1108,20 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         `48 47 8:1 ${codexSkills} ${codexSkills} ro,relatime - ext4 /dev/sda1 rw`,
         `49 48 8:1 ${codexSkillChild} ${codexSkillChild} rw,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');
-      const codexDenied = runBashMutationGuard(
-        { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env },
-        'linux',
-        { readLinuxMountInfo: () => codexBadSubmount },
-      );
-      expect(codexDenied.exitCode).toBe(2);
-      expect(codexDenied.stderr).toContain('[UserFileGuard]');
+      const codexHiddenRoMount = [
+        validMountInfo,
+        `47 44 8:1 ${codexSkills} ${codexSkills} ro,relatime - ext4 /dev/sda1 rw`,
+        `48 44 8:1 ${codexDir} ${codexDir} rw,relatime - ext4 /dev/sda1 rw`,
+      ].join('\n');
+      for (const badCodexMount of [codexBadSubmount, codexHiddenRoMount]) {
+        const codexDenied = runBashMutationGuard(
+          { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env },
+          'linux',
+          { readLinuxMountInfo: () => badCodexMount },
+        );
+        expect(codexDenied.exitCode).toBe(2);
+        expect(codexDenied.stderr).toContain('[UserFileGuard]');
+      }
 
       // Custom config-dir env override (CODEX_HOME=/data) cannot authorize an external writable /data mount.
       const envOverrideDenied = runBashMutationGuard(

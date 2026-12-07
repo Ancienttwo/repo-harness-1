@@ -1101,6 +1101,12 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     const piMountWithRo = `${piMountMissingRo}\n46 45 8:1 /home/dev/.pi/agent/settings.json /home/dev/.pi/agent/settings.json ro,relatime - ext4 /dev/sda1 rw`;
     expect(isLinuxSeatSandboxMountInfo(piMountWithRo, piScope)).toBe(true);
 
+    const codexScope: SeatSandboxAuthorizedScope = {
+      homeDir: '/home/dev',
+      allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.codex'],
+      protectedWritePaths: ['/home/dev/.codex/skills'],
+      requiredReadOnlyDirs: ['/home/dev/.codex/skills'],
+    };
     const codexSubmountUnderProtected = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
       '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
@@ -1108,12 +1114,65 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       '46 45 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw',
       '47 46 8:1 /home/dev/.codex/skills/my-skill /home/dev/.codex/skills/my-skill rw,relatime - ext4 /dev/sda1 rw',
     ].join('\n');
-    expect(isLinuxSeatSandboxMountInfo(codexSubmountUnderProtected, {
-      homeDir: '/home/dev',
-      allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.codex'],
-      protectedWritePaths: ['/home/dev/.codex/skills'],
-      requiredReadOnlyDirs: ['/home/dev/.codex/skills'],
-    })).toBe(false);
+    expect(isLinuxSeatSandboxMountInfo(codexSubmountUnderProtected, codexScope)).toBe(false);
+
+    // Overmounting writable .codex over a sibling ro .codex/skills hides the ro mount and must fail closed;
+    // re-binding ro .codex/skills as a child of the writable .codex mount (real bwrap order) remains valid.
+    const codexHiddenRoByAncestor = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '45 44 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw',
+      '46 44 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(codexHiddenRoByAncestor, codexScope)).toBe(false);
+    const codexHiddenRoThenRebound = `${codexHiddenRoByAncestor}\n47 46 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw`;
+    expect(isLinuxSeatSandboxMountInfo(codexHiddenRoThenRebound, codexScope)).toBe(true);
+
+    // Same-path overmount on .codex hides ro submounts attached to the lower .codex mount.
+    const codexHiddenRoBySamePathOvermount = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '45 44 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
+      '46 45 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw',
+      '47 45 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(codexHiddenRoBySamePathOvermount, codexScope)).toBe(false);
+
+    // An ancestor mount on /home hides the $HOME tmpfs mount attached to /.
+    const homeHiddenByAncestor = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '45 29 8:1 /home /home ro,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(homeHiddenByAncestor, linuxScope)).toBe(false);
+
+    // Ambiguous duplicate (parentId, mountPoint), duplicate mountId, and disconnected cycles fail closed;
+    // a self-parented root mount (pivot_root) succeeds without looping.
+    const ambiguousSiblingOvermount = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '45 44 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
+      '46 44 8:1 /home/dev/.codex /home/dev/.codex ro,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(ambiguousSiblingOvermount, codexScope)).toBe(false);
+    const duplicateMountId = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '44 29 0:43 / /tmp rw,nosuid - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(duplicateMountId, linuxScope)).toBe(false);
+    const disconnectedCycle = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+      '90 91 8:1 /tmp /tmp ro,relatime - ext4 /dev/sda1 rw',
+      '91 90 8:1 /tmp /tmp ro,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(disconnectedCycle, linuxScope)).toBe(false);
+    const selfParentedRoot = [
+      '29 29 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(selfParentedRoot, linuxScope)).toBe(true);
 
     const rwRootMountInfo = [
       '29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
