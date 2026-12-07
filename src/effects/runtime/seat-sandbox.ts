@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync,
+  chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { NOTIFY_SECRET_KEYS } from '../../core/decision/notify-secret-keys';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { piAgentDir } from '../pi-agent-dir';
 import {
+  SEAT_SANDBOX_ENV,
+  SEAT_SANDBOX_POLICY_ENV,
+  SEAT_SANDBOX_SBPL_HEADER,
+  SEAT_SANDBOX_SCRUB_ENV_KEYS,
   SeatSandboxError,
   buildBwrapArgv,
   buildLandlockRuleset,
@@ -21,8 +25,12 @@ import {
 export {
   LANDLOCK_FS_ACCESS_FLAGS,
   SEAT_SANDBOX_EDIT_SCOPES,
+  SEAT_SANDBOX_ENV,
   SEAT_SANDBOX_HOSTS,
+  SEAT_SANDBOX_POLICY_ENV,
   SEAT_SANDBOX_PROTOCOL,
+  SEAT_SANDBOX_SBPL_HEADER,
+  SEAT_SANDBOX_SCRUB_ENV_KEYS,
   SeatSandboxError,
   buildBwrapArgv,
   buildLandlockRuleset,
@@ -39,9 +47,8 @@ export {
 } from '../../core/security/seat-sandbox';
 
 const DEFAULT_SANDBOX_EXEC = '/usr/bin/sandbox-exec';
-const SANDBOX_SCRUB_KEYS: readonly string[] = [...NOTIFY_SECRET_KEYS, 'OSC7577_TOKEN'];
-const SANDBOX_SCRUB_KEY_SET: ReadonlySet<string> = new Set(SANDBOX_SCRUB_KEYS);
-const SANDBOX_SCRUB_KEY_UPPER_SET: ReadonlySet<string> = new Set(SANDBOX_SCRUB_KEYS.map(key => key.toUpperCase()));
+const SANDBOX_SCRUB_KEY_SET: ReadonlySet<string> = new Set(SEAT_SANDBOX_SCRUB_ENV_KEYS);
+const SANDBOX_SCRUB_KEY_UPPER_SET: ReadonlySet<string> = new Set(SEAT_SANDBOX_SCRUB_ENV_KEYS.map(key => key.toUpperCase()));
 
 const DEFAULT_LINUX_MAX_SCAN_ENTRIES = 100_000;
 const ENV_CREDENTIAL_PATTERN = /^\.env(?:$|[._-]|rc$)/iu;
@@ -57,13 +64,17 @@ export interface ResolveSeatSandboxInput {
   readonly repoRoot?: string | null;
   readonly managedWorktreeRoot?: string | null;
   readonly extraWritableDirs?: readonly string[];
+  readonly extraProtectedWriteDirs?: readonly string[];
+  readonly extraReadOnlyPaths?: readonly string[];
+  readonly runtimeSocketPaths?: readonly string[];
+  readonly repoHarnessHomeDir?: string | null;
+  readonly hostConfigDir?: string | null;
   readonly platform?: string;
   /** Maximum entries to inspect during Linux credential discovery before failing closed (defaults to 100,000). */
   readonly maxScanEntries?: number;
 }
 
-export interface PrepareSeatSandboxLaunchInput extends ResolveSeatSandboxInput {
-  readonly commandArgv: readonly string[];
+export interface PrepareSeatSandboxWrapperInput extends ResolveSeatSandboxInput {
   /** Directory where macOS Seatbelt `.sb` policy files are written (required on `darwin`). */
   readonly policyDir?: string;
   /** Optional explicit `.sb` filename inside `policyDir` (defaults to content-addressed `seat-<host>-<scope>-<sha256>.sb`). */
@@ -71,7 +82,32 @@ export interface PrepareSeatSandboxLaunchInput extends ResolveSeatSandboxInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly sandboxExecBin?: string;
   readonly bwrapBin?: string;
+  /** When true, validates and computes deterministic paths/argv without writing policy files or creating Linux state dirs. */
+  readonly dryRun?: boolean;
 }
+
+export interface PrepareSeatSandboxLaunchInput extends PrepareSeatSandboxWrapperInput {
+  readonly commandArgv: readonly string[];
+}
+
+export type PreparedSeatSandboxWrapper =
+  | {
+    readonly platform: 'darwin';
+    readonly profile: SeatSandboxProfileV1;
+    readonly policyPath: string;
+    readonly policyText: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly sandboxEnv: readonly string[];
+    readonly wrapArgv: (commandArgv: readonly string[]) => readonly string[];
+  }
+  | {
+    readonly platform: 'linux';
+    readonly profile: SeatSandboxProfileV1;
+    readonly landlock: SeatLandlockRulesetV1;
+    readonly env: NodeJS.ProcessEnv;
+    readonly sandboxEnv: readonly string[];
+    readonly wrapArgv: (commandArgv: readonly string[]) => readonly string[];
+  };
 
 export type PreparedSeatSandboxLaunch =
   | {
@@ -132,6 +168,9 @@ export function resolveCanonicalSandboxPath(
     const stat = lstatSync(normalized);
     if (rejectSymlink && stat.isSymbolicLink()) {
       throw new SeatSandboxError('seat_sandbox_symlink_rejected', `${label} cannot be a symbolic link: ${normalized}`);
+    }
+    if (stat.isSocket()) {
+      return join(realpathSync(dirname(normalized)), basename(normalized));
     }
     return realpathSync(normalized);
   } catch (error) {
@@ -316,6 +355,7 @@ function ensureDirectoryChain(anchor: string, targetDir: string): void {
 
 export function prepareLinuxWritablePaths(profile: SeatSandboxProfileV1): void {
   for (const dir of profile.requiredWritableDirs) {
+    if (!profile.sharedHostTmp && dir === profile.systemTmpDir) continue;
     const existing = lstatSync(dir, { throwIfNoEntry: false });
     if (existing !== undefined) {
       if (existing.isSymbolicLink() || !existing.isDirectory()) {
@@ -337,7 +377,17 @@ export function prepareLinuxWritablePaths(profile: SeatSandboxProfileV1): void {
   }
 
   for (const dir of profile.hostWritableDirs) {
-    ensureDirectoryChain(profile.homeDir, dir);
+    if (isPathInside(dir, profile.homeDir)) {
+      ensureDirectoryChain(profile.homeDir, dir);
+    } else if (isPathInside(dir, profile.tmpDir)) {
+      ensureDirectoryChain(profile.tmpDir, dir);
+    } else {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const stat = lstatSync(dir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new SeatSandboxError('seat_sandbox_symlink_rejected', `Permitted host state path is not a regular directory: ${dir}`);
+      }
+    }
   }
 
   for (const file of profile.writableLiteralFiles) {
@@ -363,6 +413,452 @@ export function prepareLinuxWritablePaths(profile: SeatSandboxProfileV1): void {
       }
     }
   }
+
+  for (const sock of profile.runtimeSocketPaths) {
+    const existing = lstatSync(sock, { throwIfNoEntry: false });
+    if (existing !== undefined && (existing.isSymbolicLink() || !existing.isSocket())) {
+      throw new SeatSandboxError('seat_sandbox_symlink_rejected', `Runtime socket path is not a UNIX domain socket: ${sock}`);
+    }
+  }
+}
+
+const REPO_HARNESS_RUNTIME_WRITABLE_SUBDIRS: readonly string[] = [
+  'board',
+  'quota',
+  'seats',
+  'lifecycle',
+  'review-publish',
+  'process-groups',
+  'host-test-queue',
+  'transactions',
+  'operator',
+  'gates',
+];
+
+const LINUX_HOME_RO_FORBIDDEN_TOP: ReadonlySet<string> = new Set([
+  '.ssh',
+  'Library',
+  '.claude',
+  '.codex',
+  '.pi',
+  '.gemini',
+  '.repo-harness',
+]);
+
+/**
+ * Existing optional third-party/cache directories under `homeDir` that a host may write to if already installed
+ * (never created if absent; symlinks ignored).
+ */
+export function discoverOptionalHostWritableDirs(
+  host: SeatSandboxHost,
+  homeDir: string,
+  platform: string = process.platform,
+): readonly string[] {
+  const candidates: string[] = [];
+  if (host === 'claude' && platform === 'darwin') candidates.push(join(homeDir, 'Library/Caches/claude-cli-nodejs'));
+  if (host === 'pi') candidates.push(join(homeDir, '.pi-lens'));
+  if (host === 'antigravity') candidates.push(join(homeDir, '.gemini/cache'));
+  const found: string[] = [];
+  for (const candidate of candidates) {
+    const stat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (stat !== undefined && !stat.isSymbolicLink() && stat.isDirectory()) {
+      found.push(realpathSync(candidate));
+    }
+  }
+  return Object.freeze(found);
+}
+
+/**
+ * Specific runtime state subdirectories beneath `repoHarnessHome` that seats may write to.
+ * Excludes `config.json`, `registered-repos.json`, and `herdr/notify.env`.
+ */
+export function repoHarnessSandboxWritableDirs(rhHomeDir: string): readonly string[] {
+  const canonicalHome = resolveCanonicalSandboxPath(rhHomeDir, 'repoHarnessHomeDir', { mustExist: false });
+  return Object.freeze(REPO_HARNESS_RUNTIME_WRITABLE_SUBDIRS.map(sub => join(canonicalHome, sub)));
+}
+
+const LINUX_EXEC_HARD_FORBIDDEN_TOP: ReadonlySet<string> = new Set([
+  '.ssh',
+  'Library',
+  '.repo-harness',
+]);
+
+const LINUX_HOST_DOTDIRS: ReadonlySet<string> = new Set([
+  '.claude',
+  '.codex',
+  '.pi',
+  '.gemini',
+]);
+
+const LINUX_HOST_SAFE_PACKAGE_SUBDIRS: ReadonlySet<string> = new Set([
+  'packages',
+  'local',
+  'versions',
+  'bin',
+]);
+
+const LINUX_CORE_EXECUTABLES: readonly string[] = [
+  'claude',
+  'codex',
+  'pi',
+  'agy',
+  'hc',
+  'herdr-core',
+  'herdr-app',
+  'rh',
+  'repo-harness',
+  'bun',
+  'node',
+  'npm',
+  'npx',
+  'gh',
+  'git',
+];
+
+function safeHomeExecutableMountRoot(targetPath: string, canonicalHome: string): string | null {
+  if (!isPathInside(targetPath, canonicalHome) || targetPath === canonicalHome) return null;
+  if (isCredentialFileName(basename(targetPath))) return null;
+  const parts = relative(canonicalHome, targetPath).split(sep).filter(Boolean);
+  if (parts.length === 0) return null;
+  const top = parts[0]!;
+  if (LINUX_EXEC_HARD_FORBIDDEN_TOP.has(top)) return null;
+
+  if (LINUX_HOST_DOTDIRS.has(top)) {
+    if (parts.length >= 3 && LINUX_HOST_SAFE_PACKAGE_SUBDIRS.has(parts[1]!)) {
+      return join(canonicalHome, top, parts[1]!);
+    }
+    const stat = lstatSync(targetPath, { throwIfNoEntry: false });
+    return stat !== undefined && !stat.isSymbolicLink() && stat.isFile() ? targetPath : null;
+  }
+
+  if (top === '.local') {
+    if (parts[1] === 'share') {
+      return parts.length >= 4 ? join(canonicalHome, '.local', 'share', parts[2]!) : null;
+    }
+    return parts.length >= 3 ? join(canonicalHome, '.local', parts[1]!) : null;
+  }
+
+  if (top === '.config' || top === '.cache') {
+    return parts.length >= 3 ? dirname(targetPath) : null;
+  }
+
+  const nmIdx = parts.indexOf('node_modules');
+  if (nmIdx > 0) {
+    return join(canonicalHome, ...parts.slice(0, nmIdx + 1));
+  }
+  if (parts.length >= 2) {
+    return dirname(targetPath);
+  }
+  const stat = lstatSync(targetPath, { throwIfNoEntry: false });
+  return stat !== undefined && !stat.isSymbolicLink() && stat.isFile() ? targetPath : null;
+}
+
+function collectExecutableHomeMounts(
+  binPath: string,
+  canonicalHome: string,
+  found: Set<string>,
+): void {
+  let finalReal: string;
+  try {
+    finalReal = realpathSync(binPath);
+  } catch {
+    return;
+  }
+  const finalStat = lstatSync(finalReal, { throwIfNoEntry: false });
+  if (finalStat === undefined || !finalStat.isFile() || isCredentialFileName(basename(finalReal))) return;
+
+  const candidates = new Set<string>([finalReal]);
+  let cursor = resolve(binPath);
+  for (let hop = 0; hop < 16; hop += 1) {
+    candidates.add(cursor);
+    const stat = lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat === undefined || !stat.isSymbolicLink()) break;
+    let linkTarget: string;
+    try {
+      linkTarget = readlinkSync(cursor);
+    } catch {
+      break;
+    }
+    cursor = resolve(dirname(cursor), linkTarget);
+  }
+
+  for (const candidate of candidates) {
+    const mountRoot = safeHomeExecutableMountRoot(candidate, canonicalHome);
+    if (mountRoot === null) continue;
+    const mountStat = lstatSync(mountRoot, { throwIfNoEntry: false });
+    if (mountStat === undefined || mountStat.isSymbolicLink() || (!mountStat.isDirectory() && !mountStat.isFile())) continue;
+    const canonicalMount = realpathSync(mountRoot);
+    if (!isPathInside(canonicalMount, canonicalHome) || canonicalMount === canonicalHome) continue;
+    const relParts = relative(canonicalHome, canonicalMount).split(sep).filter(Boolean);
+    if (relParts.length === 0 || LINUX_EXEC_HARD_FORBIDDEN_TOP.has(relParts[0]!)) continue;
+    if (LINUX_HOST_DOTDIRS.has(relParts[0]!) && relParts.length === 1) continue;
+    found.add(canonicalMount);
+  }
+}
+
+/**
+ * Existing non-symlink directories beneath `homeDir` needed read-only on Linux so `$HOME`-installed binaries
+ * (`~/.bun`, `~/.local/bin`, PATH entries under `$HOME`, and symlinked executable targets such as
+ * `~/.local/share/claude` or `~/.codex/packages`) remain executable under `bwrap --tmpfs $HOME`.
+ */
+export function discoverLinuxHomeReadOnlyPaths(
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+  options?: { readonly executables?: readonly string[] },
+): readonly string[] {
+  const canonicalHome = resolveCanonicalSandboxPath(homeDir, 'homeDir');
+  const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+  const candidates = [
+    join(canonicalHome, '.bun'),
+    join(canonicalHome, '.local/bin'),
+    join(canonicalHome, '.local/share/repo-harness-archctx-writer'),
+    ...pathDirs,
+  ];
+  const found = new Set<string>();
+  for (const raw of candidates) {
+    if (!isAbsolute(raw)) continue;
+    const normalized = resolve(raw);
+    if (!isPathInside(normalized, canonicalHome) || normalized === canonicalHome) continue;
+    const rel = relative(canonicalHome, normalized);
+    const top = rel.split(sep)[0] ?? '';
+    if (top.length === 0 || LINUX_HOME_RO_FORBIDDEN_TOP.has(top)) continue;
+    const stat = lstatSync(normalized, { throwIfNoEntry: false });
+    if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    const canonical = realpathSync(normalized);
+    if (isPathInside(canonical, canonicalHome) && canonical !== canonicalHome) {
+      found.add(canonical);
+    }
+  }
+
+  const execInputs = new Set<string>([...LINUX_CORE_EXECUTABLES, ...(options?.executables ?? [])]);
+  for (const execSpec of execInputs) {
+    if (!execSpec || execSpec.includes('\0') || execSpec.includes('\n') || execSpec.includes('\r')) continue;
+    if (isAbsolute(execSpec)) {
+      collectExecutableHomeMounts(execSpec, canonicalHome, found);
+      continue;
+    }
+    if (execSpec.includes('/') || execSpec.includes('\\')) continue;
+    for (const dir of pathDirs) {
+      if (!isAbsolute(dir)) continue;
+      const candidate = join(dir, execSpec);
+      const stat = lstatSync(candidate, { throwIfNoEntry: false });
+      if (stat === undefined) continue;
+      if (stat.isSymbolicLink() || stat.isFile()) {
+        collectExecutableHomeMounts(candidate, canonicalHome, found);
+        break;
+      }
+    }
+  }
+  return Object.freeze([...found].sort());
+}
+
+/**
+ * Resolve an explicitly configured `HC_SOCKET` UNIX domain socket path for literal `--bind`
+ * mounting on Linux so seats keep `hc` connectivity when the socket lives under hidden `$HOME`
+ * or isolated `/tmp` without exposing its parent directory.
+ */
+export function discoverLinuxHerdrSocketPath(homeDir: string, env: NodeJS.ProcessEnv): string | null {
+  const raw = env.HC_SOCKET;
+  if (!raw || !isAbsolute(raw) || raw.includes('\0') || raw.includes('\n') || raw.includes('\r')) return null;
+  const canonicalHome = resolveCanonicalSandboxPath(homeDir, 'homeDir');
+  const isAllowedPath = (candidate: string): boolean => {
+    if (candidate === '/' || candidate === canonicalHome) return false;
+    if (isPathInside(candidate, canonicalHome)) {
+      const top = relative(canonicalHome, candidate).split(sep)[0] ?? '';
+      if (top.length === 0 || LINUX_HOME_RO_FORBIDDEN_TOP.has(top)) return false;
+    }
+    return true;
+  };
+  const normalized = resolve(raw);
+  if (!isAllowedPath(normalized)) return null;
+  const stat = lstatSync(normalized, { throwIfNoEntry: false });
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isSocket()) return null;
+  const canonical = join(realpathSync(dirname(normalized)), basename(normalized));
+  return isAllowedPath(canonical) ? canonical : null;
+}
+
+/**
+ * Resolve the single active GitHub CLI (`gh`) configuration/authentication directory
+ * (`GH_CONFIG_DIR` -> `$XDG_CONFIG_HOME/gh` -> `$HOME/.config/gh`) for read-only Linux
+ * mounting under `bwrap --tmpfs $HOME`, paralleling macOS Owner Decision A1.
+ * Ignores absent, symlinked, root, `$HOME`, or forbidden secret-root paths.
+ */
+export function discoverLinuxGhConfigReadOnlyPath(homeDir: string, env: NodeJS.ProcessEnv): string | null {
+  const canonicalHome = resolveCanonicalSandboxPath(homeDir, 'homeDir');
+  const raw = env.GH_CONFIG_DIR && env.GH_CONFIG_DIR.length > 0
+    ? env.GH_CONFIG_DIR
+    : env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.length > 0
+      ? join(env.XDG_CONFIG_HOME, 'gh')
+      : join(canonicalHome, '.config', 'gh');
+  if (!isAbsolute(raw) || raw.includes('\0') || raw.includes('\n') || raw.includes('\r')) return null;
+  const isAllowedPath = (candidate: string): boolean => {
+    if (candidate === '/' || candidate === canonicalHome) return false;
+    if (isPathInside(candidate, canonicalHome)) {
+      const top = relative(canonicalHome, candidate).split(sep)[0] ?? '';
+      if (top.length === 0 || LINUX_HOME_RO_FORBIDDEN_TOP.has(top)) return false;
+    }
+    return true;
+  };
+  const normalized = resolve(raw);
+  if (!isAllowedPath(normalized)) return null;
+  const stat = lstatSync(normalized, { throwIfNoEntry: false });
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) return null;
+  const canonical = realpathSync(normalized);
+  return isAllowedPath(canonical) ? canonical : null;
+}
+
+const HOST_OWN_DOTDIR: Readonly<Record<SeatSandboxHost, string>> = {
+  claude: '.claude',
+  codex: '.codex',
+  pi: '.pi',
+  antigravity: '.gemini',
+};
+
+/**
+ * Resolve an active host configuration directory override (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+ * or `PI_CODING_AGENT_DIR`) relative to `homeDir`, returning `null` when unset or equal to
+ * the host's default path and failing closed on root, `$HOME`, or forbidden secret roots.
+ */
+export function resolveHostConfigDirOverride(
+  host: SeatSandboxHost,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const canonicalHome = resolveCanonicalSandboxPath(homeDir, 'homeDir');
+  let raw: string | undefined;
+  let defaultDir: string;
+  if (host === 'pi') {
+    if (!env.PI_CODING_AGENT_DIR) return null;
+    try {
+      raw = piAgentDir(canonicalHome, env);
+    } catch (error) {
+      throw new SeatSandboxError('seat_sandbox_invalid_path', (error as Error).message);
+    }
+    defaultDir = join(canonicalHome, '.pi', 'agent');
+  } else if (host === 'codex') {
+    if (!env.CODEX_HOME) return null;
+    raw = env.CODEX_HOME === '~'
+      ? canonicalHome
+      : env.CODEX_HOME.startsWith('~/')
+        ? join(canonicalHome, env.CODEX_HOME.slice(2))
+        : env.CODEX_HOME;
+    defaultDir = join(canonicalHome, '.codex');
+  } else if (host === 'claude') {
+    if (!env.CLAUDE_CONFIG_DIR) return null;
+    raw = env.CLAUDE_CONFIG_DIR;
+    defaultDir = join(canonicalHome, '.claude');
+  } else {
+    return null;
+  }
+
+  if (!isAbsolute(raw) || raw.includes('\0') || raw.includes('\n') || raw.includes('\r')) {
+    throw new SeatSandboxError('seat_sandbox_invalid_path', `${host} config directory override must be an absolute path without control characters.`);
+  }
+  const normalized = resolve(raw);
+  if (normalized === defaultDir) return null;
+  if (normalized === '/' || normalized === canonicalHome) {
+    throw new SeatSandboxError('seat_sandbox_invalid_path', `${host} config directory override cannot be '/' or HOME.`);
+  }
+  if (isPathInside(normalized, canonicalHome)) {
+    const top = relative(canonicalHome, normalized).split(sep)[0] ?? '';
+    if (top.length === 0 || LINUX_EXEC_HARD_FORBIDDEN_TOP.has(top) || (LINUX_HOST_DOTDIRS.has(top) && top !== HOST_OWN_DOTDIR[host])) {
+      throw new SeatSandboxError('seat_sandbox_invalid_path', `${host} config directory override targets forbidden home path: ${normalized}`);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Inspect host shared `/tmp` on Linux when an explicit shared worktree root (`orchestrator`)
+ * binds it writable: scan matching-repo worktrees fail-closed, mask top-level credential files,
+ * and overlay foreign directories (such as `/tmp/other-repo-wt-task`) with `--tmpfs` while
+ * skipping unreadable directories owned by other UIDs (e.g. root-owned `systemd-private-*`).
+ */
+function inspectLinuxSharedTmp(
+  systemTmpDir: string,
+  options: {
+    readonly repoRoot: string | null;
+    readonly mountedPaths: readonly string[];
+  },
+): {
+  readonly scanRoots: readonly string[];
+  readonly maskedFiles: readonly string[];
+  readonly hiddenOverlayDirs: readonly string[];
+} {
+  let entries;
+  try {
+    entries = readdirSync(systemTmpDir, { withFileTypes: true });
+  } catch (error) {
+    throw new SeatSandboxError('seat_sandbox_linux_scan_incomplete', `Failed to scan shared temp root ${systemTmpDir}: ${(error as Error).message}`);
+  }
+
+  const repoWorktreePrefixes: string[] = [];
+  if (options.repoRoot !== null) {
+    const base = basename(options.repoRoot);
+    repoWorktreePrefixes.push(`${base}-wt-`);
+    const wtIdx = base.indexOf('-wt-');
+    if (wtIdx > 0) {
+      repoWorktreePrefixes.push(`${base.slice(0, wtIdx)}-wt-`);
+    }
+  }
+
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const scanRoots: string[] = [];
+  const maskedFiles: string[] = [];
+  const hiddenOverlayDirs: string[] = [];
+
+  for (const entry of entries) {
+    const fullPath = join(systemTmpDir, entry.name);
+    const stat = lstatSync(fullPath, { throwIfNoEntry: false });
+    if (stat === undefined) continue;
+
+    if (stat.isSymbolicLink()) {
+      let target: string;
+      try {
+        target = realpathSync(fullPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw new SeatSandboxError('seat_sandbox_linux_scan_incomplete', `Could not resolve symlink ${fullPath}: ${(error as Error).message}`);
+      }
+      const targetStat = lstatSync(target, { throwIfNoEntry: false });
+      if (targetStat !== undefined && targetStat.isFile() && (isCredentialFileName(entry.name) || isCredentialFileName(basename(target)))) {
+        maskedFiles.push(fullPath);
+      }
+      continue;
+    }
+
+    if (stat.isFile()) {
+      if (isCredentialFileName(entry.name)) {
+        maskedFiles.push(fullPath);
+      }
+      continue;
+    }
+
+    if (!stat.isDirectory()) continue;
+
+    if (options.mountedPaths.some(mounted => mounted === fullPath || isPathInside(mounted, fullPath))) {
+      continue;
+    }
+    if (repoWorktreePrefixes.some(prefix => entry.name.startsWith(prefix))) {
+      scanRoots.push(fullPath);
+      continue;
+    }
+    if (currentUid !== null && stat.uid !== currentUid) {
+      try {
+        readdirSync(fullPath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EACCES' || code === 'EPERM' || code === 'ENOENT') continue;
+      }
+    }
+    hiddenOverlayDirs.push(fullPath);
+  }
+
+  return {
+    scanRoots: Object.freeze(scanRoots.sort()),
+    maskedFiles: Object.freeze(maskedFiles.sort()),
+    hiddenOverlayDirs: Object.freeze(hiddenOverlayDirs.sort()),
+  };
 }
 
 /** Canonicalize host paths and construct the validated `SeatSandboxProfileV1`. */
@@ -379,15 +875,67 @@ export function resolveSeatSandboxProfile(input: ResolveSeatSandboxInput): SeatS
   const extraWritableDirs = (input.extraWritableDirs ?? []).map((dir, index) =>
     resolveCanonicalSandboxPath(dir, `extraWritableDirs[${index}]`, { mustExist: false }),
   );
+  const extraProtectedWriteDirs = (input.extraProtectedWriteDirs ?? []).map((dir, index) =>
+    resolveCanonicalSandboxPath(dir, `extraProtectedWriteDirs[${index}]`, { mustExist: false }),
+  );
+  const extraReadOnlyPaths = (input.extraReadOnlyPaths ?? []).map((dir, index) =>
+    resolveCanonicalSandboxPath(dir, `extraReadOnlyPaths[${index}]`, { mustExist: false }),
+  );
+  const runtimeSocketPaths = (input.runtimeSocketPaths ?? []).map((sock, index) =>
+    resolveCanonicalSandboxPath(sock, `runtimeSocketPaths[${index}]`, { mustExist: true, rejectSymlink: true }),
+  );
+  const repoHarnessHomeDir = input.repoHarnessHomeDir == null
+    ? null
+    : resolveCanonicalSandboxPath(input.repoHarnessHomeDir, 'repoHarnessHomeDir', { mustExist: false });
+  const hostConfigDir = input.hostConfigDir == null
+    ? null
+    : resolveCanonicalSandboxPath(input.hostConfigDir, 'hostConfigDir', { mustExist: false, rejectSymlink: true });
+  const resolvedRhHome = repoHarnessHomeDir ?? join(homeDir, '.repo-harness');
 
+  let systemTmpDir = '/tmp';
   let discoveredSshPublicKeys: readonly string[] = [];
   let discoveredMaskedFiles: readonly string[] = [];
+  let hiddenOverlayDirs: readonly string[] = [];
   if (platform === 'linux') {
     discoveredSshPublicKeys = discoverSshPublicKeys(join(homeDir, '.ssh'));
-    const scanRoots = input.editScope === 'workspace'
+    try {
+      systemTmpDir = realpathSync('/tmp');
+    } catch {
+      systemTmpDir = '/tmp';
+    }
+    const sharedHostTmp = managedWorktreeRoot === systemTmpDir || extraWritableDirs.includes(systemTmpDir);
+    const isUnscannableRoot = (dir: string): boolean =>
+      dir === tmpDir || dir === '/tmp' || dir === systemTmpDir || basename(dir) === '.git';
+    const rawScanRoots = input.editScope === 'workspace'
       ? [repoRoot, managedWorktreeRoot, ...extraWritableDirs].filter((dir): dir is string => dir !== null)
-      : [...extraWritableDirs];
-    discoveredMaskedFiles = discoverLinuxMaskedCredentialFiles(scanRoots, { maxEntries: input.maxScanEntries });
+      : [repoRoot, ...extraWritableDirs].filter((dir): dir is string => dir !== null);
+    const scanRoots = [...new Set(rawScanRoots.filter(dir => !isUnscannableRoot(dir)))];
+    let sharedTmpMaskedFiles: readonly string[] = [];
+    if (sharedHostTmp) {
+      const mountedPaths = [
+        homeDir,
+        repoRoot,
+        hostConfigDir,
+        tmpDir !== systemTmpDir ? tmpDir : null,
+        ...extraWritableDirs.filter(dir => dir !== systemTmpDir),
+        ...extraReadOnlyPaths,
+      ].filter((dir): dir is string => dir !== null);
+      const sharedTmp = inspectLinuxSharedTmp(systemTmpDir, { repoRoot, mountedPaths });
+      for (const dir of sharedTmp.scanRoots) {
+        if (!scanRoots.includes(dir)) scanRoots.push(dir);
+      }
+      sharedTmpMaskedFiles = sharedTmp.maskedFiles;
+      hiddenOverlayDirs = sharedTmp.hiddenOverlayDirs;
+    }
+    const scanned = [
+      ...discoverLinuxMaskedCredentialFiles(scanRoots, { maxEntries: input.maxScanEntries }),
+      ...sharedTmpMaskedFiles,
+    ];
+    const notifyEnv = join(resolvedRhHome, 'herdr/notify.env');
+    if (lstatSync(notifyEnv, { throwIfNoEntry: false }) !== undefined && !scanned.includes(notifyEnv)) {
+      scanned.push(notifyEnv);
+    }
+    discoveredMaskedFiles = Object.freeze([...new Set(scanned)].sort());
   }
 
   return buildSeatSandboxProfile({
@@ -395,9 +943,16 @@ export function resolveSeatSandboxProfile(input: ResolveSeatSandboxInput): SeatS
     editScope: input.editScope,
     homeDir,
     tmpDir,
+    systemTmpDir,
     repoRoot,
     managedWorktreeRoot,
     extraWritableDirs,
+    extraProtectedWriteDirs,
+    extraReadOnlyPaths,
+    runtimeSocketPaths,
+    repoHarnessHomeDir: resolvedRhHome,
+    hostConfigDir,
+    hiddenOverlayDirs,
     discoveredSshPublicKeys,
     discoveredMaskedFiles,
   });
@@ -478,22 +1033,26 @@ function writeImmutablePolicyFile(policyDir: string, fileName: string, content: 
   return target;
 }
 
+function assertValidCommandArgv(commandArgv: readonly string[]): void {
+  if (commandArgv.length === 0 || commandArgv.some(arg => typeof arg !== 'string' || arg.includes('\0')) || commandArgv[0]!.length === 0) {
+    throw new SeatSandboxError('seat_sandbox_invalid_argv', 'commandArgv must contain a non-empty executable and no NUL bytes.');
+  }
+}
+
 /**
- * Prepare a fail-closed OS sandbox launch for one seat command.
+ * Prepare a fail-closed OS sandbox wrapper (policy + env markers + argv wrapper) for one seat launch.
  *
- * Fails closed with `seat_sandbox_unsupported_platform` on Windows and any
- * non-macOS/Linux platform so the hook stays the active guard there.
+ * Fails closed with `seat_sandbox_unsupported_platform` on Windows and any non-macOS/Linux platform
+ * so the hook stays the active guard there. When `dryRun` is true, validates inputs and computes
+ * deterministic paths/argv without writing policy files or creating Linux state directories.
  */
-export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): PreparedSeatSandboxLaunch {
+export function prepareSeatSandboxWrapper(input: PrepareSeatSandboxWrapperInput): PreparedSeatSandboxWrapper {
   const platform = input.platform ?? process.platform;
   if (!isSeatSandboxSupportedPlatform(platform)) {
     throw new SeatSandboxError(
       'seat_sandbox_unsupported_platform',
       `OS seat sandbox requires darwin (Seatbelt) or linux (bwrap/Landlock); ${platform} keeps the hook guard.`,
     );
-  }
-  if (input.commandArgv.length === 0 || input.commandArgv.some(arg => typeof arg !== 'string' || arg.includes('\0')) || input.commandArgv[0]!.length === 0) {
-    throw new SeatSandboxError('seat_sandbox_invalid_argv', 'commandArgv must contain a non-empty executable and no NUL bytes.');
   }
 
   const profile = resolveSeatSandboxProfile({ ...input, platform });
@@ -504,24 +1063,69 @@ export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): 
     const digest = createHash('sha256').update(policyText).digest('hex').slice(0, 16);
     const policyDir = input.policyDir ?? join(profile.tmpDir, 'repo-harness-sandbox-policies');
     const policyFileName = input.policyFileName ?? `seat-${profile.host}-${profile.editScope}-${digest}.sb`;
-    const policyPath = writeImmutablePolicyFile(policyDir, policyFileName, policyText);
+    if (!/^[A-Za-z0-9._-]+\.sb$/u.test(policyFileName)) {
+      throw new SeatSandboxError('seat_sandbox_invalid_path', `policyFileName must match /^[A-Za-z0-9._-]+\\.sb$/: ${policyFileName}`);
+    }
+    const policyPath = input.dryRun === true
+      ? join(resolveCanonicalSandboxPath(policyDir, 'policyDir', { mustExist: false, rejectSymlink: true }), policyFileName)
+      : writeImmutablePolicyFile(policyDir, policyFileName, policyText);
     const sandboxExec = input.sandboxExecBin ?? DEFAULT_SANDBOX_EXEC;
     return {
       platform: 'darwin',
       profile,
       policyPath,
       policyText,
-      argv: Object.freeze([sandboxExec, '-f', policyPath, ...input.commandArgv]),
       env,
+      sandboxEnv: Object.freeze([`${SEAT_SANDBOX_ENV}=darwin`, `${SEAT_SANDBOX_POLICY_ENV}=${policyPath}`]),
+      wrapArgv: (commandArgv: readonly string[]) => {
+        assertValidCommandArgv(commandArgv);
+        return Object.freeze([sandboxExec, '-f', policyPath, ...commandArgv]);
+      },
     };
   }
 
-  prepareLinuxWritablePaths(profile);
+  if (input.dryRun !== true) {
+    prepareLinuxWritablePaths(profile);
+  }
+  const landlock = buildLandlockRuleset(profile);
   return {
     platform: 'linux',
     profile,
-    landlock: buildLandlockRuleset(profile),
-    argv: buildBwrapArgv(profile, input.commandArgv, { bwrapBin: input.bwrapBin }),
+    landlock,
     env,
+    sandboxEnv: Object.freeze([`${SEAT_SANDBOX_ENV}=linux`]),
+    wrapArgv: (commandArgv: readonly string[]) => {
+      assertValidCommandArgv(commandArgv);
+      return buildBwrapArgv(profile, commandArgv, { bwrapBin: input.bwrapBin });
+    },
+  };
+}
+
+/**
+ * Prepare a fail-closed OS sandbox launch for one seat command.
+ *
+ * Fails closed with `seat_sandbox_unsupported_platform` on Windows and any
+ * non-macOS/Linux platform so the hook stays the active guard there.
+ */
+export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): PreparedSeatSandboxLaunch {
+  assertValidCommandArgv(input.commandArgv);
+  const wrapper = prepareSeatSandboxWrapper(input);
+  const argv = wrapper.wrapArgv(input.commandArgv);
+  if (wrapper.platform === 'darwin') {
+    return {
+      platform: 'darwin',
+      profile: wrapper.profile,
+      policyPath: wrapper.policyPath,
+      policyText: wrapper.policyText,
+      argv,
+      env: wrapper.env,
+    };
+  }
+  return {
+    platform: 'linux',
+    profile: wrapper.profile,
+    landlock: wrapper.landlock,
+    argv,
+    env: wrapper.env,
   };
 }

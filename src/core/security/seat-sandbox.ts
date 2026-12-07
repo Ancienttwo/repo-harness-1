@@ -8,7 +8,14 @@
  * remains the active guard there.
  */
 
+import { NOTIFY_SECRET_KEYS } from '../decision/notify-secret-keys';
+
 export const SEAT_SANDBOX_PROTOCOL = 1 as const;
+export const SEAT_SANDBOX_ENV = 'REPO_HARNESS_SEAT_SANDBOX' as const;
+export const SEAT_SANDBOX_POLICY_ENV = 'REPO_HARNESS_SEAT_SANDBOX_POLICY' as const;
+export const SEAT_SANDBOX_SBPL_HEADER = '; repo-harness-seat-sandbox-v1' as const;
+/** Secret env vars always scrubbed from seat environments and launch `env -u` prefixes. */
+export const SEAT_SANDBOX_SCRUB_ENV_KEYS: readonly string[] = Object.freeze([...NOTIFY_SECRET_KEYS, 'OSC7577_TOKEN']);
 
 export const SEAT_SANDBOX_HOSTS = ['claude', 'codex', 'pi', 'antigravity'] as const;
 export type SeatSandboxHost = (typeof SEAT_SANDBOX_HOSTS)[number];
@@ -42,12 +49,26 @@ export interface SeatSandboxProfileInput {
   readonly homeDir: string;
   /** Canonical absolute POSIX temp root (e.g. resolved TMPDIR). */
   readonly tmpDir: string;
-  /** Required when `editScope === 'workspace'`; omitted from writable roots otherwise. */
+  /** Required when `editScope === 'workspace'`; on non-workspace scopes, mounted read-only on Linux and write-denied even under a writable ancestor. */
   readonly repoRoot?: string | null;
   /** Optional canonical managed worktree root writable when `editScope === 'workspace'`. */
   readonly managedWorktreeRoot?: string | null;
   /** Optional verified extra writable directories (e.g. hc socket dir or handoff dir). */
   readonly extraWritableDirs?: readonly string[];
+  /** Optional canonical directories always write-denied even if below a writable ancestor (e.g. read-only seat git common dir). */
+  readonly extraProtectedWriteDirs?: readonly string[];
+  /** Optional canonical read-only paths mounted on Linux (`--ro-bind-try`) so `$HOME`-installed toolchains stay executable under `--tmpfs $HOME`. */
+  readonly extraReadOnlyPaths?: readonly string[];
+  /** Optional canonical repo-harness home directory (defaults to `<homeDir>/.repo-harness`); used to deny `<rhHome>/herdr/notify.env`. */
+  readonly repoHarnessHomeDir?: string | null;
+  /** Optional canonical active host config directory override (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`). */
+  readonly hostConfigDir?: string | null;
+  /** Optional canonical OS shared temp root (defaults to `'/tmp'`); isolated with `--tmpfs` on Linux unless explicitly shared. */
+  readonly systemTmpDir?: string | null;
+  /** Existing foreign directories overlaid with `--tmpfs` on Linux when host `systemTmpDir` is shared. */
+  readonly hiddenOverlayDirs?: readonly string[];
+  /** Existing UNIX domain sockets (e.g. `HC_SOCKET`) bound literally without exposing their parent directory. */
+  readonly runtimeSocketPaths?: readonly string[];
   /** Existing non-template credential files discovered for Linux `bwrap --ro-bind /dev/null` masks. */
   readonly discoveredMaskedFiles?: readonly string[];
   /** Existing `~/.ssh/id_*.pub` files discovered for Linux `bwrap` re-bind inside `--tmpfs ~/.ssh`. */
@@ -60,6 +81,8 @@ export interface SeatSandboxProfileV1 {
   readonly editScope: SeatSandboxEditScope;
   readonly homeDir: string;
   readonly tmpDir: string;
+  readonly systemTmpDir: string;
+  readonly sharedHostTmp: boolean;
   readonly repoRoot: string | null;
   readonly managedWorktreeRoot: string | null;
   /** Required workspace/temp/extra writable roots. */
@@ -70,8 +93,12 @@ export interface SeatSandboxProfileV1 {
   readonly writableDirs: readonly string[];
   /** Specific writable host state files outside writable directories (prepared and validated on Linux before binding). */
   readonly writableLiteralFiles: readonly string[];
+  /** Existing UNIX domain sockets (e.g. `HC_SOCKET`) bound literally without exposing their parent directory. */
+  readonly runtimeSocketPaths: readonly string[];
   /** Read-only config files/directories inside `homeDir` that the active host needs mounted on Linux. */
   readonly hostReadOnlyPaths: readonly string[];
+  /** Extra canonical read-only paths (e.g. `$HOME/.bun`, `$HOME/.local/bin`) mounted on Linux. */
+  readonly extraReadOnlyPaths: readonly string[];
   /** Config/hook/skill directories always write-denied even if below a writable ancestor. */
   readonly protectedWriteDirs: readonly string[];
   /** Config/auth files always write-denied even if below a writable ancestor. */
@@ -80,14 +107,24 @@ export interface SeatSandboxProfileV1 {
   readonly allowedAuthFiles: readonly string[];
   /** The other 3 hosts' runtime auth files denied for `file-read-data`. */
   readonly deniedAuthFiles: readonly string[];
-  /** Keychain directories/files denied on macOS. */
+  /** Repo-harness notify secret env files denied for `file-read-data` / masked on Linux. */
+  readonly deniedNotifyEnvFiles: readonly string[];
+  /** Keychain directories/files denied on macOS (empty for user Keychains per A1; System.keychain stays denied). */
   readonly deniedKeychainDirs: readonly string[];
   readonly deniedKeychainFiles: readonly string[];
   /** Existing credential files masked with `/dev/null` under Linux `bwrap`. */
   readonly maskedReadFiles: readonly string[];
+  /** Foreign directories overlaid with `--tmpfs` under Linux `bwrap` when host `systemTmpDir` is shared. */
+  readonly hiddenOverlayDirs: readonly string[];
   readonly sshDir: string;
   readonly sshPublicKeys: readonly string[];
-  readonly denySecurityExec: true;
+  /**
+   * Owner Decision A1 (#4049): macOS `claude` and `gh` CLI authenticate via `/usr/bin/security`
+   * reading `~/Library/Keychains/login.keychain-db`. Seatbelt keeps Keychain writes and
+   * `/Library/Keychains/System.keychain` denied while allowing read-only user Keychain + `/usr/bin/security`;
+   * direct `security` Bash invocations remain blocked by `PreToolUse.bash`.
+   */
+  readonly allowMacOsKeychainRead: true;
 }
 
 export const LANDLOCK_FS_ACCESS_FLAGS = [
@@ -149,6 +186,9 @@ const HOST_WRITABLE_DIRS_RELATIVE: Readonly<Record<SeatSandboxHost, readonly str
     '.claude/statsig',
     '.claude/shell-snapshots',
     '.claude/session-env',
+    '.claude/sessions',
+    '.claude/plugins/cache',
+    '.claude/plugins/store',
     '.claude/ide',
     '.claude/cache',
   ],
@@ -163,13 +203,19 @@ const HOST_WRITABLE_DIRS_RELATIVE: Readonly<Record<SeatSandboxHost, readonly str
     '.codex/thread-writer-locks',
     '.codex/log',
   ],
+  // Pi writes trust.json/settings.json lockfiles directly under ~/.pi/agent; settings.json, models.json,
+  // and auth.json remain write-protected below.
   pi: [
+    '.pi/agent',
     '.pi/agent/sessions',
     '.pi/agent/cache',
     '.pi/agent/logs',
   ],
+  // Antigravity writes conversation SQLite DBs, summaries, presence locks, and MCP schema caches directly
+  // under ~/.gemini/antigravity-cli; antigravity-oauth-token and ~/.gemini/config remain write-protected below.
   antigravity: [
     '.gemini/antigravity/brain',
+    '.gemini/antigravity-cli',
     '.gemini/antigravity-cli/brain',
     '.gemini/antigravity-ide/brain',
     '.gemini/antigravity/code_tracker',
@@ -188,19 +234,30 @@ const HOST_WRITABLE_FILES_RELATIVE: Readonly<Record<SeatSandboxHost, readonly st
 const HOST_READONLY_PATHS_RELATIVE: Readonly<Record<SeatSandboxHost, readonly string[]>> = {
   claude: [
     '.gitconfig',
+    '.claude/CLAUDE.md',
     '.claude/settings.json',
     '.claude/settings.local.json',
+    '.claude/agents',
     '.claude/hooks',
+    '.claude/rules',
     '.claude/skills',
+    '.claude/plugins/installed_plugins.json',
+    '.claude/plugins/known_marketplaces.json',
   ],
   codex: [
     '.gitconfig',
+    '.codex/AGENTS.md',
     '.codex/config.toml',
+    '.codex/hooks.json',
+    '.codex/agents',
+    '.codex/packages',
     '.codex/skills',
     '.agents/skills',
   ],
   pi: [
     '.gitconfig',
+    '.pi/packages',
+    '.pi/agent/extensions',
     '.pi/agent/settings.json',
     '.pi/agent/models.json',
   ],
@@ -213,16 +270,26 @@ const HOST_READONLY_PATHS_RELATIVE: Readonly<Record<SeatSandboxHost, readonly st
 
 const PROTECTED_WRITE_DIRS_RELATIVE: readonly string[] = [
   '.gemini/config',
+  '.claude/agents',
   '.claude/hooks',
+  '.claude/rules',
   '.claude/skills',
+  '.codex/agents',
+  '.codex/packages',
   '.codex/skills',
+  '.pi/packages',
+  '.pi/agent/extensions',
   '.agents/skills',
 ];
 
 const PROTECTED_WRITE_FILES_RELATIVE: readonly string[] = [
+  '.claude/CLAUDE.md',
   '.claude/settings.json',
   '.claude/settings.local.json',
+  '.claude/plugins/installed_plugins.json',
+  '.codex/AGENTS.md',
   '.codex/config.toml',
+  '.codex/hooks.json',
   '.pi/agent/settings.json',
   '.pi/agent/models.json',
   '.pi/agent/auth.json',
@@ -294,6 +361,31 @@ export function buildSeatSandboxProfile(input: SeatSandboxProfileInput): SeatSan
   const extraWritableDirs = (input.extraWritableDirs ?? []).map((dir, index) =>
     assertCanonicalPosixPath(dir, `extraWritableDirs[${index}]`, { forbidRoot: true }),
   );
+  const extraProtectedWriteDirs = (input.extraProtectedWriteDirs ?? []).map((dir, index) =>
+    assertCanonicalPosixPath(dir, `extraProtectedWriteDirs[${index}]`, { forbidRoot: true }),
+  );
+  const extraReadOnlyPaths = dedupe((input.extraReadOnlyPaths ?? []).map((dir, index) =>
+    assertCanonicalPosixPath(dir, `extraReadOnlyPaths[${index}]`, { forbidRoot: true }),
+  ));
+  const repoHarnessHomeDir = input.repoHarnessHomeDir == null
+    ? joinHome(homeDir, '.repo-harness')
+    : assertCanonicalPosixPath(input.repoHarnessHomeDir, 'repoHarnessHomeDir', { forbidRoot: true });
+  const hostConfigDir = input.hostConfigDir == null
+    ? null
+    : assertCanonicalPosixPath(input.hostConfigDir, 'hostConfigDir', { forbidRoot: true });
+  if (hostConfigDir !== null && hostConfigDir === homeDir) {
+    throw new SeatSandboxError('seat_sandbox_invalid_path', 'hostConfigDir cannot be equal to homeDir.');
+  }
+  const systemTmpDir = input.systemTmpDir == null
+    ? '/tmp'
+    : assertCanonicalPosixPath(input.systemTmpDir, 'systemTmpDir', { forbidRoot: true });
+  const hiddenOverlayDirs = dedupe((input.hiddenOverlayDirs ?? []).map((dir, index) =>
+    assertCanonicalPosixPath(dir, `hiddenOverlayDirs[${index}]`, { forbidRoot: true }),
+  ));
+  const runtimeSocketPaths = dedupe((input.runtimeSocketPaths ?? []).map((sock, index) =>
+    assertCanonicalPosixPath(sock, `runtimeSocketPaths[${index}]`, { forbidRoot: true }),
+  ));
+  const sharedHostTmp = managedWorktreeRoot === systemTmpDir || extraWritableDirs.includes(systemTmpDir);
   const discoveredMaskedFiles = (input.discoveredMaskedFiles ?? []).map((file, index) =>
     assertCanonicalPosixPath(file, `discoveredMaskedFiles[${index}]`, { forbidRoot: true }),
   );
@@ -311,16 +403,82 @@ export function buildSeatSandboxProfile(input: SeatSandboxProfileInput): SeatSan
   }
   requiredWritable.push(...extraWritableDirs);
 
-  const hostWritableDirs = dedupe(HOST_WRITABLE_DIRS_RELATIVE[input.host].map(rel => joinHome(homeDir, rel)));
+  const repoHarnessReadOnlyFiles = [
+    joinHome(homeDir, '.repo-harness/config.json'),
+    `${repoHarnessHomeDir}/config.json`,
+    `${repoHarnessHomeDir}/registered-repos.json`,
+  ];
+  const repoHarnessReadOnlyDirs = [`${repoHarnessHomeDir}/bots`];
+
+  const overrideHostWritableDirs: string[] = [];
+  const overrideHostReadOnlyPaths: string[] = [];
+  const overrideProtectedWriteDirs: string[] = [];
+  const overrideProtectedWriteFiles: string[] = [];
+  let activeAuthFiles: readonly string[] = HOST_AUTH_RELATIVE[input.host].map(rel => joinHome(homeDir, rel));
+
+  if (hostConfigDir !== null && input.host === 'claude') {
+    activeAuthFiles = [`${hostConfigDir}/.credentials.json`];
+    overrideHostWritableDirs.push(
+      'projects', 'plans', 'todos', 'debug', 'statsig', 'shell-snapshots',
+      'session-env', 'sessions', 'plugins/cache', 'plugins/store', 'ide', 'cache',
+    );
+    overrideHostReadOnlyPaths.push(
+      'CLAUDE.md', 'settings.json', 'settings.local.json', 'agents', 'hooks', 'rules', 'skills',
+      'plugins/installed_plugins.json', 'plugins/known_marketplaces.json',
+    );
+    overrideProtectedWriteDirs.push('agents', 'hooks', 'rules', 'skills');
+    overrideProtectedWriteFiles.push('CLAUDE.md', 'settings.json', 'settings.local.json', 'plugins/installed_plugins.json', '.credentials.json');
+  } else if (hostConfigDir !== null && input.host === 'codex') {
+    activeAuthFiles = [`${hostConfigDir}/auth.json`];
+    overrideHostWritableDirs.push('', 'memories', 'sessions', 'tmp', '.tmp', 'thread-writer-locks', 'log');
+    overrideHostReadOnlyPaths.push('AGENTS.md', 'config.toml', 'hooks.json', 'agents', 'packages', 'skills');
+    overrideProtectedWriteDirs.push('agents', 'packages', 'skills');
+    overrideProtectedWriteFiles.push('AGENTS.md', 'config.toml', 'hooks.json', 'auth.json');
+  } else if (hostConfigDir !== null && input.host === 'pi') {
+    activeAuthFiles = [`${hostConfigDir}/auth.json`];
+    overrideHostWritableDirs.push('', 'sessions', 'cache', 'logs');
+    overrideHostReadOnlyPaths.push('extensions', 'settings.json', 'models.json');
+    overrideProtectedWriteDirs.push('extensions');
+    overrideProtectedWriteFiles.push('settings.json', 'models.json', 'auth.json');
+  }
+
+  const joinConfigDir = (rel: string): string => (rel === '' ? hostConfigDir! : `${hostConfigDir!}/${rel}`);
+  const useOverrideConfig = hostConfigDir !== null && input.host !== 'antigravity';
+  const hostWritableDirs = dedupe(
+    useOverrideConfig
+      ? overrideHostWritableDirs.map(joinConfigDir)
+      : HOST_WRITABLE_DIRS_RELATIVE[input.host].map(rel => joinHome(homeDir, rel)),
+  );
   const writableLiteralFiles = dedupe(HOST_WRITABLE_FILES_RELATIVE[input.host].map(rel => joinHome(homeDir, rel)));
-  const hostReadOnlyPaths = dedupe(HOST_READONLY_PATHS_RELATIVE[input.host].map(rel => joinHome(homeDir, rel)));
+  const baseReadOnlyForOverride = input.host === 'codex'
+    ? [joinHome(homeDir, '.gitconfig'), joinHome(homeDir, '.agents/skills')]
+    : input.host === 'pi'
+      ? [joinHome(homeDir, '.gitconfig'), joinHome(homeDir, '.pi/packages')]
+      : [joinHome(homeDir, '.gitconfig')];
+  const hostReadOnlyPaths = dedupe([
+    ...(useOverrideConfig
+      ? [...baseReadOnlyForOverride, ...overrideHostReadOnlyPaths.map(joinConfigDir)]
+      : HOST_READONLY_PATHS_RELATIVE[input.host].map(rel => joinHome(homeDir, rel))),
+    ...repoHarnessReadOnlyFiles,
+    ...repoHarnessReadOnlyDirs,
+  ]);
   const requiredWritableDirs = dedupe(requiredWritable);
   const writableDirs = dedupe([...requiredWritableDirs, ...hostWritableDirs]);
 
-  const protectedWriteDirs = dedupe(PROTECTED_WRITE_DIRS_RELATIVE.map(rel => joinHome(homeDir, rel)));
-  const protectedWriteFiles = dedupe(PROTECTED_WRITE_FILES_RELATIVE.map(rel => joinHome(homeDir, rel)));
+  const protectedWriteDirs = dedupe([
+    ...PROTECTED_WRITE_DIRS_RELATIVE.map(rel => joinHome(homeDir, rel)),
+    ...(useOverrideConfig ? overrideProtectedWriteDirs.map(joinConfigDir) : []),
+    ...repoHarnessReadOnlyDirs,
+    ...(input.editScope !== 'workspace' && repoRoot !== null ? [repoRoot] : []),
+    ...extraProtectedWriteDirs,
+  ]);
+  const protectedWriteFiles = dedupe([
+    ...PROTECTED_WRITE_FILES_RELATIVE.map(rel => joinHome(homeDir, rel)),
+    ...(useOverrideConfig ? overrideProtectedWriteFiles.map(joinConfigDir) : []),
+    ...repoHarnessReadOnlyFiles,
+  ]);
 
-  const allowedAuthFiles = dedupe(HOST_AUTH_RELATIVE[input.host].map(rel => joinHome(homeDir, rel)));
+  const allowedAuthFiles = dedupe(activeAuthFiles);
   const allowedAuthSet = new Set(allowedAuthFiles);
   const deniedAuthFiles = dedupe(
     SEAT_SANDBOX_HOSTS
@@ -329,6 +487,7 @@ export function buildSeatSandboxProfile(input: SeatSandboxProfileInput): SeatSan
       .filter(path => !allowedAuthSet.has(path)),
   );
 
+  const deniedNotifyEnvFiles = Object.freeze([`${repoHarnessHomeDir}/herdr/notify.env`]);
   const maskedReadFiles = dedupe(discoveredMaskedFiles.filter(path => !allowedAuthSet.has(path)));
   const sshDir = joinHome(homeDir, '.ssh');
   const sshPublicKeys = dedupe(discoveredSshPublicKeys.filter(path => isUnderOrEqual(path, sshDir)));
@@ -339,28 +498,48 @@ export function buildSeatSandboxProfile(input: SeatSandboxProfileInput): SeatSan
     editScope: input.editScope,
     homeDir,
     tmpDir,
+    systemTmpDir,
+    sharedHostTmp,
     repoRoot,
     managedWorktreeRoot,
     requiredWritableDirs,
     hostWritableDirs,
     writableDirs,
     writableLiteralFiles,
+    runtimeSocketPaths,
     hostReadOnlyPaths,
+    extraReadOnlyPaths,
     protectedWriteDirs,
     protectedWriteFiles,
     allowedAuthFiles,
     deniedAuthFiles,
-    deniedKeychainDirs: Object.freeze([joinHome(homeDir, 'Library/Keychains')]),
+    deniedNotifyEnvFiles,
+    deniedKeychainDirs: Object.freeze([]),
     deniedKeychainFiles: Object.freeze(['/Library/Keychains/System.keychain']),
     maskedReadFiles,
+    hiddenOverlayDirs,
     sshDir,
     sshPublicKeys,
-    denySecurityExec: true as const,
+    allowMacOsKeychainRead: true as const,
   });
 }
 
 function sbplString(value: string): string {
   return JSON.stringify(value);
+}
+
+/**
+ * Required writable subdirectories strictly inside a write-protected `repoRoot`
+ * (e.g. `<repoRoot>/.git` for `orchestrator`/`advisor`) that must be re-allowed
+ * after `repoRoot` is overlaid read-only, unless another protected dir covers them.
+ */
+function reallowedProtectedSubdirs(profile: SeatSandboxProfileV1): readonly string[] {
+  if (profile.editScope === 'workspace' || profile.repoRoot === null) return [];
+  const repoRoot = profile.repoRoot;
+  return profile.requiredWritableDirs.filter(
+    dir => isStrictlyUnder(dir, repoRoot)
+      && !profile.protectedWriteDirs.some(other => other !== repoRoot && isUnderOrEqual(dir, other)),
+  );
 }
 
 /**
@@ -382,6 +561,7 @@ export function renderSeatbeltProfile(profile: SeatSandboxProfileV1): string {
     '(regex #"^/dev/ttys[0-9]+$")',
     ...profile.writableDirs.map(dir => `(subpath ${sbplString(dir)})`),
     ...profile.writableLiteralFiles.map(file => `(literal ${sbplString(file)})`),
+    ...profile.runtimeSocketPaths.map(sock => `(literal ${sbplString(sock)})`),
   ];
 
   const denyWritePredicates: string[] = [
@@ -402,6 +582,7 @@ export function renderSeatbeltProfile(profile: SeatSandboxProfileV1): string {
     '(regex #"/[Ss][Ee][Cc][Rr][Ee][Tt][Ss]\\.[Jj][Ss][Oo][Nn]$")',
     '(regex #"/[Tt][Oo][Kk][Ee][Nn]\\.[Jj][Ss][Oo][Nn]$")',
     ...allHostAuthLiterals.map(file => `(literal ${sbplString(file)})`),
+    ...profile.deniedNotifyEnvFiles.map(file => `(literal ${sbplString(file)})`),
     ...profile.deniedKeychainDirs.map(dir => `(subpath ${sbplString(dir)})`),
     ...profile.deniedKeychainFiles.map(file => `(literal ${sbplString(file)})`),
   ];
@@ -414,15 +595,19 @@ export function renderSeatbeltProfile(profile: SeatSandboxProfileV1): string {
     ...profile.allowedAuthFiles.map(file => `(literal ${sbplString(file)})`),
   ];
 
+  const reallowedWritableDirs = reallowedProtectedSubdirs(profile);
   const lines = [
+    SEAT_SANDBOX_SBPL_HEADER,
     '(version 1)',
     '(allow default)',
     '(deny file-write*)',
     `(allow file-write*\n  ${allowWritePredicates.join('\n  ')})`,
     `(deny file-write*\n  ${denyWritePredicates.join('\n  ')})`,
+    ...(reallowedWritableDirs.length > 0
+      ? [`(allow file-write*\n  ${reallowedWritableDirs.map(dir => `(subpath ${sbplString(dir)})`).join('\n  ')})`]
+      : []),
     `(deny file-read-data\n  ${denyReadDataPredicates.join('\n  ')})`,
     `(allow file-read-data\n  ${allowReadDataPredicates.join('\n  ')})`,
-    '(deny process-exec (literal "/usr/bin/security"))',
     '',
   ];
   return lines.join('\n');
@@ -462,15 +647,29 @@ export function buildBwrapArgv(
     '--dev', '/dev',
     '--proc', '/proc',
     '--die-with-parent',
-    // Hide the entire host HOME by construction; only explicit allowlisted entries are re-bound below.
-    '--tmpfs', profile.homeDir,
   ];
+  const isolateSystemTmp = !profile.sharedHostTmp;
+  const homeInsideSystemTmp = isUnderOrEqual(profile.homeDir, profile.systemTmpDir);
+  if (isolateSystemTmp && homeInsideSystemTmp) {
+    args.push('--tmpfs', profile.systemTmpDir);
+  }
+  // Hide the entire host HOME by construction; only explicit allowlisted entries are re-bound below.
+  args.push('--tmpfs', profile.homeDir);
+  if (isolateSystemTmp && !homeInsideSystemTmp) {
+    args.push('--tmpfs', profile.systemTmpDir);
+  }
 
   for (const authFile of profile.allowedAuthFiles) {
     args.push('--ro-bind-try', authFile, authFile);
   }
   for (const roPath of profile.hostReadOnlyPaths) {
     args.push('--ro-bind-try', roPath, roPath);
+  }
+  for (const roPath of profile.extraReadOnlyPaths) {
+    args.push('--ro-bind-try', roPath, roPath);
+  }
+  if (profile.editScope !== 'workspace' && profile.repoRoot !== null && !profile.extraReadOnlyPaths.includes(profile.repoRoot)) {
+    args.push('--ro-bind-try', profile.repoRoot, profile.repoRoot);
   }
 
   args.push('--tmpfs', profile.sshDir);
@@ -479,8 +678,12 @@ export function buildBwrapArgv(
   }
 
   // Collapse redundant nested writable dirs (e.g. ~/.codex/sessions when ~/.codex is already bound).
-  const topWritableDirs = profile.writableDirs.filter(
-    dir => !profile.writableDirs.some(other => other !== dir && isStrictlyUnder(dir, other)),
+  // When systemTmpDir is isolated via --tmpfs, skip binding host systemTmpDir so only explicitly allowed subpaths are mounted.
+  const bindableWritableDirs = isolateSystemTmp
+    ? profile.writableDirs.filter(dir => dir !== profile.systemTmpDir)
+    : profile.writableDirs;
+  const topWritableDirs = bindableWritableDirs.filter(
+    dir => !bindableWritableDirs.some(other => other !== dir && isStrictlyUnder(dir, other)),
   );
   for (const dir of topWritableDirs) {
     args.push('--bind', dir, dir);
@@ -491,10 +694,15 @@ export function buildBwrapArgv(
     }
   }
 
-  // Re-bind protected config/auth paths inside writable roots as read-only (e.g. ~/.codex/config.toml).
+  // Re-bind protected config/auth/repo paths inside writable roots as read-only (e.g. ~/.codex/config.toml or read-only repo under /tmp).
   for (const dir of profile.protectedWriteDirs) {
     if (topWritableDirs.some(writable => isUnderOrEqual(dir, writable))) {
       args.push('--ro-bind-try', dir, dir);
+    }
+  }
+  if (profile.repoRoot !== null && topWritableDirs.some(writable => isUnderOrEqual(profile.repoRoot!, writable))) {
+    for (const dir of reallowedProtectedSubdirs(profile)) {
+      args.push('--bind', dir, dir);
     }
   }
   for (const file of profile.protectedWriteFiles) {
@@ -503,9 +711,25 @@ export function buildBwrapArgv(
     }
   }
 
+  for (const hiddenDir of profile.hiddenOverlayDirs) {
+    args.push('--tmpfs', hiddenDir);
+  }
+  for (const sock of profile.runtimeSocketPaths) {
+    const coveredByWritable = topWritableDirs.some(dir => isUnderOrEqual(sock, dir));
+    const shadowedByHidden = profile.hiddenOverlayDirs.some(dir => isUnderOrEqual(sock, dir));
+    if (!coveredByWritable || shadowedByHidden) {
+      args.push('--bind', sock, sock);
+    }
+  }
+
   for (const deniedAuth of profile.deniedAuthFiles) {
     if (topWritableDirs.some(writable => isUnderOrEqual(deniedAuth, writable))) {
       args.push('--ro-bind-try', '/dev/null', deniedAuth);
+    }
+  }
+  for (const notifyEnv of profile.deniedNotifyEnvFiles) {
+    if (topWritableDirs.some(writable => isUnderOrEqual(notifyEnv, writable))) {
+      args.push('--ro-bind-try', '/dev/null', notifyEnv);
     }
   }
   for (const maskedFile of profile.maskedReadFiles) {
@@ -531,11 +755,20 @@ export function buildLandlockRuleset(profile: SeatSandboxProfileV1): SeatLandloc
       ...LINUX_SYSTEM_READONLY_ROOTS,
       ...profile.allowedAuthFiles,
       ...profile.hostReadOnlyPaths,
+      ...profile.extraReadOnlyPaths,
+      ...(profile.editScope !== 'workspace' && profile.repoRoot !== null ? [profile.repoRoot] : []),
       ...profile.sshPublicKeys,
     ]),
-    readWritePaths: dedupe([...profile.writableDirs, ...profile.writableLiteralFiles]),
+    readWritePaths: dedupe([...profile.writableDirs, ...profile.writableLiteralFiles, ...profile.runtimeSocketPaths]),
     protectedWritePaths: dedupe([...profile.protectedWriteDirs, ...profile.protectedWriteFiles]),
-    deniedReadPaths: dedupe([profile.homeDir, profile.sshDir, ...profile.deniedAuthFiles, ...profile.maskedReadFiles]),
+    deniedReadPaths: dedupe([
+      profile.homeDir,
+      profile.sshDir,
+      ...profile.hiddenOverlayDirs,
+      ...profile.deniedAuthFiles,
+      ...profile.deniedNotifyEnvFiles,
+      ...profile.maskedReadFiles,
+    ]),
     allowedAuthPaths: profile.allowedAuthFiles,
   });
 }

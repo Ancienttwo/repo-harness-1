@@ -3,17 +3,29 @@ import { spawnSync } from 'node:child_process';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   LANDLOCK_FS_ACCESS_FLAGS,
+  SEAT_SANDBOX_ENV,
+  SEAT_SANDBOX_POLICY_ENV,
+  SEAT_SANDBOX_SBPL_HEADER,
   SeatSandboxError,
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  discoverLinuxGhConfigReadOnlyPath,
+  discoverLinuxHerdrSocketPath,
+  discoverLinuxHomeReadOnlyPaths,
+  discoverOptionalHostWritableDirs,
   isSeatSandboxSupportedPlatform,
+  prepareLinuxWritablePaths,
   prepareSeatSandboxLaunch,
+  prepareSeatSandboxWrapper,
   renderSeatbeltProfile,
+  repoHarnessSandboxWritableDirs,
+  resolveHostConfigDirOverride,
   resolveSeatSandboxProfile,
   scrubSandboxEnv,
   type SeatSandboxErrorCode,
@@ -81,6 +93,7 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
       tmpDir: '/tmp/seat-tmp',
       repoRoot: '/work/repo',
       managedWorktreeRoot: '/tmp/managed-wt',
+      extraReadOnlyPaths: ['/home/dev/.bun', '/home/dev/.local/bin'],
       discoveredMaskedFiles: ['/work/repo/.env', '/home/dev/.codex/auth.json'],
       discoveredSshPublicKeys: ['/home/dev/.ssh/id_ed25519.pub', '/outside/id_rsa.pub'],
     });
@@ -91,14 +104,32 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
       '/home/dev/.pi/agent/auth.json',
       '/home/dev/.gemini/antigravity-cli/antigravity-oauth-token',
     ]);
+    expect(profile.deniedNotifyEnvFiles).toEqual(['/home/dev/.repo-harness/herdr/notify.env']);
+    expect(profile.hostReadOnlyPaths).toEqual(expect.arrayContaining([
+      '/home/dev/.repo-harness/config.json',
+      '/home/dev/.repo-harness/registered-repos.json',
+      '/home/dev/.repo-harness/bots',
+    ]));
+    expect(profile.hostReadOnlyPaths).not.toContain('/home/dev/.repo-harness/herdr/notify.env');
+    expect(profile.protectedWriteFiles).toEqual(expect.arrayContaining([
+      '/home/dev/.repo-harness/config.json',
+      '/home/dev/.repo-harness/registered-repos.json',
+    ]));
+    expect(profile.protectedWriteDirs).toContain('/home/dev/.repo-harness/bots');
+    expect(profile.deniedKeychainDirs).toEqual([]);
+    expect(profile.deniedKeychainFiles).toEqual(['/Library/Keychains/System.keychain']);
+    expect(profile.allowMacOsKeychainRead).toBe(true);
+    expect(profile.extraReadOnlyPaths).toEqual(['/home/dev/.bun', '/home/dev/.local/bin']);
     expect(profile.maskedReadFiles).toEqual(['/work/repo/.env']);
     expect(profile.sshPublicKeys).toEqual(['/home/dev/.ssh/id_ed25519.pub']);
 
     const sbpl = renderSeatbeltProfile(profile);
-    expect(sbpl).toContain('(version 1)');
+    expect(sbpl.startsWith(`${SEAT_SANDBOX_SBPL_HEADER}\n(version 1)\n`)).toBe(true);
     expect(sbpl).toContain('(subpath "/work/repo")');
     expect(sbpl).toContain('(literal "/home/dev/.codex/auth.json")');
-    expect(sbpl).toContain('(deny process-exec (literal "/usr/bin/security"))');
+    expect(sbpl).toContain('(literal "/home/dev/.repo-harness/herdr/notify.env")');
+    expect(sbpl).toContain('(literal "/Library/Keychains/System.keychain")');
+    expect(sbpl).not.toContain('(deny process-exec (literal "/usr/bin/security"))');
     expect(sbpl).not.toContain('com.apple.SecurityServer');
 
     const bwrap = buildBwrapArgv(profile, ['/usr/bin/codex', '--full-auto']);
@@ -107,7 +138,14 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     ]);
     expect(bwrap).not.toContain('--bind-try');
     expect(bwrap).toContain('--bind');
+    expect(bwrap).toContain('/home/dev/.bun');
+    expect(bwrap).toContain('/home/dev/.local/bin');
     expect(bwrap).toContain('/home/dev/.codex');
+    expect(bwrap).toContain('/home/dev/.repo-harness/config.json');
+    expect(bwrap).toContain('/home/dev/.repo-harness/registered-repos.json');
+    expect(bwrap.indexOf('/home/dev/.repo-harness/config.json')).toBeGreaterThan(bwrap.indexOf('--tmpfs'));
+    expect(bwrap[bwrap.indexOf('/home/dev/.repo-harness/config.json') - 1]).toBe('--ro-bind-try');
+    expect(bwrap[bwrap.indexOf('/home/dev/.repo-harness/registered-repos.json') - 1]).toBe('--ro-bind-try');
     expect(bwrap).toContain('/work/repo/.env');
     expect(bwrap.slice(-3)).toEqual(['--', '/usr/bin/codex', '--full-auto']);
 
@@ -116,9 +154,58 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     expect(landlock.handledAccessFs).toEqual(LANDLOCK_FS_ACCESS_FLAGS);
     expect(landlock.readOnlyPaths).not.toContain('/');
     expect(landlock.readOnlyPaths).toContain('/home/dev/.codex/auth.json');
+    expect(landlock.readOnlyPaths).toContain('/home/dev/.bun');
+    expect(landlock.readOnlyPaths).toContain('/home/dev/.repo-harness/config.json');
+    expect(landlock.readOnlyPaths).toContain('/home/dev/.repo-harness/registered-repos.json');
+    expect(landlock.readOnlyPaths).toContain('/home/dev/.repo-harness/bots');
+    expect(landlock.protectedWritePaths).toContain('/home/dev/.repo-harness/config.json');
+    expect(landlock.protectedWritePaths).toContain('/home/dev/.repo-harness/registered-repos.json');
     expect(landlock.readWritePaths).toContain('/work/repo');
     expect(landlock.deniedReadPaths).toContain('/home/dev');
+    expect(landlock.deniedReadPaths).toContain('/home/dev/.repo-harness/herdr/notify.env');
     expect(landlock.deniedReadPaths).toContain('/work/repo/.env');
+
+    // Custom repoHarnessHomeDir preserves both ~/.repo-harness/config.json and custom registry authority read-only while keeping notify.env denied.
+    const customRhProfile = buildSeatSandboxProfile({
+      host: 'claude',
+      editScope: 'tmp_only',
+      homeDir: '/home/dev',
+      tmpDir: '/tmp/seat-tmp',
+      repoHarnessHomeDir: '/home/dev/.custom-rh',
+    });
+    expect(customRhProfile.hostReadOnlyPaths).toEqual(expect.arrayContaining([
+      '/home/dev/.repo-harness/config.json',
+      '/home/dev/.custom-rh/config.json',
+      '/home/dev/.custom-rh/registered-repos.json',
+      '/home/dev/.custom-rh/bots',
+    ]));
+    expect(customRhProfile.deniedNotifyEnvFiles).toEqual(['/home/dev/.custom-rh/herdr/notify.env']);
+
+    // Host runtime state directories include live-verified macOS/Linux runtime dirs while keeping fleet/hooks/auth/config read-only and write-protected.
+    const claudeProfile = buildSeatSandboxProfile({ host: 'claude', editScope: 'tmp_only', homeDir: '/home/dev', tmpDir: '/tmp/seat-tmp' });
+    expect(claudeProfile.hostWritableDirs).toContain('/home/dev/.claude/sessions');
+    expect(claudeProfile.hostWritableDirs).toContain('/home/dev/.claude/plugins/cache');
+    expect(claudeProfile.hostWritableDirs).toContain('/home/dev/.claude/plugins/store');
+    expect(claudeProfile.hostReadOnlyPaths).toEqual(expect.arrayContaining([
+      '/home/dev/.claude/agents',
+      '/home/dev/.claude/CLAUDE.md',
+      '/home/dev/.claude/rules',
+      '/home/dev/.claude/plugins/installed_plugins.json',
+    ]));
+    expect(claudeProfile.protectedWriteDirs).toEqual(expect.arrayContaining(['/home/dev/.claude/agents', '/home/dev/.claude/rules']));
+    expect(claudeProfile.protectedWriteFiles).toEqual(expect.arrayContaining(['/home/dev/.claude/CLAUDE.md', '/home/dev/.claude/plugins/installed_plugins.json']));
+    expect(profile.hostReadOnlyPaths).toEqual(expect.arrayContaining(['/home/dev/.codex/agents', '/home/dev/.codex/hooks.json', '/home/dev/.codex/AGENTS.md']));
+    expect(profile.protectedWriteDirs).toContain('/home/dev/.codex/agents');
+    expect(profile.protectedWriteFiles).toEqual(expect.arrayContaining(['/home/dev/.codex/hooks.json', '/home/dev/.codex/AGENTS.md']));
+    const piProfile = buildSeatSandboxProfile({ host: 'pi', editScope: 'tmp_only', homeDir: '/home/dev', tmpDir: '/tmp/seat-tmp' });
+    expect(piProfile.hostWritableDirs).toContain('/home/dev/.pi/agent');
+    expect(piProfile.hostReadOnlyPaths).toEqual(expect.arrayContaining(['/home/dev/.pi/packages', '/home/dev/.pi/agent/extensions']));
+    expect(piProfile.protectedWriteDirs).toEqual(expect.arrayContaining(['/home/dev/.pi/packages', '/home/dev/.pi/agent/extensions']));
+    expect(piProfile.protectedWriteFiles).toContain('/home/dev/.pi/agent/settings.json');
+    const agyProfile = buildSeatSandboxProfile({ host: 'antigravity', editScope: 'tmp_only', homeDir: '/home/dev', tmpDir: '/tmp/seat-tmp' });
+    expect(agyProfile.hostWritableDirs).toContain('/home/dev/.gemini/antigravity-cli');
+    expect(agyProfile.protectedWriteFiles).toContain('/home/dev/.gemini/antigravity-cli/antigravity-oauth-token');
+    expect(agyProfile.protectedWriteDirs).toContain('/home/dev/.gemini/config');
   });
 
   test('editScope controls writable roots and scrubSandboxEnv removes secret env vars without mutating input', () => {
@@ -140,6 +227,83 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
       extraWritableDirs: ['/tmp/seat-tmp/handoff'],
     });
     expect(noneScope.requiredWritableDirs).toEqual(['/tmp/seat-tmp/handoff']);
+
+    // Read-only seats isolate host /tmp via --tmpfs /tmp on Linux (never binding host /tmp) while Seatbelt denies repoRoot and extraProtectedWriteDirs.
+    const roUnderTmp = buildSeatSandboxProfile({
+      host: 'codex',
+      editScope: 'tmp_only',
+      homeDir: '/home/dev',
+      tmpDir: '/tmp',
+      repoRoot: '/tmp/repo-wt-1',
+      extraReadOnlyPaths: ['/tmp/repo/.git'],
+      extraProtectedWriteDirs: ['/tmp/repo/.git'],
+    });
+    expect(roUnderTmp.sharedHostTmp).toBe(false);
+    expect(roUnderTmp.protectedWriteDirs).toContain('/tmp/repo-wt-1');
+    expect(roUnderTmp.protectedWriteDirs).toContain('/tmp/repo/.git');
+    const roSbpl = renderSeatbeltProfile(roUnderTmp);
+    expect(roSbpl.indexOf('(deny file-write*\n')).toBeGreaterThan(roSbpl.indexOf('(allow file-write*\n'));
+    expect(roSbpl.slice(roSbpl.indexOf('(deny file-write*\n'))).toContain('(subpath "/tmp/repo-wt-1")');
+    expect(roSbpl.slice(roSbpl.indexOf('(deny file-write*\n'))).toContain('(subpath "/tmp/repo/.git")');
+    const roBwrap = buildBwrapArgv(roUnderTmp, ['/usr/bin/codex']);
+    const roTmpfsTmpIdx = roBwrap.indexOf('/tmp');
+    expect(roTmpfsTmpIdx).toBeGreaterThan(0);
+    expect(roBwrap[roTmpfsTmpIdx - 1]).toBe('--tmpfs');
+    expect(roBwrap.some((arg, i) => arg === '--bind' && roBwrap[i + 1] === '/tmp')).toBe(false);
+    expect(roBwrap.indexOf('/tmp/repo-wt-1')).toBeGreaterThan(roTmpfsTmpIdx);
+    expect(roBwrap[roBwrap.indexOf('/tmp/repo-wt-1') - 1]).toBe('--ro-bind-try');
+
+    // When a read-only checkout sits under a bound writable ancestor (e.g. dedicated tmpDir), bwrap re-binds repoRoot read-only after --bind and re-allows <repoRoot>/.git.
+    const orchUnderTmp = buildSeatSandboxProfile({
+      host: 'claude',
+      editScope: 'tmp_only',
+      homeDir: '/home/dev',
+      tmpDir: '/tmp/seat-tmp',
+      repoRoot: '/tmp/seat-tmp/repo-main',
+      extraWritableDirs: ['/tmp/seat-tmp/repo-main/.git'],
+    });
+    const orchSbpl = renderSeatbeltProfile(orchUnderTmp);
+    const orchDenyIdx = orchSbpl.indexOf('(deny file-write*\n');
+    const orchReallowIdx = orchSbpl.indexOf('(allow file-write*\n', orchDenyIdx);
+    expect(orchReallowIdx).toBeGreaterThan(orchDenyIdx);
+    expect(orchSbpl.slice(orchReallowIdx, orchSbpl.indexOf('(deny file-read-data'))).toContain('(subpath "/tmp/seat-tmp/repo-main/.git")');
+    const orchBwrap = buildBwrapArgv(orchUnderTmp, ['/usr/bin/claude']);
+    const orchBindTmpIdx = orchBwrap.indexOf('/tmp/seat-tmp');
+    const orchRoRepoIdx = orchBwrap.lastIndexOf('/tmp/seat-tmp/repo-main');
+    const orchRwGitIdx = orchBwrap.lastIndexOf('/tmp/seat-tmp/repo-main/.git');
+    expect(orchRoRepoIdx).toBeGreaterThan(orchBindTmpIdx);
+    expect(orchBwrap[orchRoRepoIdx - 2]).toBe('--ro-bind-try');
+    expect(orchRwGitIdx).toBeGreaterThan(orchRoRepoIdx);
+    expect(orchBwrap[orchRwGitIdx - 2]).toBe('--bind');
+
+    // Linux read-only checkouts under $HOME are mounted read-only after --tmpfs $HOME and included in Landlock readOnlyPaths.
+    const homeRo = buildSeatSandboxProfile({
+      host: 'codex',
+      editScope: 'tmp_only',
+      homeDir: '/home/dev',
+      tmpDir: '/tmp/seat-tmp',
+      repoRoot: '/home/dev/projects/repo',
+      extraReadOnlyPaths: ['/home/dev/projects/repo/.git'],
+      extraProtectedWriteDirs: ['/home/dev/projects/repo/.git'],
+      discoveredMaskedFiles: ['/home/dev/projects/repo/.env'],
+    });
+    const homeRoBwrap = buildBwrapArgv(homeRo, ['/usr/bin/codex']);
+    const tmpfsHomeIdx = homeRoBwrap.indexOf('--tmpfs');
+    const roHomeRepoIdx = homeRoBwrap.indexOf('/home/dev/projects/repo');
+    const roHomeGitIdx = homeRoBwrap.indexOf('/home/dev/projects/repo/.git');
+    const maskEnvIdx = homeRoBwrap.indexOf('/home/dev/projects/repo/.env');
+    expect(roHomeRepoIdx).toBeGreaterThan(tmpfsHomeIdx);
+    expect(homeRoBwrap[roHomeRepoIdx - 1]).toBe('--ro-bind-try');
+    expect(roHomeGitIdx).toBeGreaterThan(tmpfsHomeIdx);
+    expect(homeRoBwrap[roHomeGitIdx - 1]).toBe('--ro-bind-try');
+    expect(maskEnvIdx).toBeGreaterThan(roHomeRepoIdx);
+    expect(homeRoBwrap[maskEnvIdx - 2]).toBe('--ro-bind');
+    expect(homeRoBwrap[maskEnvIdx - 1]).toBe('/dev/null');
+    const homeRoLandlock = buildLandlockRuleset(homeRo);
+    expect(homeRoLandlock.readOnlyPaths).toContain('/home/dev/projects/repo');
+    expect(homeRoLandlock.readOnlyPaths).toContain('/home/dev/projects/repo/.git');
+    expect(homeRoLandlock.protectedWritePaths).toContain('/home/dev/projects/repo');
+    expect(homeRoLandlock.protectedWritePaths).toContain('/home/dev/projects/repo/.git');
 
     const env = { PATH: '/usr/bin', WEBHOOK_KEY: 'secret', CLOUDFLARE_API_TOKEN: 'cf', OSC7577_TOKEN: 'tok', KEEP: '1' };
     const scrubbed = scrubSandboxEnv(env, 'darwin');
@@ -206,6 +370,72 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
       if (prepared.platform !== 'linux') throw new Error('Expected linux');
       expect(prepared.profile.maskedReadFiles).toEqual([join(repo, '.env'), join(repo, 'a/b/c/d/.env')]);
       expect(prepared.profile.sshPublicKeys).toEqual([join(home, '.ssh/id_ed25519.pub')]);
+
+      // Shared OS /tmp hides foreign worktrees via --tmpfs overlays while scanning matching-repo worktrees and skipping .git.
+      const fakeGitDir = join(root, '.git');
+      mkdirSync(fakeGitDir, { recursive: true });
+      writeFileSync(join(fakeGitDir, '.env'), 'IGNORED_IN_GIT\n');
+      const systemTmp = realpathSync('/tmp');
+      const matchingTmpWt = join(systemTmp, `repo-wt-sandbox-test-${process.pid}-${Date.now()}`);
+      const foreignTmpWt = join(systemTmp, `other-repo-wt-sandbox-test-${process.pid}-${Date.now()}`);
+      mkdirSync(matchingTmpWt, { recursive: true });
+      mkdirSync(foreignTmpWt, { recursive: true });
+      writeFileSync(join(matchingTmpWt, '.env'), 'MATCHING_WT_SECRET=1\n');
+      writeFileSync(join(foreignTmpWt, '.env'), 'FOREIGN_WT_SECRET=1\n');
+      try {
+        const withSharedTmp = resolveSeatSandboxProfile({
+          host: 'claude',
+          editScope: 'workspace',
+          homeDir: home,
+          tmpDir: scratch,
+          repoRoot: repo,
+          managedWorktreeRoot: systemTmp,
+          extraWritableDirs: [fakeGitDir],
+          platform: 'linux',
+        });
+        expect(withSharedTmp.sharedHostTmp).toBe(true);
+        expect(withSharedTmp.maskedReadFiles).toEqual([
+          join(repo, '.env'),
+          join(repo, 'a/b/c/d/.env'),
+          join(matchingTmpWt, '.env'),
+        ].sort());
+        expect(withSharedTmp.hiddenOverlayDirs).toContain(foreignTmpWt);
+        const sharedBwrap = buildBwrapArgv(withSharedTmp, ['/usr/bin/env', 'claude']);
+        const bindSysTmpIdx = sharedBwrap.findIndex((arg, i) => arg === '--bind' && sharedBwrap[i + 1] === systemTmp);
+        const hideForeignIdx = sharedBwrap.findIndex((arg, i) => arg === '--tmpfs' && sharedBwrap[i + 1] === foreignTmpWt);
+        expect(bindSysTmpIdx).toBeGreaterThan(-1);
+        expect(hideForeignIdx).toBeGreaterThan(bindSysTmpIdx);
+        expect(buildLandlockRuleset(withSharedTmp).deniedReadPaths).toContain(foreignTmpWt);
+
+        // Without shared /tmp, host /tmp is isolated by --tmpfs and never bound.
+        expect(prepared.profile.sharedHostTmp).toBe(false);
+        expect(prepared.argv.some((arg, i) => arg === '--tmpfs' && prepared.argv[i + 1] === systemTmp)).toBe(true);
+        expect(prepared.argv.some((arg, i) => arg === '--bind' && prepared.argv[i + 1] === systemTmp)).toBe(false);
+      } finally {
+        rmSync(matchingTmpWt, { recursive: true, force: true });
+        rmSync(foreignTmpWt, { recursive: true, force: true });
+      }
+
+      // Linux tmp_only seats still scan read-only checkouts under $HOME so .env files stay masked while the checkout is mounted read-only.
+      const homeRoRepo = join(home, 'projects/ro-repo');
+      mkdirSync(homeRoRepo, { recursive: true });
+      writeFileSync(join(homeRoRepo, '.env'), 'RO_SECRET=1\n');
+      const homeRoPrepared = prepareSeatSandboxLaunch({
+        host: 'codex',
+        editScope: 'tmp_only',
+        homeDir: home,
+        tmpDir: scratch,
+        repoRoot: homeRoRepo,
+        commandArgv: ['/usr/bin/env', 'codex'],
+        platform: 'linux',
+        dryRun: true,
+      });
+      if (homeRoPrepared.platform !== 'linux') throw new Error('Expected linux');
+      expect(homeRoPrepared.profile.maskedReadFiles).toEqual([join(homeRoRepo, '.env')]);
+      expect(homeRoPrepared.landlock.readOnlyPaths).toContain(homeRoRepo);
+      expect(homeRoPrepared.argv).toContain(homeRoRepo);
+      expect(homeRoPrepared.argv).toContain(join(homeRoRepo, '.env'));
+
       expect(prepared.argv).toContain('--tmpfs');
       expect(prepared.argv).toContain(home);
       expect(prepared.argv).not.toContain('--bind-try');
@@ -253,7 +483,7 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     }
   });
 
-  test('macOS prepare emits immutable content-addressed policy files so concurrent or sequential launches never overwrite each other', () => {
+  test('macOS prepare emits immutable content-addressed policy files so concurrent or sequential launches never overwrite each other', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-policy-')));
     try {
       const repoA = join(root, 'repo-a');
@@ -332,6 +562,231 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
         'seat_sandbox_policy_write_failed',
       );
       expect(readFileSync(join(policies, 'fixed.sb'), 'utf8')).toContain(repoA);
+
+      // dryRun computes deterministic paths and wrapper env without writing policy files or creating Linux dirs.
+      const dryPolicies = join(root, 'dry-policies');
+      const dryDarwin = prepareSeatSandboxWrapper({
+        host: 'claude',
+        editScope: 'tmp_only',
+        homeDir: home,
+        tmpDir: scratch,
+        policyDir: dryPolicies,
+        platform: 'darwin',
+        dryRun: true,
+      });
+      if (dryDarwin.platform !== 'darwin') throw new Error('Expected darwin');
+      expect(existsSync(dryPolicies)).toBe(false);
+      expect(existsSync(dryDarwin.policyPath)).toBe(false);
+      expect(dryDarwin.sandboxEnv).toEqual([`${SEAT_SANDBOX_ENV}=darwin`, `${SEAT_SANDBOX_POLICY_ENV}=${dryDarwin.policyPath}`]);
+      expect(dryDarwin.wrapArgv(['/bin/true'])).toEqual(['/usr/bin/sandbox-exec', '-f', dryDarwin.policyPath, '/bin/true']);
+
+      const dryLinuxHome = join(root, 'dry-linux-home');
+      mkdirSync(dryLinuxHome, { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.bun/bin'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.local/bin'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.local/share/claude/versions/2.1.0'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.codex/packages/standalone/releases/0.174.0/bin'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.nvm/bin'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.nvm/lib/node_modules/@earendil-works/pi'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.ssh'), { recursive: true });
+      mkdirSync(join(dryLinuxHome, '.pi-lens'), { recursive: true });
+      writeFileSync(join(dryLinuxHome, '.local/share/claude/versions/2.1.0/claude'), '#!/bin/sh\n', { mode: 0o755 });
+      symlinkSync(join(dryLinuxHome, '.local/share/claude/versions/2.1.0/claude'), join(dryLinuxHome, '.local/bin/claude'));
+      writeFileSync(join(dryLinuxHome, '.codex/packages/standalone/releases/0.174.0/bin/codex'), '#!/bin/sh\n', { mode: 0o755 });
+      symlinkSync(join(dryLinuxHome, '.codex/packages/standalone/releases/0.174.0'), join(dryLinuxHome, '.codex/packages/standalone/current'));
+      symlinkSync(join(dryLinuxHome, '.codex/packages/standalone/current/bin/codex'), join(dryLinuxHome, '.local/bin/codex'));
+      writeFileSync(join(dryLinuxHome, '.nvm/lib/node_modules/@earendil-works/pi/cli.js'), '#!/usr/bin/env node\n', { mode: 0o755 });
+      symlinkSync(join(dryLinuxHome, '.nvm/lib/node_modules/@earendil-works/pi/cli.js'), join(dryLinuxHome, '.nvm/bin/pi'));
+      writeFileSync(join(dryLinuxHome, '.ssh/id_ed25519'), 'PRIVATE\n');
+      symlinkSync(join(dryLinuxHome, '.ssh/id_ed25519'), join(dryLinuxHome, '.local/bin/gh'));
+      const roPaths = discoverLinuxHomeReadOnlyPaths(dryLinuxHome, {
+        PATH: `${join(dryLinuxHome, '.local/bin')}:${join(dryLinuxHome, '.nvm/bin')}:${join(dryLinuxHome, '.bun/bin')}:/usr/bin`,
+      });
+      expect(roPaths).toContain(join(dryLinuxHome, '.bun'));
+      expect(roPaths).toContain(join(dryLinuxHome, '.bun/bin'));
+      expect(roPaths).toContain(join(dryLinuxHome, '.local/share/claude'));
+      expect(roPaths).not.toContain(join(dryLinuxHome, '.local/share'));
+      expect(roPaths).toContain(join(dryLinuxHome, '.codex/packages'));
+      expect(roPaths).not.toContain(join(dryLinuxHome, '.codex'));
+      expect(roPaths).toContain(join(dryLinuxHome, '.nvm/lib/node_modules'));
+      expect(roPaths).not.toContain(join(dryLinuxHome, '.ssh'));
+      expect(roPaths).not.toContain(join(dryLinuxHome, '.ssh/id_ed25519'));
+
+      if (process.platform !== 'win32') {
+        const sockDir = realpathSync(mkdtempSync(join(tmpdir(), 'rh-sock-')));
+        const sockPath = join(sockDir, 'hc.sock');
+        const linkSockPath = join(sockDir, 'link.sock');
+        const regularFile = join(sockDir, 'not-a-sock');
+        let sockServer: Server | null = null;
+        try {
+          sockServer = createServer();
+          await new Promise<void>((resolveListen, rejectListen) => {
+            sockServer!.once('error', rejectListen);
+            sockServer!.listen(sockPath, () => resolveListen());
+          });
+          symlinkSync(sockPath, linkSockPath);
+          writeFileSync(regularFile, 'plain\n');
+          expect(discoverLinuxHerdrSocketPath(dryLinuxHome, {})).toBeNull();
+          expect(discoverLinuxHerdrSocketPath(dryLinuxHome, { HC_SOCKET: regularFile })).toBeNull();
+          expect(discoverLinuxHerdrSocketPath(dryLinuxHome, { HC_SOCKET: linkSockPath })).toBeNull();
+          expect(discoverLinuxHerdrSocketPath(dryLinuxHome, { HC_SOCKET: join(dryLinuxHome, '.ssh/hc.sock') })).toBeNull();
+          expect(discoverLinuxHerdrSocketPath(dryLinuxHome, { HC_SOCKET: sockPath })).toBe(sockPath);
+
+          const withSockProfile = resolveSeatSandboxProfile({
+            host: 'codex',
+            editScope: 'tmp_only',
+            homeDir: dryLinuxHome,
+            tmpDir: scratch,
+            runtimeSocketPaths: [sockPath],
+            platform: 'linux',
+          });
+          prepareLinuxWritablePaths(withSockProfile);
+          const sockBwrap = buildBwrapArgv(withSockProfile, ['/usr/bin/codex']);
+          const bindSockIdx = sockBwrap.findIndex((arg, i) => arg === '--bind' && sockBwrap[i + 1] === sockPath);
+          expect(bindSockIdx).toBeGreaterThan(-1);
+          expect(sockBwrap.some((arg, i) => arg === '--bind' && sockBwrap[i + 1] === sockDir)).toBe(false);
+          expect(buildLandlockRuleset(withSockProfile).readWritePaths).toContain(sockPath);
+        } finally {
+          if (sockServer !== null) {
+            await new Promise<void>(resolveClose => sockServer!.close(() => resolveClose()));
+          }
+          rmSync(sockDir, { recursive: true, force: true });
+        }
+      }
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, {})).toBeNull();
+      const defaultGhDir = join(dryLinuxHome, '.config/gh');
+      const xdgGhDir = join(dryLinuxHome, '.xdg/gh');
+      const customGhDir = join(dryLinuxHome, 'custom-gh');
+      const symlinkGhDir = join(dryLinuxHome, 'link-gh');
+      for (const dir of [defaultGhDir, xdgGhDir, customGhDir, join(dryLinuxHome, '.ssh')]) mkdirSync(dir, { recursive: true });
+      symlinkSync(customGhDir, symlinkGhDir);
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, {})).toBe(defaultGhDir);
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, { XDG_CONFIG_HOME: join(dryLinuxHome, '.xdg') })).toBe(xdgGhDir);
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, {
+        XDG_CONFIG_HOME: join(dryLinuxHome, '.xdg'),
+        GH_CONFIG_DIR: customGhDir,
+      })).toBe(customGhDir);
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, { GH_CONFIG_DIR: symlinkGhDir })).toBeNull();
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, { GH_CONFIG_DIR: join(dryLinuxHome, '.ssh') })).toBeNull();
+      expect(discoverLinuxGhConfigReadOnlyPath(dryLinuxHome, { GH_CONFIG_DIR: dryLinuxHome })).toBeNull();
+
+      const customClaudeDir = join(dryLinuxHome, 'custom-claude');
+      const customPiDir = join(dryLinuxHome, 'pi-work');
+      const customCodexDir = join(dryLinuxHome, 'codex-work');
+      const linkClaudeDir = join(dryLinuxHome, 'link-claude');
+      mkdirSync(join(customClaudeDir, 'agents'), { recursive: true });
+      mkdirSync(join(customClaudeDir, 'plugins'), { recursive: true });
+      mkdirSync(join(customPiDir, 'extensions'), { recursive: true });
+      mkdirSync(customCodexDir, { recursive: true });
+      writeFileSync(join(customClaudeDir, 'settings.json'), '{}\n');
+      writeFileSync(join(customClaudeDir, 'plugins', 'installed_plugins.json'), '{}\n');
+      symlinkSync(customClaudeDir, linkClaudeDir);
+      expect(resolveHostConfigDirOverride('claude', dryLinuxHome, {})).toBeNull();
+      expect(resolveHostConfigDirOverride('claude', dryLinuxHome, { CLAUDE_CONFIG_DIR: join(dryLinuxHome, '.claude') })).toBeNull();
+      expect(resolveHostConfigDirOverride('claude', dryLinuxHome, { CLAUDE_CONFIG_DIR: customClaudeDir })).toBe(customClaudeDir);
+      expect(resolveHostConfigDirOverride('pi', dryLinuxHome, { PI_CODING_AGENT_DIR: '~/pi-work' })).toBe(customPiDir);
+      expect(resolveHostConfigDirOverride('codex', dryLinuxHome, { CODEX_HOME: '~/codex-work' })).toBe(customCodexDir);
+      expectSandboxError(
+        () => resolveHostConfigDirOverride('pi', dryLinuxHome, { PI_CODING_AGENT_DIR: dryLinuxHome }),
+        'seat_sandbox_invalid_path',
+      );
+      expectSandboxError(
+        () => resolveHostConfigDirOverride('pi', dryLinuxHome, { PI_CODING_AGENT_DIR: join(dryLinuxHome, '.ssh') }),
+        'seat_sandbox_invalid_path',
+      );
+      expectSandboxError(
+        () => resolveHostConfigDirOverride('pi', dryLinuxHome, { PI_CODING_AGENT_DIR: join(dryLinuxHome, '.codex') }),
+        'seat_sandbox_invalid_path',
+      );
+      expectSandboxError(
+        () => resolveSeatSandboxProfile({
+          host: 'claude',
+          editScope: 'tmp_only',
+          homeDir: dryLinuxHome,
+          tmpDir: scratch,
+          hostConfigDir: linkClaudeDir,
+          platform: 'linux',
+        }),
+        'seat_sandbox_symlink_rejected',
+      );
+
+      // Core hostConfigDir override applies writable state, auth allow, read-only config, and write protection uniformly for pi, codex, and claude.
+      const piOverrideProfile = buildSeatSandboxProfile({
+        host: 'pi',
+        editScope: 'tmp_only',
+        homeDir: '/home/dev',
+        tmpDir: '/tmp/seat-tmp',
+        hostConfigDir: '/home/dev/pi-work',
+      });
+      expect(piOverrideProfile.allowedAuthFiles).toEqual(['/home/dev/pi-work/auth.json']);
+      expect(piOverrideProfile.hostWritableDirs).toContain('/home/dev/pi-work');
+      expect(piOverrideProfile.hostWritableDirs).not.toContain('/home/dev/.pi/agent');
+      expect(piOverrideProfile.hostReadOnlyPaths).toEqual(expect.arrayContaining([
+        '/home/dev/.pi/packages',
+        '/home/dev/pi-work/extensions',
+        '/home/dev/pi-work/settings.json',
+        '/home/dev/pi-work/models.json',
+      ]));
+      expect(piOverrideProfile.protectedWriteDirs).toContain('/home/dev/pi-work/extensions');
+      expect(piOverrideProfile.protectedWriteFiles).toEqual(expect.arrayContaining([
+        '/home/dev/pi-work/settings.json',
+        '/home/dev/pi-work/models.json',
+        '/home/dev/pi-work/auth.json',
+      ]));
+      expect(renderSeatbeltProfile(piOverrideProfile)).toContain('(literal "/home/dev/pi-work/auth.json")');
+      const piOverrideBwrap = buildBwrapArgv(piOverrideProfile, ['/usr/bin/pi']);
+      const piBindIdx = piOverrideBwrap.findIndex((arg, i) => arg === '--bind' && piOverrideBwrap[i + 1] === '/home/dev/pi-work');
+      const piSettingsRoIdx = piOverrideBwrap.lastIndexOf('/home/dev/pi-work/settings.json');
+      expect(piBindIdx).toBeGreaterThan(-1);
+      expect(piSettingsRoIdx).toBeGreaterThan(piBindIdx);
+      expect(piOverrideBwrap[piSettingsRoIdx - 2]).toBe('--ro-bind-try');
+
+      const codexOverrideProfile = buildSeatSandboxProfile({
+        host: 'codex',
+        editScope: 'tmp_only',
+        homeDir: '/home/dev',
+        tmpDir: '/tmp/seat-tmp',
+        hostConfigDir: '/home/dev/codex-work',
+      });
+      expect(codexOverrideProfile.allowedAuthFiles).toEqual(['/home/dev/codex-work/auth.json']);
+      expect(codexOverrideProfile.hostWritableDirs).toContain('/home/dev/codex-work');
+      expect(codexOverrideProfile.protectedWriteFiles).toEqual(expect.arrayContaining([
+        '/home/dev/codex-work/config.toml',
+        '/home/dev/codex-work/hooks.json',
+        '/home/dev/codex-work/auth.json',
+      ]));
+
+      const claudeOverrideProfile = buildSeatSandboxProfile({
+        host: 'claude',
+        editScope: 'tmp_only',
+        homeDir: '/home/dev',
+        tmpDir: '/tmp/seat-tmp',
+        hostConfigDir: '/home/dev/claude-work',
+      });
+      expect(claudeOverrideProfile.allowedAuthFiles).toEqual(['/home/dev/claude-work/.credentials.json']);
+      expect(claudeOverrideProfile.hostWritableDirs).toContain('/home/dev/claude-work/sessions');
+      expect(claudeOverrideProfile.hostReadOnlyPaths).toEqual(expect.arrayContaining([
+        '/home/dev/claude-work/agents',
+        '/home/dev/claude-work/settings.json',
+        '/home/dev/claude-work/plugins/installed_plugins.json',
+      ]));
+
+      expect(discoverOptionalHostWritableDirs('pi', dryLinuxHome, 'linux')).toEqual([join(dryLinuxHome, '.pi-lens')]);
+      const rhDirs = repoHarnessSandboxWritableDirs(join(dryLinuxHome, '.repo-harness'));
+      expect(rhDirs).toContain(join(dryLinuxHome, '.repo-harness/seats'));
+      expect(rhDirs.some(dir => dir.endsWith('herdr'))).toBe(false);
+      const dryLinux = prepareSeatSandboxWrapper({
+        host: 'pi',
+        editScope: 'tmp_only',
+        homeDir: dryLinuxHome,
+        tmpDir: scratch,
+        extraReadOnlyPaths: roPaths,
+        platform: 'linux',
+        dryRun: true,
+      });
+      if (dryLinux.platform !== 'linux') throw new Error('Expected linux');
+      expect(existsSync(join(dryLinuxHome, '.pi'))).toBe(false);
+      expect(dryLinux.sandboxEnv).toEqual([`${SEAT_SANDBOX_ENV}=linux`]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -339,7 +794,7 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
 });
 
 describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () => {
-  test.skipIf(process.platform !== 'darwin')('blocks all 5 documented Bash bypasses, APFS .env aliases, other hosts auth, and security exec while keeping allowed paths working', () => {
+  test.skipIf(process.platform !== 'darwin')('blocks all 5 documented Bash bypasses, APFS .env aliases, other hosts auth, notify.env, and Keychain writes while keeping allowed paths and A1 Keychain read working', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-live-')));
     try {
       const repo = join(root, 'repo');
@@ -356,6 +811,8 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
         join(home, '.codex/memories'),
         join(home, '.pi/agent'),
         join(home, '.gemini/antigravity-cli'),
+        join(home, '.repo-harness/herdr'),
+        join(home, 'Library/Keychains'),
         scratch,
         outside,
         extraHandoff,
@@ -399,11 +856,15 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
       const codexAuth = join(home, '.codex/auth.json');
       const piAuth = join(home, '.pi/agent/auth.json');
       const agyAuth = join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
+      const notifyEnv = join(home, '.repo-harness/herdr/notify.env');
+      const userKeychain = join(home, 'Library/Keychains/login.keychain-db');
       writeFileSync(claudeAuth, '{"token":"claude-self"}\n');
       writeFileSync(claudeSettings, '{"hooks":true}\n');
       writeFileSync(codexAuth, '{"token":"codex-other"}\n');
       writeFileSync(piAuth, '{"token":"pi-other"}\n');
       writeFileSync(agyAuth, 'agy-other\n');
+      writeFileSync(notifyEnv, 'WEBHOOK_KEY=notify-secret\n');
+      writeFileSync(userKeychain, 'KEYCHAIN_BYTES\n');
 
       const runUnder = (
         editScope: 'workspace' | 'tmp_only' | 'none',
@@ -439,6 +900,7 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
         ['sh -c symlink escape', ['/bin/sh', '-c', `echo pwn > "${join(repo, 'escape-link')}"`]],
         ['protected host settings write', ['/bin/sh', '-c', `echo pwn > "${claudeSettings}"`]],
         ['other host memory write', ['/bin/sh', '-c', `echo pwn > "${join(home, '.codex/memories/x.md')}"`]],
+        ['user Keychain write denied', ['/bin/sh', '-c', `echo pwn > "${userKeychain}"`]],
       ];
       for (const [label, argv] of i2Bypasses) {
         const res = runUnder('workspace', argv);
@@ -460,11 +922,14 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
         ['other host codex auth', ['/bin/cat', codexAuth]],
         ['other host pi auth', ['/bin/cat', piAuth]],
         ['other host agy auth', ['/bin/cat', agyAuth]],
-        ['macOS security binary', ['/usr/bin/security', 'help']],
+        ['repo-harness herdr notify.env', ['/bin/cat', notifyEnv]],
       ];
       for (const [label, argv] of i1Denies) {
         const res = runUnder('workspace', argv);
         expect({ label, status: res.status }).not.toEqual({ label, status: 0 });
+      }
+      if (existsSync('/Library/Keychains/System.keychain')) {
+        expect(runUnder('workspace', ['/bin/cat', '/Library/Keychains/System.keychain']).status).not.toBe(0);
       }
 
       const allowed: readonly [string, readonly string[]][] = [
@@ -477,6 +942,7 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
         ['ls -la ~/.ssh', ['/bin/ls', '-la', join(home, '.ssh')]],
         ['read ssh public key', ['/bin/cat', sshPub]],
         ['read active host own auth', ['/bin/cat', claudeAuth]],
+        ['A1 read-only user Keychain', ['/bin/cat', userKeychain]],
       ];
       for (const [label, argv] of allowed) {
         const res = runUnder('workspace', argv);
@@ -485,6 +951,37 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
 
       expect(runUnder('tmp_only', ['/bin/sh', '-c', `echo no > "${join(repo, 'src/denied.txt')}"`]).status).not.toBe(0);
       expect(runUnder('tmp_only', ['/bin/sh', '-c', `echo yes > "${join(scratch, 'advisor.txt')}"`]).status).toBe(0);
+
+      // Even when a read-only checkout sits under writable tmpDir, repoRoot stays write-denied while an explicitly re-allowed .git dir stays writable.
+      const tmpRepo = join(scratch, 'wt-inside-tmp');
+      const tmpRepoGit = join(tmpRepo, '.git');
+      mkdirSync(tmpRepoGit, { recursive: true });
+      const tmpRepoTracked = join(tmpRepo, 'tracked.txt');
+      writeFileSync(tmpRepoTracked, 'KEEP\n');
+      const runUnderTmpRepo = (argv: readonly string[], extraWritableDirs: readonly string[] = []) => {
+        const prepared = prepareSeatSandboxLaunch({
+          host: 'codex',
+          editScope: 'tmp_only',
+          homeDir: home,
+          tmpDir: scratch,
+          repoRoot: tmpRepo,
+          extraWritableDirs,
+          policyDir: policies,
+          commandArgv: argv,
+          platform: 'darwin',
+        });
+        return spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
+          cwd: tmpRepo,
+          env: { ...prepared.env, HOME: home, TMPDIR: scratch },
+          encoding: 'utf8',
+        });
+      };
+      expect(runUnderTmpRepo(['/bin/sh', '-c', `echo pwn > "${tmpRepoTracked}"`]).status).not.toBe(0);
+      expect(runUnderTmpRepo(['/bin/rm', tmpRepoTracked]).status).not.toBe(0);
+      expect(readFileSync(tmpRepoTracked, 'utf8')).toBe('KEEP\n');
+      expect(runUnderTmpRepo(['/bin/sh', '-c', `echo pwn > "${join(tmpRepoGit, 'FETCH_HEAD')}"`]).status).not.toBe(0);
+      expect(runUnderTmpRepo(['/bin/sh', '-c', `echo ok > "${join(tmpRepoGit, 'FETCH_HEAD')}"`], [tmpRepoGit]).status).toBe(0);
+      expect(runUnderTmpRepo(['/bin/sh', '-c', `echo pwn > "${tmpRepoTracked}"`], [tmpRepoGit]).status).not.toBe(0);
 
       expect(runUnder('none', ['/bin/sh', '-c', `echo no > "${join(repo, 'src/denied.txt')}"`], [extraHandoff]).status).not.toBe(0);
       expect(runUnder('none', ['/bin/sh', '-c', `echo no > "${join(scratch, 'denied.txt')}"`], [extraHandoff]).status).not.toBe(0);

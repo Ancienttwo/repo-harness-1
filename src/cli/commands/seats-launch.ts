@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CLAUDE_BUILTIN_AGENT_TYPES, buildSeatLaunch, type SeatLaunchV1 } from '../../core/board/seat-launch';
 import { AGY_GATEWAY_ENV_PREFIX } from '../../core/board/seat-launch-runtimes';
 import type { SeatLaunchOverrideV1 } from '../../core/board/seat-overrides';
@@ -19,7 +22,23 @@ import {
 import { SeatsConfigMigrationRequiredError } from '../../core/board/seats-settings-migration';
 import { shownModel, type SeatAccountQuotas, type SeatRouteV1 } from '../../core/board/seat-routing';
 import { ClaudeAgentTypesError, claudeHostAgentTypes } from '../../effects/board/claude-agent-types';
-import { RepoHarnessRegistryStrictError } from '../../effects/repo-registry';
+import { resolveGitCommonDirectory } from '../../effects/git/common-directory';
+import { repoHarnessHome } from '../../effects/repo-harness-home';
+import { RepoHarnessRegistryStrictError, repoCheckoutProbeEnv } from '../../effects/repo-registry';
+import {
+  SeatSandboxError,
+  discoverLinuxGhConfigReadOnlyPath,
+  discoverLinuxHerdrSocketPath,
+  discoverLinuxHomeReadOnlyPaths,
+  discoverOptionalHostWritableDirs,
+  isSeatSandboxSupportedPlatform,
+  prepareSeatSandboxWrapper,
+  repoHarnessSandboxWritableDirs,
+  resolveCanonicalSandboxPath,
+  resolveHostConfigDirOverride,
+  type SeatSandboxEditScope,
+  type SeatSandboxHost,
+} from '../../effects/runtime/seat-sandbox';
 import { HERDR_APP_NOT_SENT, HerdrSpaceMissingError, buildHerdrSeatPlacement, executeHerdrSeatPlacement, recordPendingTabPlacement, resolveRepositorySpace, seatLoginShell, withPendingTabPlacements, type HerdrAppTab } from '../../effects/terminal/herdr-app';
 import { boardHostPorts } from '../../effects/terminal/herdr-board-ports';
 import { HerdrCoreError, hcLabelPairs } from '../../effects/terminal/herdr-core';
@@ -58,14 +77,32 @@ export interface SeatLaunchPreflight {
   readonly route?: SeatRouteV1;
 }
 
+function sandboxHostForRuntime(runtime: SeatConfigV1['runtime']): SeatSandboxHost {
+  return runtime === 'agy' ? 'antigravity' : runtime;
+}
+
+function sandboxEditScopeForSeat(seat: SeatId, config: SeatConfigV1): SeatSandboxEditScope {
+  return isWorkerSeat(seat) && config.tools.includes('edit') ? 'workspace' : 'tmp_only';
+}
+
+function canonicalPosixTmp(): string | null {
+  try {
+    return realpathSync('/tmp');
+  } catch {
+    return null;
+  }
+}
+
 /** The launch and the effective seat config that it starts. */
 export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, env: NodeJS.ProcessEnv, cwd: string,
-  { planned, preflight, terminal = 'new', prepareFleet = true, checkAvailability = false, configuredOverride, providerUnavailable }: {
+  { planned, preflight, terminal = 'new', prepareFleet = true, checkAvailability = false, configuredOverride, providerUnavailable, platform = process.platform, extraWritableDirs }: {
     readonly planned?: SeatRouteV1; readonly preflight?: SeatLaunchPreflight; readonly terminal?: 'new' | 'existing';
     readonly prepareFleet?: boolean; readonly checkAvailability?: boolean;
     readonly configuredOverride?: SeatConfigV1; readonly providerUnavailable: (message: string) => Error;
+    readonly platform?: string; readonly extraWritableDirs?: readonly string[];
   }): Promise<{
   readonly launch: SeatLaunchResult; readonly agentArgv: readonly string[];
+  readonly sandboxWrap: (innerArgv: readonly string[]) => readonly string[];
   readonly effective: SeatConfigV1; readonly effectiveId: SeatId; readonly modeKnown: boolean;
 }> {
   planned ??= preflight?.route;
@@ -161,8 +198,86 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
     ? { executable: prepareFleet ? agyProbe!.installation.command : 'agy', cwd }
     : undefined;
   const extraUnsetEnv = Object.keys(env).filter(key => key.startsWith(AGY_GATEWAY_ENV_PREFIX)).sort();
+  let sandboxWrap: (innerArgv: readonly string[]) => readonly string[] = innerArgv => innerArgv;
+  let outerSeatbelt = false;
+  let sandboxEnv: readonly string[] | undefined;
+  if (isSeatSandboxSupportedPlatform(platform)) {
+    const host = sandboxHostForRuntime(effective.runtime);
+    const editScope = sandboxEditScopeForSeat(id, effective);
+    const homeDir = env.HOME && env.HOME.length > 0 ? env.HOME : homedir();
+    const canonicalHome = resolveCanonicalSandboxPath(homeDir, 'homeDir');
+    const tmpDir = env.TMPDIR && env.TMPDIR.length > 0 ? env.TMPDIR : tmpdir();
+    const canonicalTmp = resolveCanonicalSandboxPath(tmpDir, 'tmpDir');
+    const rhHomeDir = repoHarnessHome(env);
+    let gitCommonDir: string | null = null;
+    try {
+      gitCommonDir = resolveGitCommonDirectory(cwd, undefined, undefined, repoCheckoutProbeEnv(env));
+    } catch {
+      gitCommonDir = null;
+    }
+    const needsWritableGitCommonDir = editScope === 'workspace' || id === 'orchestrator' || id === 'advisor';
+    const posixTmp = canonicalPosixTmp();
+    const explicitWorktreeRoot = env.REPO_HARNESS_WORKTREE_ROOT && env.REPO_HARNESS_WORKTREE_ROOT.length > 0
+      ? env.REPO_HARNESS_WORKTREE_ROOT
+      : null;
+    const managedWorktreeRoot = explicitWorktreeRoot ?? posixTmp;
+    const advisorTriageDir = id === 'advisor' && posixTmp !== null && posixTmp !== canonicalTmp
+      ? join(posixTmp, 'rh-triage')
+      : null;
+    const seatExtraWritableDirs: string[] = [
+      ...repoHarnessSandboxWritableDirs(rhHomeDir),
+      ...discoverOptionalHostWritableDirs(host, canonicalHome, platform),
+      ...(needsWritableGitCommonDir && gitCommonDir !== null ? [gitCommonDir] : []),
+      ...(id === 'orchestrator' && managedWorktreeRoot !== null ? [managedWorktreeRoot] : []),
+      ...(advisorTriageDir === null ? [] : [advisorTriageDir]),
+      ...(extraWritableDirs ?? []),
+    ];
+    const hostConfigDir = resolveHostConfigDirOverride(host, canonicalHome, env);
+    const linuxGhConfigDir = platform === 'linux' ? discoverLinuxGhConfigReadOnlyPath(canonicalHome, env) : null;
+    const linuxHerdrSocket = platform === 'linux' ? discoverLinuxHerdrSocketPath(canonicalHome, env) : null;
+    const linuxPiRolePaths = platform === 'linux' && piRoleDirectory !== undefined ? [piRoleDirectory] : [];
+    const protectedDirs = [
+      ...(!needsWritableGitCommonDir && gitCommonDir !== null ? [gitCommonDir] : []),
+      ...(linuxGhConfigDir === null ? [] : [linuxGhConfigDir]),
+      ...linuxPiRolePaths,
+    ];
+    const extraProtectedWriteDirs = protectedDirs.length > 0 ? protectedDirs : undefined;
+    const extraReadOnlyPaths = platform === 'linux'
+      ? [
+        ...discoverLinuxHomeReadOnlyPaths(canonicalHome, env, {
+          executables: [effective.runtime, ...(agy ? [agy.executable] : []), process.execPath],
+        }),
+        ...(linuxGhConfigDir === null ? [] : [linuxGhConfigDir]),
+        ...linuxPiRolePaths,
+        ...(!needsWritableGitCommonDir && gitCommonDir !== null ? [gitCommonDir] : []),
+      ]
+      : undefined;
+    const wrapper = prepareSeatSandboxWrapper({
+      host,
+      editScope,
+      homeDir: canonicalHome,
+      tmpDir: canonicalTmp,
+      repoRoot: cwd,
+      managedWorktreeRoot: editScope === 'workspace'
+        ? (platform === 'linux' ? explicitWorktreeRoot : managedWorktreeRoot)
+        : null,
+      extraWritableDirs: seatExtraWritableDirs,
+      extraProtectedWriteDirs,
+      extraReadOnlyPaths,
+      runtimeSocketPaths: linuxHerdrSocket === null ? undefined : [linuxHerdrSocket],
+      repoHarnessHomeDir: rhHomeDir,
+      hostConfigDir,
+      platform,
+      env,
+      dryRun: !prepareFleet,
+    });
+    outerSeatbelt = wrapper.platform === 'darwin';
+    sandboxEnv = wrapper.sandboxEnv;
+    sandboxWrap = wrapper.wrapArgv;
+  }
   const launch = buildSeatLaunch(id, effective, config.seats === undefined ? 'defaults' : 'seats', agentTypes, {
     paneName: name ?? undefined, repositoryId: labels.repositoryId, piRoleDirectory, piHookExtension, piProviderExtension, claudeSaving, agy, extraUnsetEnv,
+    outerSeatbelt, sandboxEnv,
   });
   const argv = [...launch.argv];
   if (terminal === 'existing' && effective.runtime !== 'agy' && effective.runtime !== 'codex') {
@@ -171,7 +286,8 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
     // Run the checked executable even when the requester's parent shell has a different PATH.
     argv[argv.indexOf(effective.runtime)] = executable;
   }
-  const labeledArgv = labelSet === undefined ? argv : selfLabelingArgv(id, labels, argv, env);
+  const sandboxedArgv = [...sandboxWrap(argv)];
+  const labeledArgv = labelSet === undefined ? sandboxedArgv : selfLabelingArgv(id, labels, sandboxedArgv, env);
   const activeOverride = configuredOverride === undefined ? launchOverrides?.[effectiveId] : undefined;
   const ownerOverride: SeatLaunchOverrideV1 | undefined = activeOverride === undefined ? undefined : {
     seat: effectiveId,
@@ -180,9 +296,9 @@ export async function effectiveSeatLaunch(seat: string, labels: SeatLabelInput, 
     effort: activeOverride.effort,
     authorized_at: activeOverride.authorized_at,
   };
-  return { effective, effectiveId, modeKnown, agentArgv: argv, launch: {
+  return { effective, effectiveId, modeKnown, agentArgv: argv, sandboxWrap, launch: {
     ...launch,
-    argv: labelSet === undefined ? argv : (terminal === 'new' ? seatLoginShell(labeledArgv) : labeledArgv),
+    argv: labelSet === undefined ? sandboxedArgv : (terminal === 'new' ? seatLoginShell(labeledArgv) : labeledArgv),
     labels: labelSet === undefined ? [] : hcLabelPairs(labelSet), name, tab, ownerException: labels.ownerException ?? null,
     ...(ownerOverride === undefined ? {} : { ownerOverride }),
   } };
@@ -327,7 +443,7 @@ export function writeLaunchError(error: unknown): void {
   const code = error instanceof SeatsCommandError || error instanceof ClaudeAgentTypesError || error instanceof PiFleetRolesError || error instanceof PiShellError || error instanceof SeatPaneNameError
     || error instanceof RepoHarnessRegistryStrictError || error instanceof SeatsConfigMigrationRequiredError || error instanceof CouncilConsultError
     || error instanceof SeatsConfigurationError || error instanceof AgySeatSettingsError
-    || error instanceof AntigravityHooksPathError || error instanceof HerdrSpaceMissingError ? error.code : 'seat_launch_failed';
+    || error instanceof AntigravityHooksPathError || error instanceof HerdrSpaceMissingError || error instanceof SeatSandboxError ? error.code : 'seat_launch_failed';
   process.stderr.write(`${JSON.stringify({ ok: false, error: code, message: (error as Error).message,
     ...(error instanceof SeatsConfigMigrationRequiredError ? { next_action: error.next_action } : {}) })}\n`);
   process.exitCode = 1;
