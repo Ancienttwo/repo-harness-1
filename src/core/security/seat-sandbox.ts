@@ -736,6 +736,18 @@ export function buildBwrapArgv(
     args.push('--ro-bind', '/dev/null', maskedFile);
   }
 
+  // Freeze ephemeral tmpfs overlays read-only after child binds are established;
+  // per bwrap(1), --remount-ro affects only the named mount point and leaves
+  // explicitly bound writable submounts beneath it writable.
+  args.push('--remount-ro', profile.sshDir);
+  args.push('--remount-ro', profile.homeDir);
+  if (isolateSystemTmp && profile.tmpDir !== profile.systemTmpDir) {
+    args.push('--remount-ro', profile.systemTmpDir);
+  }
+  for (const hiddenDir of profile.hiddenOverlayDirs) {
+    args.push('--remount-ro', hiddenDir);
+  }
+
   args.push('--', ...commandArgv);
   return Object.freeze(args);
 }
@@ -919,12 +931,13 @@ function isVerifiedLinuxPseudoMount(
 /**
  * Verify from `/proc/self/mountinfo` text that Linux `bwrap` isolation is
  * active for `scope`:
- * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is a root
- *    `tmpfs` overlay (`root === '/'`).
- * 2. Every topmost writable (`!ro`) mount is a verified `/dev` or `/proc`
- *    pseudo-mount, an ephemeral root `tmpfs` at `homeDir`, `homeDir/.ssh`, or
- *    `/tmp`, or is within `scope.allowedWritableDirs` / `scope.allowedWritableFiles`
- *    and NOT equal to or beneath any protected or required read-only path.
+ * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is a read-only
+ *    (`ro`) root `tmpfs` overlay (`root === '/'`), preventing writes through
+ *    `$HOME` even if an existing host `tmpfs` volume were bound there.
+ * 2. Every topmost writable (`!ro`) mount is either a verified `/dev` or `/proc`
+ *    pseudo-mount, or is within `scope.allowedWritableDirs` /
+ *    `scope.allowedWritableFiles` and NOT equal to or beneath any protected or
+ *    required read-only path.
  * 3. Every path in `scope.requiredReadOnlyDirs` and `scope.requiredReadOnlyFiles`
  *    is covered by a read-only deepest mount.
  */
@@ -951,15 +964,13 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
 
   const rootMount = mounts.get('/');
   const homeMount = mounts.get(normalized.homeDir);
-  if (!rootMount?.readOnly || homeMount?.fsType !== 'tmpfs' || homeMount.root !== '/') return false;
+  if (!rootMount?.readOnly || !homeMount?.readOnly || homeMount.fsType !== 'tmpfs' || homeMount.root !== '/') {
+    return false;
+  }
 
-  const sshDir = `${normalized.homeDir}/.ssh`;
   for (const [mountPoint, entry] of mounts) {
     if (entry.readOnly) continue;
     if (isVerifiedLinuxPseudoMount(mountPoint, entry)) continue;
-    if (mountPoint === normalized.homeDir && entry.fsType === 'tmpfs' && entry.root === '/') continue;
-    if (mountPoint === sshDir && entry.fsType === 'tmpfs' && entry.root === '/') continue;
-    if (mountPoint === '/tmp' && entry.fsType === 'tmpfs' && entry.root === '/') continue;
     if (isProtectedTarget(mountPoint, normalized)) return false;
     if (isTargetAuthorized(mountPoint, normalized)) continue;
     return false;

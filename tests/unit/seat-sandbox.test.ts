@@ -150,7 +150,21 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     expect(bwrap[bwrap.indexOf('/home/dev/.repo-harness/config.json') - 1]).toBe('--ro-bind-try');
     expect(bwrap[bwrap.indexOf('/home/dev/.repo-harness/registered-repos.json') - 1]).toBe('--ro-bind-try');
     expect(bwrap).toContain('/work/repo/.env');
+    expect(bwrap.some((arg, i) => arg === '--remount-ro' && bwrap[i + 1] === '/home/dev/.ssh')).toBe(true);
+    expect(bwrap.some((arg, i) => arg === '--remount-ro' && bwrap[i + 1] === '/home/dev')).toBe(true);
+    expect(bwrap.some((arg, i) => arg === '--remount-ro' && bwrap[i + 1] === '/tmp')).toBe(true);
     expect(bwrap.slice(-3)).toEqual(['--', '/usr/bin/codex', '--full-auto']);
+
+    // When tmpDir === systemTmpDir ('/tmp') and host /tmp is isolated, /tmp stays writable as the seat's temp dir while $HOME/.ssh and $HOME remount ro.
+    const tmpEqBwrap = buildBwrapArgv(buildSeatSandboxProfile({
+      host: 'claude',
+      editScope: 'workspace',
+      homeDir: '/home/dev',
+      tmpDir: '/tmp',
+      repoRoot: '/work/repo',
+    }), ['/usr/bin/claude']);
+    expect(tmpEqBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqBwrap[i + 1] === '/home/dev')).toBe(true);
+    expect(tmpEqBwrap.some((arg, i) => arg === '--remount-ro' && tmpEqBwrap[i + 1] === '/tmp')).toBe(false);
 
     const landlock = buildLandlockRuleset(profile);
     expect(landlock.minAbi).toBe(3);
@@ -408,11 +422,13 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
         const hideForeignIdx = sharedBwrap.findIndex((arg, i) => arg === '--tmpfs' && sharedBwrap[i + 1] === foreignTmpWt);
         expect(bindSysTmpIdx).toBeGreaterThan(-1);
         expect(hideForeignIdx).toBeGreaterThan(bindSysTmpIdx);
+        expect(sharedBwrap.some((arg, i) => arg === '--remount-ro' && sharedBwrap[i + 1] === foreignTmpWt)).toBe(true);
         expect(buildLandlockRuleset(withSharedTmp).deniedReadPaths).toContain(foreignTmpWt);
 
-        // Without shared /tmp, host /tmp is isolated by --tmpfs and never bound.
+        // Without shared /tmp, host /tmp is isolated by --tmpfs and remounted ro when tmpDir !== systemTmpDir.
         expect(prepared.profile.sharedHostTmp).toBe(false);
         expect(prepared.argv.some((arg, i) => arg === '--tmpfs' && prepared.argv[i + 1] === systemTmp)).toBe(true);
+        expect(prepared.argv.some((arg, i) => arg === '--remount-ro' && prepared.argv[i + 1] === systemTmp)).toBe(true);
         expect(prepared.argv.some((arg, i) => arg === '--bind' && prepared.argv[i + 1] === systemTmp)).toBe(false);
       } finally {
         rmSync(matchingTmpWt, { recursive: true, force: true });
@@ -1010,8 +1026,8 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       '33 30 0:19 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw',
       '34 30 0:18 /3 /dev/console rw,nosuid,noexec - devpts devpts rw',
       '35 29 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw',
-      '44 29 0:42 / /home/dev rw,nosuid,nodev - tmpfs tmpfs rw',
-      '45 44 0:43 / /home/dev/.ssh rw,nosuid,nodev - tmpfs tmpfs rw',
+      '44 29 0:42 / /home/dev ro,nosuid,nodev - tmpfs tmpfs rw',
+      '45 44 0:43 / /home/dev/.ssh ro,nosuid,nodev - tmpfs tmpfs rw',
       '46 29 0:44 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw',
       '47 44 8:1 /home/dev/repo /home/dev/repo rw,relatime - ext4 /dev/sda1 rw',
       '48 44 8:1 /home/dev/.claude/sessions /home/dev/.claude/sessions rw,relatime - ext4 /dev/sda1 rw',
@@ -1024,6 +1040,16 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isLinuxSeatSandboxMountInfo(validMountInfo, { ...linuxScope, homeDir: 'home/dev' })).toBe(false);
     expect(isLinuxSeatSandboxMountInfo(validMountInfo, { ...linuxScope, homeDir: '/home/dev/' })).toBe(false);
     expect(isLinuxSeatSandboxMountInfo(`${validMountInfo}\nmalformed line without separator`, linuxScope)).toBe(false);
+
+    // Writable tmpfs at $HOME (e.g. host /dev/shm bound onto $HOME), writable $HOME/.ssh, or unauthorized writable /tmp must fail closed.
+    const writableTmpfsHome = validMountInfo.replace('44 29 0:42 / /home/dev ro,nosuid,nodev', '44 29 0:42 / /home/dev rw,nosuid,nodev');
+    expect(isLinuxSeatSandboxMountInfo(writableTmpfsHome, linuxScope)).toBe(false);
+    const writableTmpfsSsh = validMountInfo.replace('45 44 0:43 / /home/dev/.ssh ro,nosuid,nodev', '45 44 0:43 / /home/dev/.ssh rw,nosuid,nodev');
+    expect(isLinuxSeatSandboxMountInfo(writableTmpfsSsh, linuxScope)).toBe(false);
+    expect(isLinuxSeatSandboxMountInfo(validMountInfo, {
+      ...linuxScope,
+      allowedWritableDirs: ['/home/dev/repo', '/home/dev/.claude/sessions'],
+    })).toBe(false);
 
     // Out-of-scope writable mounts (e.g. /data, /dev/user-data, /proc/user-data, $HOME/Documents, or non-root tmpfs binds) must fail closed.
     const extraWritableData = `${validMountInfo}\n55 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw`;
@@ -1038,7 +1064,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isLinuxSeatSandboxMountInfo(nonRootTmpfsShmBind, linuxScope)).toBe(false);
     const nonRootTmpfsHomeBind = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 /user-data /home/dev rw,nosuid - tmpfs tmpfs rw',
+      '44 29 0:42 /user-data /home/dev ro,nosuid - tmpfs tmpfs rw',
     ].join('\n');
     expect(isLinuxSeatSandboxMountInfo(nonRootTmpfsHomeBind, linuxScope)).toBe(false);
     const extraWritableHomeSubdir = `${validMountInfo}\n56 44 8:1 /home/dev/Documents /home/dev/Documents rw,relatime - ext4 /dev/sda1 rw`;
@@ -1046,7 +1072,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     // Even when HOME lives inside /tmp (test fixtures), /tmp never authorizes arbitrary subpaths under HOME.
     const tmpHomeMountInfo = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 / /tmp/t/home rw,nosuid - tmpfs tmpfs rw',
+      '44 29 0:42 / /tmp/t/home ro,nosuid - tmpfs tmpfs rw',
       '45 44 8:1 /tmp/t/home/Documents /tmp/t/home/Documents rw,relatime - ext4 /dev/sda1 rw',
     ].join('\n');
     expect(isLinuxSeatSandboxMountInfo(tmpHomeMountInfo, {
@@ -1058,7 +1084,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     // and writable submounts beneath protected directories (e.g. ~/.codex/skills/my-skill) must fail closed.
     const piMountMissingRo = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 / /home/dev rw,nosuid - tmpfs tmpfs rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
       '45 44 8:1 /home/dev/.pi/agent /home/dev/.pi/agent rw,relatime - ext4 /dev/sda1 rw',
     ].join('\n');
     const piScope: SeatSandboxAuthorizedScope = {
@@ -1073,7 +1099,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
     const codexSubmountUnderProtected = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 / /home/dev rw,nosuid - tmpfs tmpfs rw',
+      '44 29 0:42 / /home/dev ro,nosuid - tmpfs tmpfs rw',
       '45 44 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
       '46 45 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw',
       '47 46 8:1 /home/dev/.codex/skills/my-skill /home/dev/.codex/skills/my-skill rw,relatime - ext4 /dev/sda1 rw',
@@ -1087,26 +1113,26 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
     const rwRootMountInfo = [
       '29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 / /home/dev rw,nosuid,nodev - tmpfs tmpfs rw',
+      '44 29 0:42 / /home/dev ro,nosuid,nodev - tmpfs tmpfs rw',
     ].join('\n');
     expect(isLinuxSeatSandboxMountInfo(rwRootMountInfo, linuxScope)).toBe(false);
 
     const noTmpfsHomeMountInfo = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 8:1 /home/dev /home/dev rw,relatime - ext4 /dev/sda1 rw',
+      '44 29 8:1 /home/dev /home/dev ro,relatime - ext4 /dev/sda1 rw',
     ].join('\n');
     expect(isLinuxSeatSandboxMountInfo(noTmpfsHomeMountInfo, linuxScope)).toBe(false);
 
     // Topmost (last) mount wins for stacked mounts.
     const remountedRwRoot = `${validMountInfo}\n60 29 8:1 / / rw,relatime - ext4 /dev/sda1 rw`;
     expect(isLinuxSeatSandboxMountInfo(remountedRwRoot, linuxScope)).toBe(false);
-    const remountedNonTmpfsHome = `${validMountInfo}\n61 44 8:1 /home/dev /home/dev rw,relatime - ext4 /dev/sda1 rw`;
+    const remountedNonTmpfsHome = `${validMountInfo}\n61 44 8:1 /home/dev /home/dev ro,relatime - ext4 /dev/sda1 rw`;
     expect(isLinuxSeatSandboxMountInfo(remountedNonTmpfsHome, linuxScope)).toBe(false);
 
     // Escaped space (\040) in mount point per proc(5).
     const spaceHomeMountInfo = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-      '44 29 0:42 / /home/dev\\040user rw,nosuid,nodev - tmpfs tmpfs rw',
+      '44 29 0:42 / /home/dev\\040user ro,nosuid,nodev - tmpfs tmpfs rw',
     ].join('\n');
     expect(isLinuxSeatSandboxMountInfo(spaceHomeMountInfo, {
       homeDir: '/home/dev user',
@@ -1144,13 +1170,13 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         platform: 'win32',
         repoRoot: repo,
         host: 'claude',
-        readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw - tmpfs tmpfs rw`,
+        readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} ro - tmpfs tmpfs rw`,
       })).toBeNull();
 
       // Missing repoRoot/host scope always fails closed on Linux.
       const linuxMountOk = [
         '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-        `44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw`,
+        `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
         `45 29 8:1 ${repo} ${repo} rw,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
@@ -1160,6 +1186,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
       // Linux: verifies mountinfo against canonical HOME and authorized writable scope.
       const linuxMountExtraData = `${linuxMountOk}\n46 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw\n`;
+      const linuxMountWritableHome = linuxMountOk.replace(`${home} ro,nosuid`, `${home} rw,nosuid`);
       const linuxMountBad = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
@@ -1167,6 +1194,12 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         host: 'claude',
         readLinuxMountInfo: () => linuxMountOk,
       })).toBe('linux');
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountWritableHome,
+      })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
@@ -1269,7 +1302,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
       const wtMountInfo = [
         '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
-        `44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw`,
+        `44 29 0:42 / ${home} ro,nosuid - tmpfs tmpfs rw`,
         `45 29 8:1 ${wtRepo} ${wtRepo} rw,relatime - ext4 /dev/sda1 rw`,
         `46 29 8:1 ${mainGitDir} ${mainGitDir} rw,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');

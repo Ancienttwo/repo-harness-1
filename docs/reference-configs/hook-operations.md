@@ -300,13 +300,15 @@ active kernel restrictions directly:
 
 - On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux` and reads
   `/proc/self/mountinfo` to verify that the topmost `/` mount is `ro`, the
-  topmost `$HOME` mount is `tmpfs`, every topmost writable mount stays within
-  the authorized seat scope with no writable mount at or beneath protected
-  paths, and existing protected files and directories inside writable host
-  roots stay covered by `ro` mounts. When verified, `PreToolUse.bash` runs the
-  thin advisory layer (`sandboxedBashSafetyDenial`), keeping
-  `RecursiveDeleteGuard` and `CredentialGuard` while the Linux kernel enforces
-  I2 out-of-root file writes and deletes.
+  topmost `$HOME` mount is a read-only (`ro`) root `tmpfs` overlay (matching
+  `bwrap --remount-ro`), every topmost writable mount is a verified `/dev` or
+  `/proc` pseudo-mount or stays within the authorized seat scope with no
+  writable mount at or beneath protected paths, and existing protected files
+  and directories inside writable host roots stay covered by `ro` mounts. When
+  verified, `PreToolUse.bash` runs the thin advisory layer
+  (`sandboxedBashSafetyDenial`), keeping `RecursiveDeleteGuard` and
+  `CredentialGuard` while the Linux kernel enforces I2 out-of-root file writes
+  and deletes.
 - On macOS, Seatbelt enforces I1/I2 at the kernel level for every seat launch,
   but macOS exposes no kernel API to inspect the active Seatbelt profile of the
   current process. `detectActiveSeatSandbox` therefore fails closed on macOS so
