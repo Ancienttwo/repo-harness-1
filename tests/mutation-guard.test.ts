@@ -1111,6 +1111,15 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       );
       expect(codexDenied.exitCode).toBe(2);
       expect(codexDenied.stderr).toContain('[UserFileGuard]');
+
+      // Custom config-dir env override (CODEX_HOME=/data) cannot authorize an external writable /data mount.
+      const envOverrideDenied = runBashMutationGuard(
+        { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env: { ...env, CODEX_HOME: '/data' } },
+        'linux',
+        { readLinuxMountInfo: () => extraWritableDataMountInfo },
+      );
+      expect(envOverrideDenied.exitCode).toBe(2);
+      expect(envOverrideDenied.stderr).toContain('[UserFileGuard]');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1141,7 +1150,7 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
     });
   });
 
-  test.skipIf(process.platform !== 'darwin')('live macOS Seatbelt hook delegates UserFileGuard to Seatbelt while keeping RecursiveDeleteGuard and CredentialGuard', () => {
+  test.skipIf(process.platform !== 'darwin')('live macOS Seatbelt hook fails closed to defense-in-depth (keeps UserFileGuard, RecursiveDeleteGuard, and CredentialGuard)', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'mutation-seatbelt-live-')));
     try {
       const cwd = join(root, 'repo');
@@ -1185,11 +1194,12 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         encoding: 'utf8',
       });
 
-      // Inside real Seatbelt: UserFileGuard is delegated to the OS kernel.
+      // Inside real macOS Seatbelt: because Seatbelt exposes no kernel introspection API to prove
+      // which policy is bound to current_proc(), PreToolUse.bash fails closed to full defense-in-depth.
       const outsideInSandbox = runInSeatbelt(`rm ${OUTSIDE}`);
-      expect(outsideInSandbox.status, outsideInSandbox.stderr).toBe(0);
+      expect(outsideInSandbox.status).toBe(2);
+      expect(outsideInSandbox.stderr).toContain('[UserFileGuard]');
 
-      // Inside real Seatbelt: RecursiveDeleteGuard and CredentialGuard (incl. A1 security CLI and active-host auth) stay active.
       const recInSandbox = runInSeatbelt('rm -rf .');
       expect(recInSandbox.status).toBe(2);
       expect(recInSandbox.stderr).toContain('[RecursiveDeleteGuard]');
@@ -1204,16 +1214,6 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         expect({ cmd, status: cred.status }).toEqual({ cmd, status: 2 });
         expect(cred.stderr).toContain('[CredentialGuard]');
       }
-
-      // Same env markers + real 0400 policy OUTSIDE Seatbelt: spoofed marker fails closed back to UserFileGuard.
-      const spoofedOutside = spawnSync(process.execPath, [HOOK_ENTRY, 'PreToolUse', '--route', 'bash'], {
-        cwd,
-        env: baseEnv,
-        input: payloadFor(`rm ${OUTSIDE}`),
-        encoding: 'utf8',
-      });
-      expect(spoofedOutside.status).toBe(2);
-      expect(spoofedOutside.stderr).toContain('[UserFileGuard]');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

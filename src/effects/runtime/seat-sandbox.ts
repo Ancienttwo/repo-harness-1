@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync, writeFileSync,
@@ -17,14 +16,12 @@ import {
   buildSeatSandboxProfile,
   dirAuthorizesSandboxTarget,
   isLinuxSeatSandboxMountInfo,
-  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
   type SeatSandboxAuthorizedScope,
   type SeatSandboxEditScope,
   type SeatSandboxHost,
-  type SeatSandboxPlatform,
   type SeatSandboxProfileV1,
 } from '../../core/security/seat-sandbox';
 
@@ -43,7 +40,6 @@ export {
   buildSeatSandboxProfile,
   dirAuthorizesSandboxTarget,
   isLinuxSeatSandboxMountInfo,
-  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
@@ -1142,26 +1138,12 @@ export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): 
 
 export interface ActiveSeatSandboxProbeOptions {
   readonly platform?: string;
-  /** Repository checkout root for validating authorized writable sandbox mounts and SBPL write rules. */
+  /** Repository checkout root for validating authorized writable Linux sandbox mounts. */
   readonly repoRoot?: string;
-  /** Active host identity for validating authorized writable sandbox mounts and SBPL write rules. */
+  /** Active host identity for validating authorized writable Linux sandbox mounts. */
   readonly host?: SeatSandboxHost;
-  /** Override the macOS nested-Seatbelt kernel probe in unit tests. */
-  readonly probeDarwinSeatbelt?: () => boolean;
   /** Override `/proc/self/mountinfo` reads on Linux in unit tests. */
   readonly readLinuxMountInfo?: () => string | null;
-}
-
-function defaultProbeDarwinSeatbelt(): boolean {
-  try {
-    const result = spawnSync(DEFAULT_SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
-      encoding: 'utf8',
-      timeout: 2_000,
-    });
-    return result.status === 71 && /sandbox_apply|Operation not permitted/u.test(result.stderr ?? '');
-  } catch {
-    return false;
-  }
 }
 
 function defaultReadLinuxMountInfo(): string | null {
@@ -1209,11 +1191,10 @@ function resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot: string, ca
   }
 }
 
-function resolveAuthorizedSandboxScope(input: {
+function resolveAuthorizedLinuxSandboxScope(input: {
   readonly repoRoot: string;
   readonly host: SeatSandboxHost;
   readonly env: NodeJS.ProcessEnv;
-  readonly platform: SeatSandboxPlatform;
 }): SeatSandboxAuthorizedScope | null {
   try {
     const rawHome = input.env.HOME ?? homedir();
@@ -1222,9 +1203,8 @@ function resolveAuthorizedSandboxScope(input: {
     if (!input.repoRoot || !isAbsolute(input.repoRoot)) return null;
     const canonicalRepoRoot = realpathSync(input.repoRoot);
 
-    const rawTmp = input.env.TMPDIR && input.env.TMPDIR.length > 0 ? input.env.TMPDIR : tmpdir();
-    const canonicalTmp = realpathSync(rawTmp);
-    const canonicalOsTmp = realpathSync(tmpdir());
+    // Match UserFileGuard's temp root (`os.tmpdir()`); never trust an arbitrary env.TMPDIR override.
+    const canonicalTmp = realpathSync(tmpdir());
     let canonicalPosixTmp: string | null = null;
     try {
       canonicalPosixTmp = realpathSync('/tmp');
@@ -1237,18 +1217,19 @@ function resolveAuthorizedSandboxScope(input: {
       if (!isAbsolute(input.env.REPO_HARNESS_WORKTREE_ROOT)) return null;
       canonicalWorktreeRoot = realpathSync(input.env.REPO_HARNESS_WORKTREE_ROOT);
     } else {
-      canonicalWorktreeRoot = canonicalPosixTmp ?? canonicalOsTmp;
+      canonicalWorktreeRoot = canonicalPosixTmp ?? canonicalTmp;
     }
 
-    const rawRhHome = input.env.REPO_HARNESS_HOME && input.env.REPO_HARNESS_HOME.length > 0
-      ? input.env.REPO_HARNESS_HOME
-      : join(canonicalHome, '.repo-harness');
-    const canonicalRhHome = resolveCanonicalSandboxPath(rawRhHome, 'repoHarnessHomeDir', { mustExist: false });
-
-    const rawHostConfigDir = resolveHostConfigDirOverride(input.host, canonicalHome, input.env);
-    const canonicalHostConfigDir = rawHostConfigDir === null
-      ? null
-      : resolveCanonicalSandboxPath(rawHostConfigDir, 'hostConfigDir', { mustExist: false });
+    // Reject custom config-dir / REPO_HARNESS_HOME overrides here (fail closed back to full UserFileGuard)
+    // so an attacker cannot set CODEX_HOME=/data or REPO_HARNESS_HOME=/data to authorize an external mount.
+    const defaultRhHome = join(canonicalHome, '.repo-harness');
+    if (input.env.REPO_HARNESS_HOME && input.env.REPO_HARNESS_HOME.length > 0) {
+      const configuredRhHome = resolveCanonicalSandboxPath(input.env.REPO_HARNESS_HOME, 'repoHarnessHomeDir', { mustExist: false });
+      if (configuredRhHome !== defaultRhHome) return null;
+    }
+    if (resolveHostConfigDirOverride(input.host, canonicalHome, input.env) !== null) {
+      return null;
+    }
 
     const profile = buildSeatSandboxProfile({
       host: input.host,
@@ -1257,21 +1238,19 @@ function resolveAuthorizedSandboxScope(input: {
       tmpDir: canonicalTmp,
       repoRoot: canonicalRepoRoot,
       managedWorktreeRoot: canonicalWorktreeRoot,
-      repoHarnessHomeDir: canonicalRhHome,
-      hostConfigDir: canonicalHostConfigDir,
+      repoHarnessHomeDir: defaultRhHome,
     });
 
     const verifiedGitCommonDir = resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot, canonicalHome);
     const allowedWritableDirs = [...new Set([
       ...profile.writableDirs,
-      canonicalOsTmp,
       ...(canonicalPosixTmp !== null ? [join(canonicalPosixTmp, 'rh-triage')] : []),
-      ...repoHarnessSandboxWritableDirs(canonicalRhHome),
-      ...discoverOptionalHostWritableDirs(input.host, canonicalHome, input.platform),
+      ...repoHarnessSandboxWritableDirs(defaultRhHome),
+      ...discoverOptionalHostWritableDirs(input.host, canonicalHome, 'linux'),
       ...(verifiedGitCommonDir !== null ? [verifiedGitCommonDir] : []),
     ])].filter(dir => dir !== '/' && dir !== canonicalHome);
 
-    const linuxSocket = input.platform === 'linux' ? discoverLinuxHerdrSocketPath(canonicalHome, input.env) : null;
+    const linuxSocket = discoverLinuxHerdrSocketPath(canonicalHome, input.env);
     const allowedWritableFiles = [...new Set([
       ...profile.writableLiteralFiles,
       ...(linuxSocket !== null ? [linuxSocket] : []),
@@ -1285,14 +1264,14 @@ function resolveAuthorizedSandboxScope(input: {
     const requiredReadOnlyDirs: string[] = [];
     for (const protectedDir of profile.protectedWriteDirs) {
       if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedDir, canonicalHome))) continue;
-      if (input.platform === 'darwin' || lstatSync(protectedDir, { throwIfNoEntry: false }) !== undefined) {
+      if (lstatSync(protectedDir, { throwIfNoEntry: false }) !== undefined) {
         requiredReadOnlyDirs.push(protectedDir);
       }
     }
     const requiredReadOnlyFiles: string[] = [];
     for (const protectedFile of profile.protectedWriteFiles) {
       if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedFile, canonicalHome))) continue;
-      if (input.platform === 'darwin' || lstatSync(protectedFile, { throwIfNoEntry: false }) !== undefined) {
+      if (lstatSync(protectedFile, { throwIfNoEntry: false }) !== undefined) {
         requiredReadOnlyFiles.push(protectedFile);
       }
     }
@@ -1311,56 +1290,32 @@ function resolveAuthorizedSandboxScope(input: {
 }
 
 /**
- * Verify via OS kernel state whether the current process is running inside an
- * active repo-harness OS seat sandbox (`darwin` Seatbelt or `linux` `bwrap`)
- * whose writable policy rules or mounts stay within the authorized scope.
+ * Verify via OS kernel state whether the current process is running inside a
+ * provably active repo-harness Linux `bwrap` sandbox whose writable mounts
+ * stay within the authorized seat scope.
  *
- * Fails closed (`null`) when `repoRoot`/`host` scope cannot be established, on
- * spoofed env markers, invalid/writable/out-of-scope policy files, extra
- * out-of-scope Linux writable mounts, permissive sandboxes, Windows, or any
- * probe error.
+ * Fails closed (`null`) on macOS (Seatbelt enforces I1/I2 at launch, but macOS
+ * exposes no kernel API to inspect the active profile of `current_proc()`, so
+ * `PreToolUse.bash` retains full `bashSafetyDenial` as defense-in-depth), on
+ * Windows, when `repoRoot`/`host` scope cannot be established, on custom
+ * config-dir env overrides, on spoofed markers, on out-of-scope writable
+ * mounts, or on any probe error.
  */
 export function detectActiveSeatSandbox(
   env: NodeJS.ProcessEnv = process.env,
   options: ActiveSeatSandboxProbeOptions = {},
-): SeatSandboxPlatform | null {
+): 'linux' | null {
   const platform = options.platform ?? process.platform;
-  const marker = env[SEAT_SANDBOX_ENV];
-  if (platform !== 'darwin' && platform !== 'linux') return null;
-  if (marker !== platform) return null;
+  if (platform !== 'linux') return null;
+  if (env[SEAT_SANDBOX_ENV] !== 'linux') return null;
   if (!options.repoRoot || !options.host) return null;
 
-  const authorizedScope = resolveAuthorizedSandboxScope({
+  const authorizedScope = resolveAuthorizedLinuxSandboxScope({
     repoRoot: options.repoRoot,
     host: options.host,
     env,
-    platform,
   });
   if (authorizedScope === null) return null;
-
-  if (platform === 'darwin') {
-    const policyPath = env[SEAT_SANDBOX_POLICY_ENV];
-    if (!policyPath || !isAbsolute(policyPath) || !policyPath.endsWith('.sb')
-      || policyPath.includes('\0') || policyPath.includes('\n') || policyPath.includes('\r')) {
-      return null;
-    }
-    try {
-      const stat = lstatSync(policyPath);
-      if (stat.isSymbolicLink() || !stat.isFile()) return null;
-      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
-      if ((stat.mode & 0o777) !== 0o400) return null;
-      const policyText = readFileSync(policyPath, 'utf8');
-      if (!isSeatSandboxPolicyTextValid(policyText, authorizedScope)) return null;
-    } catch {
-      return null;
-    }
-    const probe = options.probeDarwinSeatbelt ?? defaultProbeDarwinSeatbelt;
-    try {
-      return probe() ? 'darwin' : null;
-    } catch {
-      return null;
-    }
-  }
 
   const readMountInfo = options.readLinuxMountInfo ?? defaultReadLinuxMountInfo;
   let mountInfo: string | null;

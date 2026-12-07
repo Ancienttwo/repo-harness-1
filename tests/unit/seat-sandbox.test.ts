@@ -21,7 +21,6 @@ import {
   discoverLinuxHomeReadOnlyPaths,
   discoverOptionalHostWritableDirs,
   isLinuxSeatSandboxMountInfo,
-  isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   prepareLinuxWritablePaths,
   prepareSeatSandboxLaunch,
@@ -997,82 +996,7 @@ describe('live macOS Seatbelt enforcement (#4049 bypass and I1/I2 matrix)', () =
 });
 
 describe('active OS seat sandbox kernel detection (#4049)', () => {
-  test('validates SBPL policy text and Linux /proc/self/mountinfo strictly against authorized scope (fail-closed)', () => {
-    const profile = buildSeatSandboxProfile({
-      host: 'claude',
-      editScope: 'workspace',
-      homeDir: '/Users/dev',
-      tmpDir: '/tmp',
-      repoRoot: '/Users/dev/repo',
-    });
-    const darwinScope: SeatSandboxAuthorizedScope = {
-      homeDir: profile.homeDir,
-      allowedWritableDirs: profile.writableDirs,
-      allowedWritableFiles: profile.writableLiteralFiles,
-      protectedWritePaths: [...profile.protectedWriteDirs, ...profile.protectedWriteFiles],
-    };
-    const validSbpl = renderSeatbeltProfile(profile);
-    expect(isSeatSandboxPolicyTextValid(validSbpl)).toBe(true);
-    expect(isSeatSandboxPolicyTextValid(validSbpl, darwinScope)).toBe(true);
-    expect(isSeatSandboxPolicyTextValid('')).toBe(false);
-    expect(isSeatSandboxPolicyTextValid('(version 1)\n(allow default)\n(deny file-write*)\n(deny file-read-data\n  (literal "/a"))\n')).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${SEAT_SANDBOX_SBPL_HEADER}\n(version 1)\n(allow default)\n`)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write*)\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow default)\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write* (subpath "/data"))\n`, darwinScope)).toBe(false);
-    // Multi-line split write allowance, alternate file-write ops, imports, and split allow default must fail closed.
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow\n  file-write*\n  (subpath "/data"))\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow\n  default)\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write-data (subpath "/data"))\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file* (subpath "/data"))\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(import "bsd.sb")\n`, darwinScope)).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(
-      validSbpl.replace('(subpath "/Users/dev/repo")', '(subpath "/Users/dev/repo")\n  (subpath "/data")'),
-      darwinScope,
-    )).toBe(false);
-    expect(isSeatSandboxPolicyTextValid(
-      validSbpl.replace('(subpath "/Users/dev/repo")', '(subpath "/")'),
-      darwinScope,
-    )).toBe(false);
-
-    // Genuine Codex & Pi policies with writable host roots + write-denied protected subpaths pass;
-    // re-allowing a protected subdir or stripping the deny rule fails closed.
-    for (const host of ['codex', 'pi'] as const) {
-      const hostProfile = buildSeatSandboxProfile({
-        host,
-        editScope: 'workspace',
-        homeDir: '/Users/dev',
-        tmpDir: '/tmp',
-        repoRoot: '/Users/dev/repo',
-      });
-      const hostProtected = [...hostProfile.protectedWriteDirs, ...hostProfile.protectedWriteFiles];
-      const hostScope: SeatSandboxAuthorizedScope = {
-        homeDir: hostProfile.homeDir,
-        allowedWritableDirs: hostProfile.writableDirs,
-        allowedWritableFiles: hostProfile.writableLiteralFiles,
-        protectedWritePaths: hostProtected,
-        requiredReadOnlyDirs: hostProfile.protectedWriteDirs.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
-        requiredReadOnlyFiles: hostProfile.protectedWriteFiles.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
-      };
-      const hostSbpl = renderSeatbeltProfile(hostProfile);
-      expect(isSeatSandboxPolicyTextValid(hostSbpl, hostScope)).toBe(true);
-      if (host === 'codex') {
-        expect(isSeatSandboxPolicyTextValid(
-          `${hostSbpl}\n(allow file-write* (subpath "/Users/dev/.codex/skills/my-skill"))\n`,
-          hostScope,
-        )).toBe(false);
-        expect(isSeatSandboxPolicyTextValid(
-          hostSbpl.replace('  (literal "/Users/dev/.codex/config.toml")\n', ''),
-          hostScope,
-        )).toBe(false);
-        // A literal deny on a protected directory does not protect its subtree and must fail closed.
-        expect(isSeatSandboxPolicyTextValid(
-          hostSbpl.replace('(subpath "/Users/dev/.codex/skills")', '(literal "/Users/dev/.codex/skills")'),
-          hostScope,
-        )).toBe(false);
-      }
-    }
-
+  test('validates Linux /proc/self/mountinfo strictly against authorized scope (fail-closed)', () => {
     const linuxScope: SeatSandboxAuthorizedScope = {
       homeDir: '/home/dev',
       allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.claude/sessions'],
@@ -1174,7 +1098,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     })).toBe(true);
   });
 
-  test('detectActiveSeatSandbox fails closed on missing scope, spoofed markers, out-of-scope mounts/policies, and Windows', () => {
+  test('detectActiveSeatSandbox verifies Linux mountinfo and fails closed on macOS, Windows, missing scope, env overrides, and out-of-scope mounts', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-detect-')));
     try {
       const home = join(root, 'home');
@@ -1195,147 +1119,81 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       });
       if (prepared.platform !== 'darwin') throw new Error('Expected darwin');
 
-      // Windows always returns null regardless of env markers.
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath, HOME: home, TMPDIR: root }, {
-        platform: 'win32',
-        repoRoot: repo,
-        host: 'claude',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      // macOS and Windows always fail closed (null): macOS Seatbelt exposes no kernel introspection API
+      // to prove the active profile matches the env pointer, so PreToolUse.bash keeps defense-in-depth.
+      const darwinEnv = { [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath, HOME: home };
+      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', repoRoot: repo, host: 'claude' })).toBeNull();
+      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'win32', repoRoot: repo, host: 'claude' })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'win32',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw - tmpfs tmpfs rw`,
       })).toBeNull();
 
-      // Missing repoRoot/host scope always fails closed on both darwin and linux.
-      const darwinEnv = { [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath, HOME: home, TMPDIR: root };
-      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', probeDarwinSeatbelt: () => true })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
-        platform: 'linux',
-        readLinuxMountInfo: () => `29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw\n`,
-      })).toBeNull();
-
-      // macOS: requires valid 0400 non-symlink in-scope policy file AND kernel probe returning true.
-      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', repoRoot: repo, host: 'claude', probeDarwinSeatbelt: () => true })).toBe('darwin');
-      expect(detectActiveSeatSandbox(darwinEnv, { platform: 'darwin', repoRoot: repo, host: 'claude', probeDarwinSeatbelt: () => false })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', HOME: home, TMPDIR: root }, { platform: 'darwin', repoRoot: repo, host: 'claude', probeDarwinSeatbelt: () => true })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath, HOME: home, TMPDIR: root }, { platform: 'darwin', repoRoot: repo, host: 'claude', probeDarwinSeatbelt: () => true })).toBeNull();
-
-      const writablePolicy = join(root, 'writable.sb');
-      writeFileSync(writablePolicy, prepared.policyText, { mode: 0o600 });
-      chmodSync(writablePolicy, 0o600);
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: writablePolicy, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'claude',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-
-      const linkPolicy = join(root, 'link.sb');
-      symlinkSync(prepared.policyPath, linkPolicy);
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: linkPolicy, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'claude',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-
-      const invalidPolicy = join(root, 'invalid.sb');
-      writeFileSync(invalidPolicy, '(version 1)\n(allow default)\n', { mode: 0o400 });
-      chmodSync(invalidPolicy, 0o400);
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: invalidPolicy, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'claude',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-
-      const outOfScopePolicy = join(root, 'out-of-scope.sb');
-      writeFileSync(
-        outOfScopePolicy,
-        prepared.policyText.replace(`(subpath ${JSON.stringify(repo)})`, `(subpath ${JSON.stringify(repo)})\n  (subpath "/data")`),
-        { mode: 0o400 },
-      );
-      chmodSync(outOfScopePolicy, 0o400);
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: outOfScopePolicy, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'claude',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-
-      // macOS Codex policy replacing protected dir (subpath ...) deny with (literal ...) must fail closed.
-      const preparedCodex = prepareSeatSandboxLaunch({
-        host: 'codex',
-        editScope: 'workspace',
-        homeDir: home,
-        tmpDir: root,
-        repoRoot: repo,
-        policyDir: policies,
-        commandArgv: ['/bin/true'],
-        platform: 'darwin',
-      });
-      if (preparedCodex.platform !== 'darwin') throw new Error('Expected darwin');
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: preparedCodex.policyPath, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'codex',
-        probeDarwinSeatbelt: () => true,
-      })).toBe('darwin');
-      const literalDirDenyPolicy = join(root, 'literal-dir-deny.sb');
-      const codexSkillsPath = join(home, '.codex/skills');
-      writeFileSync(
-        literalDirDenyPolicy,
-        preparedCodex.policyText.replace(`(subpath ${JSON.stringify(codexSkillsPath)})`, `(literal ${JSON.stringify(codexSkillsPath)})`),
-        { mode: 0o400 },
-      );
-      chmodSync(literalDirDenyPolicy, 0o400);
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'darwin', [SEAT_SANDBOX_POLICY_ENV]: literalDirDenyPolicy, HOME: home, TMPDIR: root }, {
-        platform: 'darwin',
-        repoRoot: repo,
-        host: 'codex',
-        probeDarwinSeatbelt: () => true,
-      })).toBeNull();
-
-      // Linux: verifies mountinfo against canonical HOME and authorized writable scope.
+      // Missing repoRoot/host scope always fails closed on Linux.
       const linuxMountOk = [
         '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
         `44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw`,
         `45 29 8:1 ${repo} ${repo} rw,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        readLinuxMountInfo: () => linuxMountOk,
+      })).toBeNull();
+
+      // Linux: verifies mountinfo against canonical HOME and authorized writable scope.
       const linuxMountExtraData = `${linuxMountOk}\n46 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw\n`;
       const linuxMountBad = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountOk,
       })).toBe('linux');
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountExtraData,
       })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountBad,
       })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => null,
       })).toBeNull();
-      expect(detectActiveSeatSandbox({ HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountOk,
+      })).toBeNull();
+
+      // Custom config-dir / REPO_HARNESS_HOME env overrides fail closed so they cannot authorize /data.
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, CODEX_HOME: '/data' }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'codex',
+        readLinuxMountInfo: () => linuxMountExtraData,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, CLAUDE_CONFIG_DIR: '/data' }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountExtraData,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, REPO_HARNESS_HOME: '/data' }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountExtraData,
       })).toBeNull();
 
       // Linux: existing protected file inside writable host dir requires an ro overlay mount.
@@ -1345,13 +1203,13 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       writeFileSync(piSettings, '{}\n');
       const piMountWithoutRo = `${linuxMountOk}\n47 44 8:1 ${piAgentDir} ${piAgentDir} rw,relatime - ext4 /dev/sda1 rw\n`;
       const piMountWithRo = `${piMountWithoutRo}48 47 8:1 ${piSettings} ${piSettings} ro,relatime - ext4 /dev/sda1 rw\n`;
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'pi',
         readLinuxMountInfo: () => piMountWithoutRo,
       })).toBeNull();
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'pi',
@@ -1369,13 +1227,13 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         `48 47 8:1 ${codexSkills} ${codexSkills} ro,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');
       const codexMountWritableSubmount = `${codexMountClean}\n49 48 8:1 ${codexMySkill} ${codexMySkill} rw,relatime - ext4 /dev/sda1 rw\n`;
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'codex',
         readLinuxMountInfo: () => codexMountClean,
       })).toBe('linux');
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'codex',
@@ -1399,7 +1257,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         `45 29 8:1 ${wtRepo} ${wtRepo} rw,relatime - ext4 /dev/sda1 rw`,
         `46 29 8:1 ${mainGitDir} ${mainGitDir} rw,relatime - ext4 /dev/sda1 rw`,
       ].join('\n');
-      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: wtRepo,
         host: 'claude',
@@ -1410,7 +1268,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     }
   });
 
-  test.skipIf(process.platform !== 'darwin')('live macOS kernel probe distinguishes real Seatbelt from unsandboxed and permissive Seatbelt processes', () => {
+  test.skipIf(process.platform !== 'darwin')('live macOS Seatbelt process still fails closed in detectActiveSeatSandbox so bash hook keeps defense-in-depth', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'seat-sandbox-probe-live-')));
     try {
       const home = join(root, 'home');
@@ -1440,27 +1298,13 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         [SEAT_SANDBOX_ENV]: 'darwin',
         [SEAT_SANDBOX_POLICY_ENV]: prepared.policyPath,
       };
-
-      // 1. Outside Seatbelt with spoofed marker + real 0400 policy -> null.
-      expect(detectActiveSeatSandbox(markerEnv, { repoRoot: repo, host: 'claude' })).toBeNull();
-
-      // 2. Inside a permissive (allow default) Seatbelt sandbox -> null.
-      const permissive = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', process.execPath, '-e', probeScript], {
-        cwd: repo,
-        env: markerEnv,
-        encoding: 'utf8',
-      });
-      expect(permissive.status, permissive.stderr).toBe(0);
-      expect(permissive.stdout).toBe('null');
-
-      // 3. Inside real repo-harness Seatbelt policy -> "darwin".
       const real = spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
         cwd: repo,
         env: markerEnv,
         encoding: 'utf8',
       });
       expect(real.status, real.stderr).toBe(0);
-      expect(real.stdout).toBe('"darwin"');
+      expect(real.stdout).toBe('null');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

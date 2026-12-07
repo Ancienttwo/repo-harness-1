@@ -296,30 +296,26 @@ Seat launches on macOS and Linux run inside an OS-level I1/I2 sandbox. On macOS,
 and isolates `$HOME` with `--tmpfs` (`REPO_HARNESS_SEAT_SANDBOX=linux`).
 
 Before `PreToolUse.bash` reduces its check, `detectActiveSeatSandbox` verifies
-kernel enforcement and writable scope directly:
+active kernel restrictions directly:
 
-- On macOS, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=darwin`, validates the
-  owned `0400` regular `.sb` policy file and every `(allow file-write* ...)`
-  target against the authorized seat scope, and probes nested
-  `/usr/bin/sandbox-exec` application (which the kernel refuses with exit 71
-  inside a restrictive Seatbelt profile).
-- On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux` and verifies from
-  `/proc/self/mountinfo` that the topmost `/` mount is `ro`, the topmost `$HOME`
-  mount is `tmpfs`, every topmost writable mount stays within the authorized seat
-  scope, and existing protected files inside writable host directories stay
-  covered by `ro` mounts.
+- On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux` and reads
+  `/proc/self/mountinfo` to verify that the topmost `/` mount is `ro`, the
+  topmost `$HOME` mount is `tmpfs`, every topmost writable mount stays within
+  the authorized seat scope with no writable mount at or beneath protected
+  paths, and existing protected files and directories inside writable host
+  roots stay covered by `ro` mounts. When verified, `PreToolUse.bash` runs the
+  thin advisory layer (`sandboxedBashSafetyDenial`), keeping
+  `RecursiveDeleteGuard` and `CredentialGuard` while the Linux kernel enforces
+  I2 out-of-root file writes and deletes.
+- On macOS, Seatbelt enforces I1/I2 at the kernel level for every seat launch,
+  but macOS exposes no kernel API to inspect the active Seatbelt profile of the
+  current process. `detectActiveSeatSandbox` therefore fails closed on macOS so
+  `PreToolUse.bash` retains full `bashSafetyDenial` as defense-in-depth.
 
-When kernel verification succeeds, `PreToolUse.bash` runs the thin advisory layer
-(`sandboxedBashSafetyDenial`). That layer keeps `RecursiveDeleteGuard` and
-`CredentialGuard` (environment dumps, active-host auth files, macOS Keychain
-`security` commands, and mid-session `.env*` files) while the OS kernel enforces
-I2 out-of-root file writes and deletes.
-
-When kernel verification fails, when an out-of-scope writable mount or rule is
-present, or in unsandboxed interactive sessions, spoofed environment markers, or
-Windows sessions, `PreToolUse.bash` keeps the full `bashSafetyDenial` (or
-`windowsAntigravitySafetyDenial`) guard. `PreToolUse.edit` remains active on all
-sessions and hosts.
+Unsandboxed interactive sessions, spoofed environment markers, out-of-scope
+writable mounts, custom host-config directory overrides, and Windows sessions
+also keep the full `bashSafetyDenial` (or `windowsAntigravitySafetyDenial`)
+guard. `PreToolUse.edit` remains active on all sessions and hosts.
 
 The `edit-guard-scope` SessionStart section tells the Agent this scope on every
 host, also when Effective State is unavailable.

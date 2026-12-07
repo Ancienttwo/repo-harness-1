@@ -1328,13 +1328,13 @@ function advisoryBashDenial(
 }
 
 /**
- * Thin PreToolUse.bash advisory layer used only when an OS seat sandbox
- * (`darwin` Seatbelt or `linux` `bwrap`) is verified active by the kernel (#4049).
+ * Thin PreToolUse.bash advisory layer used only when Linux `bwrap` isolation is
+ * verified active directly from `/proc/self/mountinfo` (#4049).
  *
  * Keeps `RecursiveDeleteGuard` and `CredentialGuard` (env dumps, active host's
- * own auth file, macOS Keychain `security` CLI per A1, and mid-session `.env*`)
- * while delegating I2 out-of-root file write/delete enforcement (`UserFileGuard`)
- * to the OS kernel.
+ * own auth file, Keychain `security` CLI, and mid-session `.env*`) while
+ * delegating I2 out-of-root file write/delete enforcement (`UserFileGuard`) to
+ * the Linux kernel.
  */
 export function sandboxedBashSafetyDenial(command: string, cwd: string | null, scope: SafetyScope): Denial | null {
   return advisoryBashDenial(simpleCommands(command, cwd), scope.repoRoot);

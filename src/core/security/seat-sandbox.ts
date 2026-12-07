@@ -775,15 +775,15 @@ export function buildLandlockRuleset(profile: SeatSandboxProfileV1): SeatLandloc
 
 export interface SeatSandboxAuthorizedScope {
   readonly homeDir: string;
-  /** Canonical directories inside which writable mounts or SBPL write rules are permitted. */
+  /** Canonical directories inside which writable Linux mounts are permitted. */
   readonly allowedWritableDirs: readonly string[];
-  /** Canonical literal file or socket paths permitted for writable bind mounts or SBPL write rules. */
+  /** Canonical literal file or socket paths permitted for writable Linux bind mounts. */
   readonly allowedWritableFiles?: readonly string[];
-  /** Protected write dirs/files that must never be targeted by writable mounts or SBPL write rules. */
+  /** Protected write dirs/files that must never be targeted by writable mounts. */
   readonly protectedWritePaths?: readonly string[];
-  /** Protected directories inside writable dirs requiring covering `subpath` write-deny on macOS and `ro` mount on Linux. */
+  /** Existing protected directories inside writable dirs requiring a `ro` deepest covering mount on Linux. */
   readonly requiredReadOnlyDirs?: readonly string[];
-  /** Protected files inside writable dirs requiring covering `subpath`/`literal` write-deny on macOS and `ro` mount on Linux. */
+  /** Existing protected files inside writable dirs requiring a `ro` deepest covering mount on Linux. */
   readonly requiredReadOnlyFiles?: readonly string[];
 }
 
@@ -865,250 +865,6 @@ function isProtectedTarget(target: string, scope: NormalizedAuthorizedScope): bo
     || scope.requiredReadOnlyFiles.some(p => isUnderOrEqual(target, p));
 }
 
-type SbplExpr =
-  | { readonly kind: 'atom'; readonly value: string }
-  | { readonly kind: 'string'; readonly value: string }
-  | { readonly kind: 'regex'; readonly value: string }
-  | { readonly kind: 'list'; readonly items: readonly SbplExpr[] };
-
-const SBPL_FORBIDDEN_DELIMITERS = new Set(["'", '`', ',', '[', ']']);
-const SBPL_ATOM_STOP = new Set([' ', '\t', '\r', '\n', '(', ')', '"', ';', '#', "'", '`', ',', '[', ']']);
-
-function parseSbplForms(source: string): readonly SbplExpr[] | null {
-  const topLevel: SbplExpr[] = [];
-  const stack: SbplExpr[][] = [];
-  const pushExpr = (expr: SbplExpr): void => {
-    if (stack.length > 0) stack[stack.length - 1]!.push(expr);
-    else topLevel.push(expr);
-  };
-
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-      i += 1;
-      continue;
-    }
-    if (ch === ';') {
-      const nl = source.indexOf('\n', i + 1);
-      i = nl < 0 ? len : nl + 1;
-      continue;
-    }
-    if (ch === '(') {
-      stack.push([]);
-      i += 1;
-      continue;
-    }
-    if (ch === ')') {
-      const items = stack.pop();
-      if (items === undefined) return null;
-      pushExpr({ kind: 'list', items });
-      i += 1;
-      continue;
-    }
-    if (ch === '#') {
-      if (i + 1 >= len || source[i + 1] !== '"') return null;
-      const start = i + 2;
-      let j = start;
-      let closed = false;
-      while (j < len) {
-        const c = source[j]!;
-        if (c === '\0' || c === '\n' || c === '\r') return null;
-        if (c === '\\') {
-          if (j + 1 >= len) return null;
-          j += 2;
-          continue;
-        }
-        if (c === '"') {
-          closed = true;
-          break;
-        }
-        j += 1;
-      }
-      if (!closed) return null;
-      pushExpr({ kind: 'regex', value: source.slice(start, j) });
-      i = j + 1;
-      continue;
-    }
-    if (ch === '"') {
-      let j = i + 1;
-      let closed = false;
-      while (j < len) {
-        const c = source[j]!;
-        if (c === '\0' || c === '\n' || c === '\r') return null;
-        if (c === '\\') {
-          if (j + 1 >= len) return null;
-          j += 2;
-          continue;
-        }
-        if (c === '"') {
-          closed = true;
-          break;
-        }
-        j += 1;
-      }
-      if (!closed) return null;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(source.slice(i, j + 1));
-      } catch {
-        return null;
-      }
-      if (typeof parsed !== 'string') return null;
-      pushExpr({ kind: 'string', value: parsed });
-      i = j + 1;
-      continue;
-    }
-    if (SBPL_FORBIDDEN_DELIMITERS.has(ch)) return null;
-
-    const start = i;
-    while (i < len && !SBPL_ATOM_STOP.has(source[i]!)) {
-      i += 1;
-    }
-    if (i === start) return null;
-    pushExpr({ kind: 'atom', value: source.slice(start, i) });
-  }
-
-  return stack.length === 0 ? topLevel : null;
-}
-
-function isExactTwoAtomList(expr: SbplExpr, first: string, second: string): boolean {
-  return expr.kind === 'list'
-    && expr.items.length === 2
-    && expr.items[0]!.kind === 'atom'
-    && expr.items[0]!.value === first
-    && expr.items[1]!.kind === 'atom'
-    && expr.items[1]!.value === second;
-}
-
-function isFixedDevWritePredicate(predKind: string, predArg: SbplExpr): boolean {
-  if (predKind === 'literal' && predArg.kind === 'string') {
-    return predArg.value === '/dev/null' || predArg.value === '/dev/tty' || predArg.value === '/dev/ptmx';
-  }
-  if (predKind === 'subpath' && predArg.kind === 'string') {
-    return predArg.value === '/dev/fd';
-  }
-  if (predKind === 'regex' && predArg.kind === 'regex') {
-    return predArg.value === '^/dev/ttys[0-9]+$';
-  }
-  return false;
-}
-
-/**
- * Verify via full S-expression parsing that a macOS Seatbelt `.sb` policy file
- * carries the repo-harness header, `(version 1)`, `(allow default)`,
- * `(deny file-write*)`, and ONLY recognized `file-write*` / `file-read-data`
- * rules without unconditional, multi-line-smuggled, or out-of-scope write
- * allowances.
- *
- * When `scope` is provided, every `(allow file-write* ...)` predicate is
- * checked against `scope.allowedWritableDirs`, `scope.allowedWritableFiles`,
- * and `scope.protectedWritePaths`, and last-rule-wins replay verifies every
- * path in `scope.requiredReadOnlyPaths` ends write-denied.
- */
-export function isSeatSandboxPolicyTextValid(policyText: string, scope?: SeatSandboxAuthorizedScope): boolean {
-  if (!policyText.startsWith(`${SEAT_SANDBOX_SBPL_HEADER}\n`)) return false;
-  const forms = parseSbplForms(policyText.slice(SEAT_SANDBOX_SBPL_HEADER.length + 1));
-  if (forms === null || forms.length < 5) return false;
-  if (!isExactTwoAtomList(forms[0]!, 'version', '1')) return false;
-  if (!isExactTwoAtomList(forms[1]!, 'allow', 'default')) return false;
-  if (!isExactTwoAtomList(forms[2]!, 'deny', 'file-write*')) return false;
-
-  const normalized = scope === undefined ? null : normalizeAuthorizedScope(scope);
-  if (scope !== undefined && normalized === null) return false;
-
-  let seenAllowFileWrite = false;
-  let seenDenyFileReadData = false;
-  const roDirDenied = new Map<string, boolean>();
-  const roFileDenied = new Map<string, boolean>();
-  if (normalized !== null) {
-    for (const roDir of normalized.requiredReadOnlyDirs) {
-      roDirDenied.set(roDir, true);
-    }
-    for (const roFile of normalized.requiredReadOnlyFiles) {
-      roFileDenied.set(roFile, true);
-    }
-  }
-
-  for (let idx = 3; idx < forms.length; idx += 1) {
-    const form = forms[idx]!;
-    if (form.kind !== 'list' || form.items.length < 3) return false;
-    const actionExpr = form.items[0]!;
-    const opExpr = form.items[1]!;
-    if (actionExpr.kind !== 'atom' || opExpr.kind !== 'atom') return false;
-    const action = actionExpr.value;
-    const op = opExpr.value;
-    if ((action !== 'allow' && action !== 'deny') || (op !== 'file-write*' && op !== 'file-read-data')) {
-      return false;
-    }
-
-    if (action === 'allow' && op === 'file-write*') seenAllowFileWrite = true;
-    if (action === 'deny' && op === 'file-read-data') seenDenyFileReadData = true;
-
-    for (let p = 2; p < form.items.length; p += 1) {
-      const pred = form.items[p]!;
-      if (pred.kind !== 'list' || pred.items.length !== 2) return false;
-      const predKindExpr = pred.items[0]!;
-      const predArg = pred.items[1]!;
-      if (predKindExpr.kind !== 'atom') return false;
-      const predKind = predKindExpr.value;
-      if (predKind === 'literal' || predKind === 'subpath') {
-        if (predArg.kind !== 'string') return false;
-      } else if (predKind === 'regex') {
-        if (predArg.kind !== 'regex') return false;
-      } else {
-        return false;
-      }
-
-      if (action === 'allow' && op === 'file-write*') {
-        if (isFixedDevWritePredicate(predKind, predArg)) continue;
-        if (predKind === 'regex' || predArg.kind !== 'string') return false;
-        if (!isCanonicalPosixPath(predArg.value, true)) return false;
-        if (normalized !== null) {
-          if (isProtectedTarget(predArg.value, normalized)) return false;
-          const ok = predKind === 'subpath'
-            ? normalized.allowedDirs.some(dir => dirAuthorizesSandboxTarget(dir, predArg.value, normalized.homeDir))
-            : isTargetAuthorized(predArg.value, normalized);
-          if (!ok) return false;
-          for (const roDir of normalized.requiredReadOnlyDirs) {
-            if (predKind === 'subpath' && isUnderOrEqual(roDir, predArg.value)) {
-              roDirDenied.set(roDir, false);
-            }
-          }
-          for (const roFile of normalized.requiredReadOnlyFiles) {
-            if ((predKind === 'subpath' && isUnderOrEqual(roFile, predArg.value))
-              || (predKind === 'literal' && predArg.value === roFile)) {
-              roFileDenied.set(roFile, false);
-            }
-          }
-        }
-      } else if (action === 'deny' && op === 'file-write*' && normalized !== null && predArg.kind === 'string') {
-        for (const roDir of normalized.requiredReadOnlyDirs) {
-          if (predKind === 'subpath' && isUnderOrEqual(roDir, predArg.value)) {
-            roDirDenied.set(roDir, true);
-          }
-        }
-        for (const roFile of normalized.requiredReadOnlyFiles) {
-          if ((predKind === 'subpath' && isUnderOrEqual(roFile, predArg.value))
-            || (predKind === 'literal' && predArg.value === roFile)) {
-            roFileDenied.set(roFile, true);
-          }
-        }
-      }
-    }
-  }
-
-  if (!seenAllowFileWrite || !seenDenyFileReadData) return false;
-  for (const denied of roDirDenied.values()) {
-    if (!denied) return false;
-  }
-  for (const denied of roFileDenied.values()) {
-    if (!denied) return false;
-  }
-  return true;
-}
-
 function unescapeProcMountField(value: string): string {
   return value.replace(/\\([0-7]{3})/gu, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
 }
@@ -1125,8 +881,8 @@ function mountCoversPath(target: string, mountPoint: string): boolean {
  *    an ephemeral `tmpfs` at `homeDir`, `homeDir/.ssh`, or `/tmp`, or is within
  *    `scope.allowedWritableDirs` / `scope.allowedWritableFiles` and NOT equal
  *    to or beneath any protected or required read-only path.
- * 3. Every path in `scope.requiredReadOnlyPaths` is covered by a read-only
- *    deepest mount.
+ * 3. Every path in `scope.requiredReadOnlyDirs` and `scope.requiredReadOnlyFiles`
+ *    is covered by a read-only deepest mount.
  */
 export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSandboxAuthorizedScope): boolean {
   const normalized = normalizeAuthorizedScope(scope);
