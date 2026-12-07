@@ -1265,7 +1265,7 @@ function resolveAuthorizedSandboxScope(input: {
     const allowedWritableDirs = [...new Set([
       ...profile.writableDirs,
       canonicalOsTmp,
-      ...(canonicalPosixTmp !== null ? [canonicalPosixTmp] : []),
+      ...(canonicalPosixTmp !== null ? [join(canonicalPosixTmp, 'rh-triage')] : []),
       ...repoHarnessSandboxWritableDirs(canonicalRhHome),
       ...discoverOptionalHostWritableDirs(input.host, canonicalHome, input.platform),
       ...(verifiedGitCommonDir !== null ? [verifiedGitCommonDir] : []),
@@ -1277,13 +1277,16 @@ function resolveAuthorizedSandboxScope(input: {
       ...(linuxSocket !== null ? [linuxSocket] : []),
     ])].filter(file => file !== '/' && file !== canonicalHome);
 
+    const protectedWritePaths = [...new Set([
+      ...profile.protectedWriteDirs,
+      ...profile.protectedWriteFiles,
+    ])];
+
     const requiredReadOnlyPaths: string[] = [];
-    if (input.platform === 'linux') {
-      for (const protectedPath of [...profile.protectedWriteDirs, ...profile.protectedWriteFiles]) {
-        if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedPath, canonicalHome))) continue;
-        if (lstatSync(protectedPath, { throwIfNoEntry: false }) !== undefined) {
-          requiredReadOnlyPaths.push(protectedPath);
-        }
+    for (const protectedPath of protectedWritePaths) {
+      if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedPath, canonicalHome))) continue;
+      if (input.platform === 'darwin' || lstatSync(protectedPath, { throwIfNoEntry: false }) !== undefined) {
+        requiredReadOnlyPaths.push(protectedPath);
       }
     }
 
@@ -1291,6 +1294,7 @@ function resolveAuthorizedSandboxScope(input: {
       homeDir: canonicalHome,
       allowedWritableDirs,
       allowedWritableFiles,
+      protectedWritePaths,
       requiredReadOnlyPaths,
     };
   } catch {

@@ -1009,6 +1009,7 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       homeDir: profile.homeDir,
       allowedWritableDirs: profile.writableDirs,
       allowedWritableFiles: profile.writableLiteralFiles,
+      protectedWritePaths: [...profile.protectedWriteDirs, ...profile.protectedWriteFiles],
     };
     const validSbpl = renderSeatbeltProfile(profile);
     expect(isSeatSandboxPolicyTextValid(validSbpl)).toBe(true);
@@ -1019,6 +1020,12 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write*)\n`, darwinScope)).toBe(false);
     expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow default)\n`, darwinScope)).toBe(false);
     expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write* (subpath "/data"))\n`, darwinScope)).toBe(false);
+    // Multi-line split write allowance, alternate file-write ops, imports, and split allow default must fail closed.
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow\n  file-write*\n  (subpath "/data"))\n`, darwinScope)).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow\n  default)\n`, darwinScope)).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file-write-data (subpath "/data"))\n`, darwinScope)).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(allow file* (subpath "/data"))\n`, darwinScope)).toBe(false);
+    expect(isSeatSandboxPolicyTextValid(`${validSbpl}\n(import "bsd.sb")\n`, darwinScope)).toBe(false);
     expect(isSeatSandboxPolicyTextValid(
       validSbpl.replace('(subpath "/Users/dev/repo")', '(subpath "/Users/dev/repo")\n  (subpath "/data")'),
       darwinScope,
@@ -1027,6 +1034,38 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       validSbpl.replace('(subpath "/Users/dev/repo")', '(subpath "/")'),
       darwinScope,
     )).toBe(false);
+
+    // Genuine Codex & Pi policies with writable host roots + write-denied protected subpaths pass;
+    // re-allowing a protected subdir or stripping the deny rule fails closed.
+    for (const host of ['codex', 'pi'] as const) {
+      const hostProfile = buildSeatSandboxProfile({
+        host,
+        editScope: 'workspace',
+        homeDir: '/Users/dev',
+        tmpDir: '/tmp',
+        repoRoot: '/Users/dev/repo',
+      });
+      const hostProtected = [...hostProfile.protectedWriteDirs, ...hostProfile.protectedWriteFiles];
+      const hostScope: SeatSandboxAuthorizedScope = {
+        homeDir: hostProfile.homeDir,
+        allowedWritableDirs: hostProfile.writableDirs,
+        allowedWritableFiles: hostProfile.writableLiteralFiles,
+        protectedWritePaths: hostProtected,
+        requiredReadOnlyPaths: hostProtected.filter(p => hostProfile.writableDirs.some(d => p === d || p.startsWith(`${d}/`))),
+      };
+      const hostSbpl = renderSeatbeltProfile(hostProfile);
+      expect(isSeatSandboxPolicyTextValid(hostSbpl, hostScope)).toBe(true);
+      if (host === 'codex') {
+        expect(isSeatSandboxPolicyTextValid(
+          `${hostSbpl}\n(allow file-write* (subpath "/Users/dev/.codex/skills/my-skill"))\n`,
+          hostScope,
+        )).toBe(false);
+        expect(isSeatSandboxPolicyTextValid(
+          hostSbpl.replace('  (literal "/Users/dev/.codex/config.toml")\n', ''),
+          hostScope,
+        )).toBe(false);
+      }
+    }
 
     const linuxScope: SeatSandboxAuthorizedScope = {
       homeDir: '/home/dev',
@@ -1069,7 +1108,8 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       allowedWritableDirs: ['/tmp', '/tmp/t/repo', '/tmp/t/home/.claude/sessions'],
     })).toBe(false);
 
-    // Protected files inside writable host directories must remain covered by an ro mount.
+    // Protected files inside writable host directories must remain covered by an ro mount,
+    // and writable submounts beneath protected directories (e.g. ~/.codex/skills/my-skill) must fail closed.
     const piMountMissingRo = [
       '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
       '44 29 0:42 / /home/dev rw,nosuid - tmpfs tmpfs rw',
@@ -1078,11 +1118,26 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     const piScope: SeatSandboxAuthorizedScope = {
       homeDir: '/home/dev',
       allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.pi/agent'],
+      protectedWritePaths: ['/home/dev/.pi/agent/extensions', '/home/dev/.pi/agent/settings.json'],
       requiredReadOnlyPaths: ['/home/dev/.pi/agent/settings.json'],
     };
     expect(isLinuxSeatSandboxMountInfo(piMountMissingRo, piScope)).toBe(false);
     const piMountWithRo = `${piMountMissingRo}\n46 45 8:1 /home/dev/.pi/agent/settings.json /home/dev/.pi/agent/settings.json ro,relatime - ext4 /dev/sda1 rw`;
     expect(isLinuxSeatSandboxMountInfo(piMountWithRo, piScope)).toBe(true);
+
+    const codexSubmountUnderProtected = [
+      '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+      '44 29 0:42 / /home/dev rw,nosuid - tmpfs tmpfs rw',
+      '45 44 8:1 /home/dev/.codex /home/dev/.codex rw,relatime - ext4 /dev/sda1 rw',
+      '46 45 8:1 /home/dev/.codex/skills /home/dev/.codex/skills ro,relatime - ext4 /dev/sda1 rw',
+      '47 46 8:1 /home/dev/.codex/skills/my-skill /home/dev/.codex/skills/my-skill rw,relatime - ext4 /dev/sda1 rw',
+    ].join('\n');
+    expect(isLinuxSeatSandboxMountInfo(codexSubmountUnderProtected, {
+      homeDir: '/home/dev',
+      allowedWritableDirs: ['/home/dev/repo', '/tmp', '/home/dev/.codex'],
+      protectedWritePaths: ['/home/dev/.codex/skills'],
+      requiredReadOnlyPaths: ['/home/dev/.codex/skills'],
+    })).toBe(false);
 
     const rwRootMountInfo = [
       '29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
@@ -1263,6 +1318,30 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         host: 'pi',
         readLinuxMountInfo: () => piMountWithRo,
       })).toBe('linux');
+
+      // Linux: writable submount beneath a read-only protected directory (~/.codex/skills/my-skill) fails closed.
+      const codexDir = join(home, '.codex');
+      const codexSkills = join(codexDir, 'skills');
+      const codexMySkill = join(codexSkills, 'my-skill');
+      mkdirSync(codexMySkill, { recursive: true });
+      const codexMountClean = [
+        linuxMountOk,
+        `47 44 8:1 ${codexDir} ${codexDir} rw,relatime - ext4 /dev/sda1 rw`,
+        `48 47 8:1 ${codexSkills} ${codexSkills} ro,relatime - ext4 /dev/sda1 rw`,
+      ].join('\n');
+      const codexMountWritableSubmount = `${codexMountClean}\n49 48 8:1 ${codexMySkill} ${codexMySkill} rw,relatime - ext4 /dev/sda1 rw\n`;
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'codex',
+        readLinuxMountInfo: () => codexMountClean,
+      })).toBe('linux');
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, TMPDIR: root }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'codex',
+        readLinuxMountInfo: () => codexMountWritableSubmount,
+      })).toBeNull();
 
       // Linked git worktree: bidirectional .git <-> gitdir/commondir authorizes common .git writable mount.
       const mainGitDir = join(root, 'main-repo/.git');

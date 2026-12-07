@@ -1092,6 +1092,25 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         expect(denied.exitCode).toBe(2);
         expect(denied.stderr).toContain('[UserFileGuard]');
       }
+
+      // Writable submount beneath a read-only protected host directory (~/.codex/skills/my-skill) fails closed.
+      const codexDir = join(home, '.codex');
+      const codexSkills = join(codexDir, 'skills');
+      const codexSkillChild = join(codexSkills, 'my-skill');
+      mkdirSync(codexSkillChild, { recursive: true });
+      const codexBadSubmount = [
+        validMountInfo,
+        `47 44 8:1 ${codexDir} ${codexDir} rw,relatime - ext4 /dev/sda1 rw`,
+        `48 47 8:1 ${codexSkills} ${codexSkills} ro,relatime - ext4 /dev/sda1 rw`,
+        `49 48 8:1 ${codexSkillChild} ${codexSkillChild} rw,relatime - ext4 /dev/sda1 rw`,
+      ].join('\n');
+      const codexDenied = runBashMutationGuard(
+        { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env },
+        'linux',
+        { readLinuxMountInfo: () => codexBadSubmount },
+      );
+      expect(codexDenied.exitCode).toBe(2);
+      expect(codexDenied.stderr).toContain('[UserFileGuard]');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
