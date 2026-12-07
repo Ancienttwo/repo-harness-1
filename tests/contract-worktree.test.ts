@@ -1231,7 +1231,7 @@ describe('W2/W3/W4 start and closeout ownership', () => {
     } finally { f.cleanup(); }
   }, 15000);
 
-  test.skipIf(process.platform === 'win32')('bootstrap links dependencies with the copyfile backend and stops start when the install fails', () => {
+  test.skipIf(process.platform === 'win32')('bootstrap retries a failed install once with the copyfile backend and stops start when both fail', () => {
     const f = fixture(); try {
       writeFileSync(join(f.cwd, 'package.json'), '{"name":"fixture","version":"1.0.0","dependencies":{"pkg":"1.0.0"}}\n');
       writeFileSync(join(f.cwd, 'bun.lock'), `${JSON.stringify({
@@ -1251,6 +1251,8 @@ describe('W2/W3/W4 start and closeout ownership', () => {
         `  echo "$*" >> ${shellQuote(calls)}`,
         '  mkdir -p node_modules/.bin',
         '  if [ "${STUB_BUN_INSTALL_FAIL:-0}" = "1" ]; then exit 1; fi',
+        // A cache filesystem without clonefile: only copyfile fills the global store.
+        '  if [ "${STUB_BUN_NO_CLONE:-0}" = "1" ] && [ "$3" != --backend=copyfile ]; then exit 1; fi',
         '  exit 0',
         'fi',
         `exec ${shellQuote(process.execPath)} "$@"`,
@@ -1261,12 +1263,20 @@ describe('W2/W3/W4 start and closeout ownership', () => {
       const failed = f.start([], { ...stubEnv, STUB_BUN_INSTALL_FAIL: '1' });
       expect(failed.status).toBe(1);
       expect(failed.stderr).toContain('bun install --frozen-lockfile failed');
+      expect(readFileSync(calls, 'utf8')).toBe('install --frozen-lockfile\ninstall --frozen-lockfile --backend=copyfile\n');
+
+      // The default backend comes first, so a hoisted install keeps clonefile or hardlink sharing.
+      rmSync(join(f.target, 'node_modules'), { recursive: true, force: true });
+      rmSync(calls);
+      const cloned = f.start([], stubEnv);
+      expect(cloned.status, cloned.stderr).toBe(0);
+      expect(readFileSync(calls, 'utf8')).toBe('install --frozen-lockfile\n');
 
       rmSync(join(f.target, 'node_modules'), { recursive: true, force: true });
-      const succeeded = f.start([], stubEnv);
-      expect(succeeded.status, succeeded.stderr).toBe(0);
-      // Without copyfile, a Bun cache on another volume cannot fill a new store entry (ENOTSUP).
-      expect(readFileSync(calls, 'utf8')).toBe('install --frozen-lockfile --backend=copyfile\ninstall --frozen-lockfile --backend=copyfile\n');
+      rmSync(calls);
+      const copied = f.start([], { ...stubEnv, STUB_BUN_NO_CLONE: '1' });
+      expect(copied.status, copied.stderr).toBe(0);
+      expect(readFileSync(calls, 'utf8')).toBe('install --frozen-lockfile\ninstall --frozen-lockfile --backend=copyfile\n');
       expect(existsSync(join(f.target, 'node_modules', '.rh-install-receipt.json'))).toBe(false);
     } finally { f.cleanup(); }
   }, 15000);

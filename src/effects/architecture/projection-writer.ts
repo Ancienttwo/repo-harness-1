@@ -146,7 +146,9 @@ export function syncWriterCheckout(checkoutRoot: string, runningHead: string, bu
     }
     if (installed !== target) {
       rmSync(markerPath, { force: true });
-      const install = runProcess(bun, ['install', '--frozen-lockfile', '--backend=copyfile'], { cwd: checkoutRoot, timeoutMs: FOLLOW_INTERVAL_MS });
+      // A global-store entry fails with ENOTSUP when the Bun cache filesystem lacks clonefile; Bun does not fall back there.
+      let install = runProcess(bun, ['install', '--frozen-lockfile'], { cwd: checkoutRoot, timeoutMs: FOLLOW_INTERVAL_MS });
+      if (install.status !== 0) install = runProcess(bun, ['install', '--frozen-lockfile', '--backend=copyfile'], { cwd: checkoutRoot, timeoutMs: FOLLOW_INTERVAL_MS });
       if (install.status !== 0) throw new Error(`bun install --frozen-lockfile failed: ${(install.stderr || install.error || '').trim()}`);
       writeFileSync(markerPath, `${target}\n`);
     }

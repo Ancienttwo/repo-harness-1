@@ -7,8 +7,8 @@ pathIgnorePatterns = ["_ref/**", "_ops/**", ".codegraph/**", ".understand-anythi
 # Every checkout and task worktree links its packages to one copy in Bun's global store
 # (<bun pm cache>/links), so a new worktree costs a few MB of links, not a full dependency tree.
 # Files under node_modules/ belong to the shared store: never edit them.
-# When the Bun cache is on another volume, run `bun install --backend=copyfile`:
-# the default clonefile cannot fill a new store entry across volumes (ENOTSUP).
+# If an install fails with ENOTSUP (clonefile), the Bun cache filesystem cannot clone (e.g. HFS+):
+# run `bun install --backend=copyfile` to fill the new store entries.
 [install]
 linker = "isolated"
 globalStore = true

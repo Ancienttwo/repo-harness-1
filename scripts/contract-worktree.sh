@@ -236,9 +236,11 @@ resolve_upstream_base() {
 
 bootstrap_worktree_runtime() {
   # A fresh linked worktree needs package-local dependencies for the
-  # verification gates. bunfig.toml links them to Bun's global store, so the
-  # worktree gets links, not copies. copyfile fills a missing store entry even
-  # when the Bun cache sits on another volume, where clonefile fails (ENOTSUP).
+  # verification gates. A repository whose bunfig.toml enables Bun's global
+  # store gets links, not copies. Bun fills a new store entry with clonefile and
+  # does not fall back when the cache filesystem lacks it (ENOTSUP, e.g. HFS+),
+  # so a failed install runs once more with the copyfile backend. The default
+  # backend stays first: copyfile would copy every hoisted install.
   local worktree_path="$1"
 
   if [[ -f "$worktree_path/package.json" ]] \
@@ -247,7 +249,8 @@ bootstrap_worktree_runtime() {
     && [[ ! -d "$worktree_path/node_modules" ]]; then
     [[ "${contract_worktree_start_json:-0}" -eq 1 ]] \
       || printf '%s\n' "[ContractWorktree] Installing dependencies (gates resolve archctx package-locally)"
-    if ! (cd "$worktree_path" && bun install --frozen-lockfile --backend=copyfile >/dev/null); then
+    if ! (cd "$worktree_path" && { bun install --frozen-lockfile >/dev/null \
+      || bun install --frozen-lockfile --backend=copyfile >/dev/null; }); then
       echo "[ContractWorktree] bun install --frozen-lockfile failed; no verification gate can run in this worktree" >&2
       return 1
     fi
