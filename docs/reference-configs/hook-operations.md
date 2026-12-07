@@ -296,15 +296,18 @@ Seat launches on macOS and Linux run inside an OS-level I1/I2 sandbox. On macOS,
 and isolates `$HOME` with `--tmpfs` (`REPO_HARNESS_SEAT_SANDBOX=linux`).
 
 Before `PreToolUse.bash` reduces its check, `detectActiveSeatSandbox` verifies
-kernel enforcement directly:
+kernel enforcement and writable scope directly:
 
 - On macOS, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=darwin`, validates the
-  owned `0400` regular `.sb` policy file, and probes nested `/usr/bin/sandbox-exec`
-  application (which the kernel refuses with exit 71 inside a restrictive Seatbelt
-  profile).
+  owned `0400` regular `.sb` policy file and every `(allow file-write* ...)`
+  target against the authorized seat scope, and probes nested
+  `/usr/bin/sandbox-exec` application (which the kernel refuses with exit 71
+  inside a restrictive Seatbelt profile).
 - On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux` and verifies from
-  `/proc/self/mountinfo` that the topmost `/` mount is `ro` and the topmost `$HOME`
-  mount is `tmpfs`.
+  `/proc/self/mountinfo` that the topmost `/` mount is `ro`, the topmost `$HOME`
+  mount is `tmpfs`, every topmost writable mount stays within the authorized seat
+  scope, and existing protected files inside writable host directories stay
+  covered by `ro` mounts.
 
 When kernel verification succeeds, `PreToolUse.bash` runs the thin advisory layer
 (`sandboxedBashSafetyDenial`). That layer keeps `RecursiveDeleteGuard` and
@@ -312,10 +315,11 @@ When kernel verification succeeds, `PreToolUse.bash` runs the thin advisory laye
 `security` commands, and mid-session `.env*` files) while the OS kernel enforces
 I2 out-of-root file writes and deletes.
 
-When kernel verification fails, or in unsandboxed interactive sessions, spoofed
-environment markers, or Windows sessions, `PreToolUse.bash` keeps the full
-`bashSafetyDenial` (or `windowsAntigravitySafetyDenial`) guard. `PreToolUse.edit`
-remains active on all sessions and hosts.
+When kernel verification fails, when an out-of-scope writable mount or rule is
+present, or in unsandboxed interactive sessions, spoofed environment markers, or
+Windows sessions, `PreToolUse.bash` keeps the full `bashSafetyDenial` (or
+`windowsAntigravitySafetyDenial`) guard. `PreToolUse.edit` remains active on all
+sessions and hosts.
 
 The `edit-guard-scope` SessionStart section tells the Agent this scope on every
 host, also when Effective State is unavailable.

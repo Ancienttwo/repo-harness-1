@@ -16,7 +16,12 @@ export function runBashMutationGuard(
   // Without an absolute host cwd, a relative target is not known.
   const activeSandbox = platform === 'win32'
     ? null
-    : detectActiveSeatSandbox(opts.env, { platform, ...sandboxProbe });
+    : detectActiveSeatSandbox(opts.env, {
+      platform,
+      repoRoot: opts.repoRoot,
+      host: opts.identity.host,
+      ...sandboxProbe,
+    });
   const denial = platform === 'win32' && scope.host === 'antigravity'
     ? windowsAntigravitySafetyDenial(command, scope)
     : activeSandbox !== null

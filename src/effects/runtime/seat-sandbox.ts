@@ -15,11 +15,13 @@ import {
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  dirAuthorizesSandboxTarget,
   isLinuxSeatSandboxMountInfo,
   isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
+  type SeatSandboxAuthorizedScope,
   type SeatSandboxEditScope,
   type SeatSandboxHost,
   type SeatSandboxPlatform,
@@ -39,11 +41,13 @@ export {
   buildBwrapArgv,
   buildLandlockRuleset,
   buildSeatSandboxProfile,
+  dirAuthorizesSandboxTarget,
   isLinuxSeatSandboxMountInfo,
   isSeatSandboxPolicyTextValid,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
   type SeatLandlockRulesetV1,
+  type SeatSandboxAuthorizedScope,
   type SeatSandboxEditScope,
   type SeatSandboxErrorCode,
   type SeatSandboxHost,
@@ -1138,6 +1142,10 @@ export function prepareSeatSandboxLaunch(input: PrepareSeatSandboxLaunchInput): 
 
 export interface ActiveSeatSandboxProbeOptions {
   readonly platform?: string;
+  /** Repository checkout root for validating authorized writable sandbox mounts and SBPL write rules. */
+  readonly repoRoot?: string;
+  /** Active host identity for validating authorized writable sandbox mounts and SBPL write rules. */
+  readonly host?: SeatSandboxHost;
   /** Override the macOS nested-Seatbelt kernel probe in unit tests. */
   readonly probeDarwinSeatbelt?: () => boolean;
   /** Override `/proc/self/mountinfo` reads on Linux in unit tests. */
@@ -1165,11 +1173,140 @@ function defaultReadLinuxMountInfo(): string | null {
 }
 
 /**
+ * Resolve a linked git worktree's common `.git` directory without spawning `git`,
+ * requiring the bidirectional worktree back-pointer (`<gitdir>/gitdir` -> `<repo>/.git`)
+ * plus real `HEAD` file and `objects/` directory so a forged `.git` file cannot
+ * authorize arbitrary paths.
+ */
+function resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot: string, canonicalHome: string): string | null {
+  try {
+    const dotGitPath = join(canonicalRepoRoot, '.git');
+    const dotGitStat = lstatSync(dotGitPath, { throwIfNoEntry: false });
+    if (dotGitStat === undefined || dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) return null;
+    const match = /^gitdir:\s*(.+?)\s*$/u.exec(readFileSync(dotGitPath, 'utf8'));
+    if (match === null) return null;
+    const gitdir = realpathSync(resolve(canonicalRepoRoot, match[1]!));
+
+    const backPointerFile = join(gitdir, 'gitdir');
+    const backPointerStat = lstatSync(backPointerFile, { throwIfNoEntry: false });
+    if (backPointerStat === undefined || backPointerStat.isSymbolicLink() || !backPointerStat.isFile()) return null;
+    const backPointer = resolve(gitdir, readFileSync(backPointerFile, 'utf8').trim());
+    if (basename(backPointer) !== '.git' || realpathSync(dirname(backPointer)) !== canonicalRepoRoot) return null;
+
+    const commonDirFile = join(gitdir, 'commondir');
+    const commonDirStat = lstatSync(commonDirFile, { throwIfNoEntry: false });
+    if (commonDirStat === undefined || commonDirStat.isSymbolicLink() || !commonDirStat.isFile()) return null;
+    const commonDir = realpathSync(resolve(gitdir, readFileSync(commonDirFile, 'utf8').trim()));
+    if (commonDir === '/' || commonDir === canonicalHome) return null;
+    const headStat = lstatSync(join(commonDir, 'HEAD'), { throwIfNoEntry: false });
+    const objectsStat = lstatSync(join(commonDir, 'objects'), { throwIfNoEntry: false });
+    if (headStat === undefined || !headStat.isFile() || objectsStat === undefined || !objectsStat.isDirectory()) {
+      return null;
+    }
+    return commonDir;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAuthorizedSandboxScope(input: {
+  readonly repoRoot: string;
+  readonly host: SeatSandboxHost;
+  readonly env: NodeJS.ProcessEnv;
+  readonly platform: SeatSandboxPlatform;
+}): SeatSandboxAuthorizedScope | null {
+  try {
+    const rawHome = input.env.HOME ?? homedir();
+    if (!rawHome || !isAbsolute(rawHome)) return null;
+    const canonicalHome = realpathSync(rawHome);
+    if (!input.repoRoot || !isAbsolute(input.repoRoot)) return null;
+    const canonicalRepoRoot = realpathSync(input.repoRoot);
+
+    const rawTmp = input.env.TMPDIR && input.env.TMPDIR.length > 0 ? input.env.TMPDIR : tmpdir();
+    const canonicalTmp = realpathSync(rawTmp);
+    const canonicalOsTmp = realpathSync(tmpdir());
+    let canonicalPosixTmp: string | null = null;
+    try {
+      canonicalPosixTmp = realpathSync('/tmp');
+    } catch {
+      canonicalPosixTmp = null;
+    }
+
+    let canonicalWorktreeRoot: string | null;
+    if (input.env.REPO_HARNESS_WORKTREE_ROOT && input.env.REPO_HARNESS_WORKTREE_ROOT.length > 0) {
+      if (!isAbsolute(input.env.REPO_HARNESS_WORKTREE_ROOT)) return null;
+      canonicalWorktreeRoot = realpathSync(input.env.REPO_HARNESS_WORKTREE_ROOT);
+    } else {
+      canonicalWorktreeRoot = canonicalPosixTmp ?? canonicalOsTmp;
+    }
+
+    const rawRhHome = input.env.REPO_HARNESS_HOME && input.env.REPO_HARNESS_HOME.length > 0
+      ? input.env.REPO_HARNESS_HOME
+      : join(canonicalHome, '.repo-harness');
+    const canonicalRhHome = resolveCanonicalSandboxPath(rawRhHome, 'repoHarnessHomeDir', { mustExist: false });
+
+    const rawHostConfigDir = resolveHostConfigDirOverride(input.host, canonicalHome, input.env);
+    const canonicalHostConfigDir = rawHostConfigDir === null
+      ? null
+      : resolveCanonicalSandboxPath(rawHostConfigDir, 'hostConfigDir', { mustExist: false });
+
+    const profile = buildSeatSandboxProfile({
+      host: input.host,
+      editScope: 'workspace',
+      homeDir: canonicalHome,
+      tmpDir: canonicalTmp,
+      repoRoot: canonicalRepoRoot,
+      managedWorktreeRoot: canonicalWorktreeRoot,
+      repoHarnessHomeDir: canonicalRhHome,
+      hostConfigDir: canonicalHostConfigDir,
+    });
+
+    const verifiedGitCommonDir = resolveVerifiedLinkedWorktreeGitCommonDir(canonicalRepoRoot, canonicalHome);
+    const allowedWritableDirs = [...new Set([
+      ...profile.writableDirs,
+      canonicalOsTmp,
+      ...(canonicalPosixTmp !== null ? [canonicalPosixTmp] : []),
+      ...repoHarnessSandboxWritableDirs(canonicalRhHome),
+      ...discoverOptionalHostWritableDirs(input.host, canonicalHome, input.platform),
+      ...(verifiedGitCommonDir !== null ? [verifiedGitCommonDir] : []),
+    ])].filter(dir => dir !== '/' && dir !== canonicalHome);
+
+    const linuxSocket = input.platform === 'linux' ? discoverLinuxHerdrSocketPath(canonicalHome, input.env) : null;
+    const allowedWritableFiles = [...new Set([
+      ...profile.writableLiteralFiles,
+      ...(linuxSocket !== null ? [linuxSocket] : []),
+    ])].filter(file => file !== '/' && file !== canonicalHome);
+
+    const requiredReadOnlyPaths: string[] = [];
+    if (input.platform === 'linux') {
+      for (const protectedPath of [...profile.protectedWriteDirs, ...profile.protectedWriteFiles]) {
+        if (!allowedWritableDirs.some(dir => dirAuthorizesSandboxTarget(dir, protectedPath, canonicalHome))) continue;
+        if (lstatSync(protectedPath, { throwIfNoEntry: false }) !== undefined) {
+          requiredReadOnlyPaths.push(protectedPath);
+        }
+      }
+    }
+
+    return {
+      homeDir: canonicalHome,
+      allowedWritableDirs,
+      allowedWritableFiles,
+      requiredReadOnlyPaths,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Verify via OS kernel state whether the current process is running inside an
- * active repo-harness OS seat sandbox (`darwin` Seatbelt or `linux` `bwrap`).
+ * active repo-harness OS seat sandbox (`darwin` Seatbelt or `linux` `bwrap`)
+ * whose writable policy rules or mounts stay within the authorized scope.
  *
- * Fails closed (`null`) on spoofed env markers, invalid or writable policy
- * files, permissive sandboxes, Windows, or any probe error.
+ * Fails closed (`null`) when `repoRoot`/`host` scope cannot be established, on
+ * spoofed env markers, invalid/writable/out-of-scope policy files, extra
+ * out-of-scope Linux writable mounts, permissive sandboxes, Windows, or any
+ * probe error.
  */
 export function detectActiveSeatSandbox(
   env: NodeJS.ProcessEnv = process.env,
@@ -1177,8 +1314,19 @@ export function detectActiveSeatSandbox(
 ): SeatSandboxPlatform | null {
   const platform = options.platform ?? process.platform;
   const marker = env[SEAT_SANDBOX_ENV];
+  if (platform !== 'darwin' && platform !== 'linux') return null;
+  if (marker !== platform) return null;
+  if (!options.repoRoot || !options.host) return null;
+
+  const authorizedScope = resolveAuthorizedSandboxScope({
+    repoRoot: options.repoRoot,
+    host: options.host,
+    env,
+    platform,
+  });
+  if (authorizedScope === null) return null;
+
   if (platform === 'darwin') {
-    if (marker !== 'darwin') return null;
     const policyPath = env[SEAT_SANDBOX_POLICY_ENV];
     if (!policyPath || !isAbsolute(policyPath) || !policyPath.endsWith('.sb')
       || policyPath.includes('\0') || policyPath.includes('\n') || policyPath.includes('\r')) {
@@ -1190,7 +1338,7 @@ export function detectActiveSeatSandbox(
       if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
       if ((stat.mode & 0o777) !== 0o400) return null;
       const policyText = readFileSync(policyPath, 'utf8');
-      if (!isSeatSandboxPolicyTextValid(policyText)) return null;
+      if (!isSeatSandboxPolicyTextValid(policyText, authorizedScope)) return null;
     } catch {
       return null;
     }
@@ -1202,26 +1350,13 @@ export function detectActiveSeatSandbox(
     }
   }
 
-  if (platform === 'linux') {
-    if (marker !== 'linux') return null;
-    const rawHome = env.HOME ?? homedir();
-    if (!rawHome || !isAbsolute(rawHome)) return null;
-    let canonicalHome: string;
-    try {
-      canonicalHome = realpathSync(rawHome);
-    } catch {
-      return null;
-    }
-    const readMountInfo = options.readLinuxMountInfo ?? defaultReadLinuxMountInfo;
-    let mountInfo: string | null;
-    try {
-      mountInfo = readMountInfo();
-    } catch {
-      return null;
-    }
-    if (typeof mountInfo !== 'string' || mountInfo.length === 0) return null;
-    return isLinuxSeatSandboxMountInfo(mountInfo, canonicalHome) ? 'linux' : null;
+  const readMountInfo = options.readLinuxMountInfo ?? defaultReadLinuxMountInfo;
+  let mountInfo: string | null;
+  try {
+    mountInfo = readMountInfo();
+  } catch {
+    return null;
   }
-
-  return null;
+  if (typeof mountInfo !== 'string' || mountInfo.length === 0) return null;
+  return isLinuxSeatSandboxMountInfo(mountInfo, authorizedScope) ? 'linux' : null;
 }

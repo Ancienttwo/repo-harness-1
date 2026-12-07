@@ -774,51 +774,211 @@ export function buildLandlockRuleset(profile: SeatSandboxProfileV1): SeatLandloc
 }
 
 const SEAT_SANDBOX_SBPL_REQUIRED_PREFIX = `${SEAT_SANDBOX_SBPL_HEADER}\n(version 1)\n(allow default)\n(deny file-write*)\n`;
+const SBPL_FIXED_DEV_WRITE_LINE = /^  \((?:literal "\/(?:dev\/null|dev\/tty|dev\/ptmx)"|subpath "\/dev\/fd"|regex #"\^\/dev\/ttys\[0-9\]\+\$")\)(\)?)$/u;
+const SBPL_PATH_WRITE_LINE = /^  \((subpath|literal) ("(?:[^"\\]|\\.)*")\)(\)?)$/u;
+const SBPL_FORBIDDEN_INLINE_ALLOW = /\(\s*allow\s+(?:default|file\*|file-write)/u;
+
+export interface SeatSandboxAuthorizedScope {
+  readonly homeDir: string;
+  /** Canonical directories inside which writable mounts or SBPL write rules are permitted. */
+  readonly allowedWritableDirs: readonly string[];
+  /** Canonical literal file or socket paths permitted for writable bind mounts or SBPL write rules. */
+  readonly allowedWritableFiles?: readonly string[];
+  /** Existing protected paths inside writable dirs whose deepest covering Linux mount MUST be `ro`. */
+  readonly requiredReadOnlyPaths?: readonly string[];
+}
+
+interface NormalizedAuthorizedScope {
+  readonly homeDir: string;
+  readonly allowedDirs: readonly string[];
+  readonly allowedFiles: ReadonlySet<string>;
+  readonly requiredReadOnlyPaths: readonly string[];
+}
+
+function isCanonicalPosixPath(value: string, forbidRoot = false): boolean {
+  if (typeof value !== 'string' || value.length === 0 || !value.startsWith('/')) return false;
+  if (value.includes('\0') || value.includes('\n') || value.includes('\r')) return false;
+  if (value.length > 1 && value.endsWith('/')) return false;
+  if (forbidRoot && value === '/') return false;
+  if (value !== '/') {
+    const parts = value.split('/').slice(1);
+    if (parts.some(part => part === '' || part === '.' || part === '..')) return false;
+  }
+  return true;
+}
+
+/**
+ * Check whether an authorized directory `dir` permits a writable target path.
+ * An ancestor of `homeDir` (such as `/tmp` when a test fixture places `HOME`
+ * under `/tmp`) never authorizes arbitrary paths strictly inside `homeDir`.
+ */
+export function dirAuthorizesSandboxTarget(dir: string, target: string, homeDir: string): boolean {
+  return isUnderOrEqual(target, dir) && (!isStrictlyUnder(target, homeDir) || isStrictlyUnder(dir, homeDir));
+}
+
+function normalizeAuthorizedScope(scope: SeatSandboxAuthorizedScope): NormalizedAuthorizedScope | null {
+  if (!isCanonicalPosixPath(scope.homeDir, true)) return null;
+  const allowedDirs: string[] = [];
+  for (const dir of scope.allowedWritableDirs) {
+    if (!isCanonicalPosixPath(dir, true) || dir === scope.homeDir) return null;
+    allowedDirs.push(dir);
+  }
+  const allowedFiles = new Set<string>();
+  for (const file of scope.allowedWritableFiles ?? []) {
+    if (!isCanonicalPosixPath(file, true) || file === scope.homeDir) return null;
+    allowedFiles.add(file);
+  }
+  const requiredReadOnlyPaths: string[] = [];
+  for (const roPath of scope.requiredReadOnlyPaths ?? []) {
+    if (!isCanonicalPosixPath(roPath, true)) return null;
+    requiredReadOnlyPaths.push(roPath);
+  }
+  return {
+    homeDir: scope.homeDir,
+    allowedDirs,
+    allowedFiles,
+    requiredReadOnlyPaths,
+  };
+}
+
+function isTargetAuthorized(target: string, scope: NormalizedAuthorizedScope): boolean {
+  return scope.allowedFiles.has(target)
+    || scope.allowedDirs.some(dir => dirAuthorizesSandboxTarget(dir, target, scope.homeDir));
+}
 
 /**
  * Verify that a macOS Seatbelt `.sb` policy file carries the repo-harness
  * header, default file-write deny, and I1 `file-read-data` deny block without
- * an unconditional `(allow file-write*)` rule.
+ * unconditional or out-of-scope write allowances.
+ *
+ * When `scope` is provided, every `(allow file-write* ...)` predicate is
+ * checked against `scope.allowedWritableDirs` and `scope.allowedWritableFiles`.
  */
-export function isSeatSandboxPolicyTextValid(policyText: string): boolean {
-  return policyText.startsWith(SEAT_SANDBOX_SBPL_REQUIRED_PREFIX)
-    && policyText.includes('\n(deny file-read-data\n')
-    && !policyText.includes('(allow file-write*)');
+export function isSeatSandboxPolicyTextValid(policyText: string, scope?: SeatSandboxAuthorizedScope): boolean {
+  if (!policyText.startsWith(SEAT_SANDBOX_SBPL_REQUIRED_PREFIX)
+    || !policyText.includes('\n(deny file-read-data\n')
+    || policyText.includes('(allow file-write*)')) {
+    return false;
+  }
+  const restLines = policyText.slice(SEAT_SANDBOX_SBPL_REQUIRED_PREFIX.length).split('\n');
+  for (const line of restLines) {
+    if (line !== '(allow file-write*' && SBPL_FORBIDDEN_INLINE_ALLOW.test(line)) {
+      return false;
+    }
+  }
+  if (scope === undefined) return true;
+
+  const normalized = normalizeAuthorizedScope(scope);
+  if (normalized === null) return false;
+
+  let inAllowWrite = false;
+  let closedAllowWriteBlocks = 0;
+  for (const line of restLines) {
+    if (line === '(allow file-write*') {
+      if (inAllowWrite) return false;
+      inAllowWrite = true;
+      continue;
+    }
+    if (!inAllowWrite) continue;
+
+    const devMatch = SBPL_FIXED_DEV_WRITE_LINE.exec(line);
+    if (devMatch !== null) {
+      if (devMatch[1] === ')') {
+        inAllowWrite = false;
+        closedAllowWriteBlocks += 1;
+      }
+      continue;
+    }
+
+    const pathMatch = SBPL_PATH_WRITE_LINE.exec(line);
+    if (pathMatch === null) return false;
+    let parsedPath: unknown;
+    try {
+      parsedPath = JSON.parse(pathMatch[2]!);
+    } catch {
+      return false;
+    }
+    if (typeof parsedPath !== 'string' || !isCanonicalPosixPath(parsedPath, true)) return false;
+    const kind = pathMatch[1]!;
+    const ok = kind === 'subpath'
+      ? normalized.allowedDirs.some(dir => dirAuthorizesSandboxTarget(dir, parsedPath, normalized.homeDir))
+      : isTargetAuthorized(parsedPath, normalized);
+    if (!ok) return false;
+    if (pathMatch[3] === ')') {
+      inAllowWrite = false;
+      closedAllowWriteBlocks += 1;
+    }
+  }
+  return !inAllowWrite && closedAllowWriteBlocks >= 1;
 }
 
 function unescapeProcMountField(value: string): string {
   return value.replace(/\\([0-7]{3})/gu, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
 }
 
+function mountCoversPath(target: string, mountPoint: string): boolean {
+  return mountPoint === '/' ? target.startsWith('/') : isUnderOrEqual(target, mountPoint);
+}
+
 /**
  * Verify from `/proc/self/mountinfo` text that Linux `bwrap` isolation is
- * active for `canonicalHomeDir`: the topmost mount for `/` is read-only (`ro`)
- * and the topmost mount for `canonicalHomeDir` is a `tmpfs` overlay.
+ * active for `scope`:
+ * 1. Topmost `/` is read-only (`ro`) and topmost `scope.homeDir` is `tmpfs`.
+ * 2. Every topmost writable (`!ro`) mount is a `/dev` or `/proc` pseudo-mount,
+ *    an ephemeral `tmpfs` at `homeDir`, `homeDir/.ssh`, or `/tmp`, or is within
+ *    `scope.allowedWritableDirs` / `scope.allowedWritableFiles`.
+ * 3. Every path in `scope.requiredReadOnlyPaths` is covered by a read-only
+ *    deepest mount.
  */
-export function isLinuxSeatSandboxMountInfo(mountInfoText: string, canonicalHomeDir: string): boolean {
-  if (!canonicalHomeDir.startsWith('/') || canonicalHomeDir === '/' || canonicalHomeDir.endsWith('/')
-    || canonicalHomeDir.includes('\0') || canonicalHomeDir.includes('\n') || canonicalHomeDir.includes('\r')) {
-    return false;
-  }
-  let rootReadOnly = false;
-  let homeIsTmpfs = false;
+export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSandboxAuthorizedScope): boolean {
+  const normalized = normalizeAuthorizedScope(scope);
+  if (normalized === null) return false;
+
+  const mounts = new Map<string, { readonly readOnly: boolean; readonly fsType: string }>();
   for (const rawLine of mountInfoText.split('\n')) {
     const line = rawLine.trim();
     if (line.length === 0) continue;
     const sepIdx = line.indexOf(' - ');
-    if (sepIdx < 0) continue;
+    if (sepIdx < 0) return false;
     const left = line.slice(0, sepIdx).split(' ');
     const right = line.slice(sepIdx + 3).split(' ');
-    if (left.length < 6 || right.length < 1) continue;
+    if (left.length < 6 || right.length < 1) return false;
     const mountPoint = unescapeProcMountField(left[4]!);
-    const mountOpts = left[5]!.split(',');
+    const readOnly = left[5]!.split(',').includes('ro');
     const fsType = unescapeProcMountField(right[0]!);
-    if (mountPoint === '/') {
-      rootReadOnly = mountOpts.includes('ro');
-    }
-    if (mountPoint === canonicalHomeDir) {
-      homeIsTmpfs = fsType === 'tmpfs';
-    }
+    mounts.set(mountPoint, { readOnly, fsType });
   }
-  return rootReadOnly && homeIsTmpfs;
+
+  const rootMount = mounts.get('/');
+  const homeMount = mounts.get(normalized.homeDir);
+  if (!rootMount?.readOnly || homeMount?.fsType !== 'tmpfs') return false;
+
+  const sshDir = `${normalized.homeDir}/.ssh`;
+  for (const [mountPoint, entry] of mounts) {
+    if (entry.readOnly) continue;
+    if (mountPoint === '/dev' || mountPoint.startsWith('/dev/')
+      || mountPoint === '/proc' || mountPoint.startsWith('/proc/')) {
+      continue;
+    }
+    if (mountPoint === normalized.homeDir && entry.fsType === 'tmpfs') continue;
+    if (mountPoint === sshDir && entry.fsType === 'tmpfs') continue;
+    if (mountPoint === '/tmp' && entry.fsType === 'tmpfs') continue;
+    if (isTargetAuthorized(mountPoint, normalized)) continue;
+    return false;
+  }
+
+  for (const roPath of normalized.requiredReadOnlyPaths) {
+    let bestMountPoint: string | null = null;
+    let bestReadOnly = false;
+    for (const [mountPoint, entry] of mounts) {
+      if (!mountCoversPath(roPath, mountPoint)) continue;
+      if (bestMountPoint === null || mountPoint.length > bestMountPoint.length) {
+        bestMountPoint = mountPoint;
+        bestReadOnly = entry.readOnly;
+      }
+    }
+    if (bestMountPoint === null || !bestReadOnly) return false;
+  }
+
+  return true;
 }

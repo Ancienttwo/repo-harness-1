@@ -1059,7 +1059,12 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       initRepo(cwd);
 
       const env = { HOME: home, [SEAT_SANDBOX_ENV]: 'linux' };
-      const validMountInfo = `29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw\n`;
+      const validMountInfo = [
+        '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
+        `44 29 0:42 / ${home} rw,nosuid - tmpfs tmpfs rw`,
+        `45 29 8:1 ${cwd} ${cwd} rw,relatime - ext4 /dev/sda1 rw`,
+      ].join('\n');
+      const extraWritableDataMountInfo = `${validMountInfo}\n46 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw\n`;
       const spoofedMountInfo = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
       const runLinux = (command: string, mountInfo: string) => runBashMutationGuard(
         { repoRoot: cwd, payload: { cwd, tool_input: { command } }, identity: hookIdentity({ host: 'claude' }), env },
@@ -1081,10 +1086,12 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         expect(cred.stderr).toContain('[CredentialGuard]');
       }
 
-      // Spoofed mountinfo fails closed back to full UserFileGuard.
-      const spoofed = runLinux(`rm ${OUTSIDE}`, spoofedMountInfo);
-      expect(spoofed.exitCode).toBe(2);
-      expect(spoofed.stderr).toContain('[UserFileGuard]');
+      // Spoofed mountinfo or any out-of-scope writable mount (/data) fails closed back to full UserFileGuard.
+      for (const badMountInfo of [spoofedMountInfo, extraWritableDataMountInfo]) {
+        const denied = runLinux(`rm ${OUTSIDE}`, badMountInfo);
+        expect(denied.exitCode).toBe(2);
+        expect(denied.stderr).toContain('[UserFileGuard]');
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
