@@ -296,3 +296,71 @@ test('restore --repo keeps a record that the target rule refuses, in the dry run
   const dryRun = runConfigRestore(f.env, undefined, { repo, dryRun: true });
   expect([dryRun.exitCode, dryRun.lines[0], readFileSync(file, 'utf8'), readFileSync(copy, 'utf8')]).toEqual([1, line, 'rh\n', 'user\n']);
 });
+
+test('a real legacy CodeGraph record gives the same restore result in dry-run and apply, while unrelated owners stay restorable', () => {
+  const f = fixture();
+  const codexDir = join(f.home, '.codex');
+  const codexConfig = join(codexDir, 'config.toml');
+  const inserted = '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp", "--path", "."]\n';
+  const codexContent = `model = "user"\n${inserted}`;
+  mkdirSync(codexDir, { recursive: true });
+  writeFileSync(codexConfig, codexContent);
+  writeFileSync(f.path, '{\n  "user": 1\n}\n');
+  f.add('o2', 'mcpServers.other', { command: 'rh-other' });
+  const codexHash = `sha256:${new Bun.CryptoHasher('sha256').update(codexContent).digest('hex')}`;
+  const current = f.ledger();
+  writeFileSync(f.ledgerPath, JSON.stringify({
+    ...current,
+    files: {
+      ...current.files,
+      [codexConfig]: {
+        kind: 'text_block',
+        format: 'toml',
+        baseline: { state: 'unknown' },
+        committed: { type: 'file', sha256: codexHash },
+        backup: null,
+        external_change: false,
+      },
+    },
+    fragments: [
+      ...current.fragments,
+      { file: codexConfig, owner: 'architecture', selector: 'mcp_servers.codegraph', kind: 'add', inserted },
+    ],
+  }, null, 2) + '\n');
+  writeFileSync(join(f.home, '.repo-harness', 'install-state.json'), JSON.stringify({
+    protocol: 5,
+    core: { version: '0.39.2' },
+    plugins: [{ id: 'architecture', version: '0.39.2' }],
+    selection: ['architecture'],
+    profile: 'local',
+    transaction_id: 'v0392-install',
+    applied_at: '2026-12-01T00:00:00.000Z',
+    previous: null,
+  }, null, 2) + '\n');
+
+  // 1. Real pre-0.40.0 Codex mcp_servers.codegraph ledger record: dry-run and apply match (both preserve it, exit 1).
+  const codexDryRun = runConfigRestore(f.env, codexConfig, { owner: 'architecture', dryRun: true });
+  const codexApply = runConfigRestore(f.env, codexConfig, { owner: 'architecture' });
+  expect([codexDryRun.exitCode, codexApply.exitCode]).toEqual([1, 1]);
+  expect((codexDryRun.json as { items: unknown }).items).toEqual((codexApply.json as { items: unknown }).items);
+  expect(readFileSync(codexConfig, 'utf8')).toBe(codexContent);
+
+  // 2. Unrelated owner (--owner o2) on the same host restores cleanly in both dry-run and apply (exit 0).
+  const otherDryRun = runConfigRestore(f.env, f.path, { owner: 'o2', dryRun: true });
+  const otherApply = runConfigRestore(f.env, f.path, { owner: 'o2' });
+  expect([otherDryRun.exitCode, otherApply.exitCode]).toEqual([0, 0]);
+  expect((otherDryRun.json as { items: unknown }).items).toEqual((otherApply.json as { items: unknown }).items);
+  expect(readFileSync(f.path, 'utf8')).toBe('{\n  "user": 1\n}\n');
+
+  // 3. Unmigrated protocol-1 configuration-restore.json receipt with CodeGraph: dry-run and apply give the same refusal (exit 2) and write nothing.
+  const receiptPath = join(f.home, '.repo-harness', 'configuration-restore.json');
+  const receipt = JSON.stringify({ protocol: 1, changes: [{ path: codexConfig, selector: 'mcp_servers.codegraph', before: null, installed: inserted, active: true }] });
+  writeFileSync(receiptPath, receipt);
+  const receiptDryRun = runConfigRestore(f.env, codexConfig, { dryRun: true });
+  const receiptApply = runConfigRestore(f.env, codexConfig);
+  expect([receiptDryRun.exitCode, receiptApply.exitCode]).toEqual([2, 2]);
+  expect(receiptDryRun.lines).toEqual(receiptApply.lines);
+  expect(receiptDryRun.lines[0]).toContain('rh update --version 0.40.0');
+  expect(readFileSync(receiptPath, 'utf8')).toBe(receipt);
+  expect(readFileSync(codexConfig, 'utf8')).toBe(codexContent);
+});

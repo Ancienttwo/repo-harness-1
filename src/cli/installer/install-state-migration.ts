@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isRecord } from '../../core/evidence/is-record';
-import type { PathRecord } from '../../core/host-config/types';
-import { hostConfigPaths, migrateLedgerSchema, observeFile, projectedLedgerPaths, readProjectedLedger, repositoryLedgers } from '../../effects/host-config/store';
+import type { FragmentRecord, PathRecord } from '../../core/host-config/types';
+import { hostConfigPaths, migrateLedgerSchema, projectedLedgerPaths, readProjectedLedger, repositoryLedgers, resolveHostPath } from '../../effects/host-config/store';
 import { partitionPathRecords, pathRecordHost, pathRecordIsCurrent, pathRecordKey, writePathRecords, type PathRecords } from '../../effects/host-config/path-records';
 import { adoptedIdentity } from '../../effects/host-config/whole-path';
 import { migrateCodexConfigRecords } from './codex-config-migration';
@@ -40,17 +40,6 @@ function isVersionAtLeast040(version: string): boolean {
   return minor === 40 && prerelease === undefined;
 }
 
-function fragmentStillIntactOnDisk(file: string, inserted: string): boolean {
-  if (inserted === '') return false;
-  const { observation, bytes } = observeFile(file);
-  if (!observation.existed || bytes === null) return false;
-  try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).includes(inserted);
-  } catch {
-    return false;
-  }
-}
-
 function isRetiredPre040ArchitecturePath(path: string, env: NodeJS.ProcessEnv): boolean {
   const bunRoot = env.BUN_INSTALL ?? join(requireHome(env), '.bun');
   const binDir = join(bunRoot, 'bin');
@@ -59,14 +48,38 @@ function isRetiredPre040ArchitecturePath(path: string, env: NodeJS.ProcessEnv): 
     || dirname(path) === pkgScopeDir;
 }
 
+function isLegacyArchitectureHostConfigFragment(
+  fragment: FragmentRecord,
+  ledgerPaths: ReturnType<typeof hostConfigPaths>,
+  home: string,
+): boolean {
+  if (fragment.owner !== 'architecture') return false;
+  const matchesTarget = (rawPath: string): boolean => {
+    if (fragment.file === rawPath) return true;
+    try {
+      return fragment.file === resolveHostPath(ledgerPaths, rawPath);
+    } catch {
+      return false;
+    }
+  };
+  if (matchesTarget(join(home, '.codex', 'config.toml'))) {
+    return fragment.selector.startsWith('mcp_servers.') && fragment.selector !== 'mcp_servers.repo_harness';
+  }
+  if (matchesTarget(join(home, '.claude.json'))) {
+    return fragment.selector.startsWith('mcpServers.');
+  }
+  if (matchesTarget(join(home, '.claude', 'settings.json'))) {
+    return fragment.selector.startsWith('permissions.allow[') || fragment.selector.startsWith('allowedTools[');
+  }
+  return basename(fragment.file) === 'mcp_config.json' && fragment.selector.startsWith('mcpServers.');
+}
+
 /**
- * Read-only fail-closed check before any host or config write: rejects hosts
- * whose ledger, receipt, or protocol-3 manifest still holds an unmigrated
- * pre-0.40.0 architecture host-config record, directing the user through 0.40.0.
- * User-edited entries already preserved as `kept_edited` by a >=0.40.0 update
- * pass without mutating disk.
+ * Rejects protocol-3 manifests and protocol-1 receipts that still hold
+ * unmigrated pre-0.40.0 architecture host-config records; these formats cannot
+ * be migrated by this release and must pass through 0.40.0 first.
  */
-export function assertNoUnmigratedArchitectureHostConfig(env: NodeJS.ProcessEnv): void {
+function assertNoUnmigratedLegacyMigrationRecords(env: NodeJS.ProcessEnv): { readonly rawState: unknown; readonly home: string } {
   const statePath = installProfileStatePath(env);
   const rawState = readRawInstallState(env);
   const legacy = parseProtocol3InstallState(rawState, statePath);
@@ -98,15 +111,27 @@ export function assertNoUnmigratedArchitectureHostConfig(env: NodeJS.ProcessEnv)
       }
     }
   }
+  return { rawState, home };
+}
 
+/**
+ * Read-only fail-closed check for the install and update paths before any host
+ * or config write: rejects hosts whose pre-0.40.0 install state, receipt, or
+ * protocol-3 manifest still holds an unmigrated pre-0.40.0 architecture
+ * host-config record, directing the user through 0.40.0. Once install state is
+ * >= 0.40.0, 0.40.0's transaction already retired unchanged records and kept
+ * only user-edited entries, so no intactness re-check runs.
+ */
+export function assertNoUnmigratedArchitectureHostConfig(env: NodeJS.ProcessEnv): void {
+  const { rawState, home } = assertNoUnmigratedLegacyMigrationRecords(env);
   const stateAtLeast040 = isRecord(rawState) && rawState.protocol === 5
     && isRecord(rawState.core) && typeof rawState.core.version === 'string'
     && isVersionAtLeast040(rawState.core.version);
+  if (rawState === null || stateAtLeast040) return;
   const ledgerPaths = hostConfigPaths(env);
   const ledger = readProjectedLedger(ledgerPaths, isLegacyIdentityExcluded);
   for (const fragment of ledger.fragments) {
-    if (fragment.owner !== 'architecture') continue;
-    if (!stateAtLeast040 || fragmentStillIntactOnDisk(fragment.file, fragment.inserted)) {
+    if (isLegacyArchitectureHostConfigFragment(fragment, ledgerPaths, home)) {
       throw unmigratedPre040RecordError(`${fragment.selector} in ${fragment.file}`, ledgerPaths.ledger);
     }
   }
@@ -184,7 +209,7 @@ function checkedPiSources(env: NodeJS.ProcessEnv, snapshot: RecordedInstallSnaps
  * leaves a state that the next run migrates again.
  */
 export function migrateInstallState(env: NodeJS.ProcessEnv, parentTransaction?: string, profile?: InstallProfile): void {
-  assertNoUnmigratedArchitectureHostConfig(env);
+  assertNoUnmigratedLegacyMigrationRecords(env);
   // The ledger gains its `paths` map before any gate or path-record write reads it; each repository ledger moves with it.
   migrateLedgerSchema(hostConfigPaths(env), isLegacyIdentityExcluded);
   recoverRetiredAgentFleet(env, parentTransaction);
@@ -213,7 +238,7 @@ export interface InstallStateMigrationPlan {
 }
 
 export function planInstallStateMigration(env: NodeJS.ProcessEnv): InstallStateMigrationPlan | null {
-  assertNoUnmigratedArchitectureHostConfig(env);
+  assertNoUnmigratedLegacyMigrationRecords(env);
   const statePath = installProfileStatePath(env);
   const raw = readRawInstallState(env);
   const legacy = parseProtocol3InstallState(raw, statePath);

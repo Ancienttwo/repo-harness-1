@@ -741,12 +741,12 @@ describe('pre-0.40.0 CodeGraph upgrade fail-closed and post-0.40.0 pass-through'
     });
   }, 30_000);
 
-  test('post-0.40.0 migrated ledger succeeds, keeps user-custom CodeGraph entries, and still rejects intact partial-target remnants', () => {
+  test('post-0.40.0 migrated ledger succeeds and keeps user-custom CodeGraph entries', () => {
     seedReal0392Home(({ root, env, codexConfig, claudeJson, claudeSettings, antigravityMcp, codexEdited, claudeJsonUser, claudeSettingsUser, antigravityUser }) => {
       const statePath = installStateFixturePath(env);
       const ledgerPaths = hostConfigPaths(env);
 
-      // Simulate a partial 0.40.0 update (core.version bumped to 0.40.0, but Claude still holds intact rh-written bytes): must still fail closed.
+      // Place the post-0.40.0 migrated state: unchanged entries removed by 0.40.0, user-edited Codex kept_edited, and unrecorded custom entries preserved.
       writeFileSync(statePath, JSON.stringify({
         protocol: 5,
         core: { version: '0.40.0' },
@@ -757,11 +757,6 @@ describe('pre-0.40.0 CodeGraph upgrade fail-closed and post-0.40.0 pass-through'
         applied_at: '2026-12-06T00:00:00.000Z',
         previous: null,
       }, null, 2) + '\n');
-      expect(() => runGlobalRuntimeSetup({
-        cwd: root, env, plugins: ['architecture'], updateMode: true, installCli: false, syncSkill: false, hostAdapters: true, externalSkills: false,
-      })).toThrow('rh update --version 0.40.0');
-
-      // Now place the exact post-0.40.0 migrated state: unchanged entries removed by 0.40.0, user-edited Codex kept_edited, and unrecorded custom entries preserved.
       writeFileSync(codexConfig, codexEdited);
       writeFileSync(claudeJson, claudeJsonUser);
       writeFileSync(claudeSettings, claudeSettingsUser);

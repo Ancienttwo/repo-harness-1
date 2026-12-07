@@ -138,6 +138,7 @@ function runTargetedAntigravityUpdate(
   runAdapters: (transaction: string) => InstallCommandResult,
   profile: InstallProfile,
 ): InstallCommandResult {
+  assertNoUnmigratedArchitectureHostConfig(env);
   migrateInstallState(env, undefined, profile);
   const retirement = planAntigravitySeatAgentUpdate('antigravity', env, false);
   try {
@@ -195,6 +196,7 @@ export function buildProgram(): Command {
         withRuntimeTransactionLock(globalRuntimeScope(env), runtimeLock => {
           const installAntigravity = () => installAntigravityRuntime(env, runtimeLock, adapterOptions);
           assertAdapterInstallProfile(env);
+          assertNoUnmigratedArchitectureHostConfig(env);
           migrateInstallState(env);
           readInstallState(env);
           return target === 'antigravity' ? installAntigravity() : runInstall({ target, location: location ?? 'global' });
@@ -208,6 +210,7 @@ export function buildProgram(): Command {
         const adapterOptions = { reportLanguage, syncSkill: rawOpts.syncSkill, hooks: true, updateMode: false };
         if (rawOpts.dryRun) {
           assertAdapterInstallProfile(env);
+          assertNoUnmigratedArchitectureHostConfig(env);
           const hostConfig = previewHostConfig(target, [], env, adapterOptions);
           if (rawOpts.json) console.log(JSON.stringify({ host_config: hostConfig }, null, 2));
           else for (const line of formatHostConfigPreview(hostConfig)) console.log(line);

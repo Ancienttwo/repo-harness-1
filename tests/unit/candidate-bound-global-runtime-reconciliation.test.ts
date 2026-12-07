@@ -1696,8 +1696,8 @@ function checkpoint(step: string) {
         `  { path: claudeSettings, fragments: [{ owner: 'architecture', selector: 'permissions.allow[mcp__codegraph__*]', kind: 'add', strategy: jsonFragment, value: 'mcp__codegraph__*' }] },`,
         `  { path: antigravityMcp, fragments: [{ owner: 'architecture', selector: 'mcpServers.codegraph', kind: 'add', strategy: jsonFragment, value: { command: 'codegraph', args: ['serve', '--mcp', '--path', '.'] } }] },`,
         `]);`,
-        `// User customizes Codex [mcp_servers.codegraph] before upgrading.`,
-        `writeFileSync(codexConfig, readFileSync(codexConfig, 'utf8').replace('command = "codegraph"', 'command = "/custom/codegraph"'));`,
+        `// User customizes Codex [mcp_servers.codegraph] by appending a key so rh's recorded inserted bytes remain a verbatim prefix.`,
+        `writeFileSync(codexConfig, readFileSync(codexConfig, 'utf8') + 'startup_timeout_sec = 30\\n');`,
         `const statePath = join(home, '.repo-harness', 'install-state.json');`,
         `mkdirSync(dirname(statePath), { recursive: true });`,
         `writeFileSync(statePath, JSON.stringify({ protocol: 5, core: { version: '0.39.2' }, plugins: [], selection: [], profile: 'local', transaction_id: 'v0392-install', applied_at: '2026-12-01T00:00:00.000Z', previous: null }, null, 2) + '\\n');`,
@@ -1706,7 +1706,7 @@ function checkpoint(step: string) {
       expect(seeded.status, `${seeded.stdout}\n${seeded.stderr}`).toBe(0);
 
       const editedCodex = readFileSync(codexConfig, 'utf8');
-      expect(editedCodex).toContain('command = "/custom/codegraph"');
+      expect(editedCodex).toContain('startup_timeout_sec = 30');
 
       const runReconcile = (legacyCodegraphFlag?: boolean) => {
         const tx = beginInstallHostTransaction([hostConfigPaths(env).ledger, installStateFixturePath(env)], env);
@@ -1756,6 +1756,7 @@ function checkpoint(step: string) {
       ].join('\n'));
       const migrated0400 = spawnSync(process.execPath, ['--no-env-file', migrate0400Script], { cwd: v0400Dir, env, encoding: 'utf8' });
       expect(migrated0400.status, `${migrated0400.stdout}\n${migrated0400.stderr}`).toBe(0);
+      expect(JSON.parse(migrated0400.stdout)).toContainEqual({ path: codexConfig, action: 'kept_edited', kept: ['mcp_servers.codegraph'] });
       expect(readFileSync(codexConfig, 'utf8')).toBe(editedCodex);
       expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
       expect(JSON.parse(readFileSync(claudeSettings, 'utf8')).permissions.allow).toEqual(['Bash(ls)']);
@@ -1769,6 +1770,13 @@ function checkpoint(step: string) {
       expect(readFileSync(claudeJson, 'utf8')).toBe(claudeJsonUser);
       expect(JSON.parse(readFileSync(claudeJson, 'utf8')).mcpServers['codegraph-custom']).toEqual({ command: '/custom/codegraph' });
       expect(readFileSync(antigravityMcp, 'utf8')).toBe(antigravityUser);
+
+      // 4. Editing the kept_edited TOML table again after real 0.40.0 retirement (including adding a subtable where rh's recorded text stays a verbatim prefix) still passes.
+      const post0400EditedCodex = `${editedCodex.replace('startup_timeout_sec = 30\n', '')}[mcp_servers.codegraph.env]\nFOO = "bar"\n`;
+      writeFileSync(codexConfig, post0400EditedCodex);
+      const afterPost0400Edit = runReconcile(false);
+      expect(afterPost0400Edit.status, `${afterPost0400Edit.stderr}\n${afterPost0400Edit.stdout}`).toBe(0);
+      expect(readFileSync(codexConfig, 'utf8')).toBe(post0400EditedCodex);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
