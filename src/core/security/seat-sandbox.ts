@@ -1103,24 +1103,22 @@ export interface LinuxProcNamespaceEntry {
 
 export interface LinuxProcNamespaceSnapshot {
   readonly selfPid: number;
-  readonly selfNsPids: readonly number[];
   readonly selfMntNs: string;
   readonly selfPidNs: string;
   readonly processes: readonly LinuxProcNamespaceEntry[];
 }
 
 /**
- * Verify that `/proc` exposes only processes in the current process's nested
- * (non-init) PID namespace and verified mount namespace, preventing
- * `/proc/<host-pid>/{root,cwd,fd}` escapes into unsandboxed host mounts.
+ * Verify that `/proc` is a private procfs exposing only processes in the
+ * current process's verified mount namespace and PID namespace: PID 1, `self`,
+ * and every visible numeric PID must match `selfMntNs` and `selfPidNs`.
+ * Under `bwrap --unshare-pid --proc /proc`, `/proc` is mounted inside the
+ * child PID namespace (so `NSpid` has only one entry), while a shared host or
+ * container `/proc` fails closed because PID 1 or host sibling processes
+ * either belong to another mount/PID namespace or return `EACCES`/`EPERM`.
  */
 export function isIsolatedLinuxProcNamespace(snapshot: LinuxProcNamespaceSnapshot): boolean {
   if (!Number.isSafeInteger(snapshot.selfPid) || snapshot.selfPid < 1) return false;
-  if (snapshot.selfNsPids.length < 2) return false;
-  for (const pid of snapshot.selfNsPids) {
-    if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  }
-  if (snapshot.selfNsPids[snapshot.selfNsPids.length - 1] !== snapshot.selfPid) return false;
   if (!/^mnt:\[\d+\]$/u.test(snapshot.selfMntNs) || !/^pid:\[\d+\]$/u.test(snapshot.selfPidNs)) return false;
   if (snapshot.processes.length === 0) return false;
 

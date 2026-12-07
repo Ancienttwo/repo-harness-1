@@ -1166,19 +1166,10 @@ const MAX_LINUX_PROC_PID_SCAN = 256;
 
 function defaultReadLinuxProcIsolation(): LinuxProcNamespaceSnapshot | null {
   try {
-    const statusText = readFileSync('/proc/self/status', 'utf8');
-    const nsPidMatch = /^NSpid:\s*(.+)$/mu.exec(statusText);
-    if (nsPidMatch === null) return null;
-    const rawNsPids = nsPidMatch[1]!.trim().split(/\s+/u).filter(Boolean);
-    if (rawNsPids.length === 0) return null;
-    const selfNsPids: number[] = [];
-    for (const token of rawNsPids) {
-      if (!/^\d+$/u.test(token)) return null;
-      const pid = Number(token);
-      if (!Number.isSafeInteger(pid) || pid < 1) return null;
-      selfNsPids.push(pid);
-    }
-    const selfPid = selfNsPids[selfNsPids.length - 1]!;
+    const rawSelfPid = readlinkSync('/proc/self');
+    if (!/^\d+$/u.test(rawSelfPid)) return null;
+    const selfPid = Number(rawSelfPid);
+    if (!Number.isSafeInteger(selfPid) || selfPid < 1) return null;
     const selfMntNs = readlinkSync('/proc/self/ns/mnt');
     const selfPidNs = readlinkSync('/proc/self/ns/pid');
 
@@ -1201,7 +1192,7 @@ function defaultReadLinuxProcIsolation(): LinuxProcNamespaceSnapshot | null {
         processes.push({ pid, mntNs: null, pidNs: null });
       }
     }
-    return { selfPid, selfNsPids, selfMntNs, selfPidNs, processes };
+    return { selfPid, selfMntNs, selfPidNs, processes };
   } catch {
     return null;
   }

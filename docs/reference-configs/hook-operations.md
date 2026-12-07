@@ -307,10 +307,10 @@ active kernel restrictions directly:
   `/dev` or `/proc` pseudo-mount or stays within the authorized seat scope with
   no writable mount at or beneath protected paths, and existing protected files
   and directories inside writable host roots stay covered by visible `ro`
-  mounts. It also checks `/proc/self/status` (`NSpid`) and `/proc/<pid>/ns/{mnt,pid}`
-  to confirm nested PID-namespace and mount-namespace isolation so
-  `/proc/<host-pid>/root` cannot reach unsandboxed host mounts. When verified,
-  `PreToolUse.bash` runs the thin advisory layer (`sandboxedBashSafetyDenial`),
+  mounts. It also checks `/proc/self` and `/proc/<pid>/ns/{mnt,pid}` to confirm
+  that PID 1, `self`, and every visible process in `/proc` share `self`'s mount
+  and PID namespaces so `/proc/<host-pid>/root` cannot reach unsandboxed host
+  mounts. When verified, `PreToolUse.bash` runs the thin advisory layer (`sandboxedBashSafetyDenial`),
   keeping `RecursiveDeleteGuard` and `CredentialGuard` while the Linux kernel
   enforces I2 out-of-root file writes and deletes.
 - On macOS, Seatbelt enforces I1/I2 at the kernel level for every seat launch,

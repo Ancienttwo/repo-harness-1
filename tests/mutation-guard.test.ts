@@ -1069,7 +1069,6 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       const spoofedMountInfo = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
       const isolatedProcSnapshot = {
         selfPid: 2,
-        selfNsPids: [4200, 2],
         selfMntNs: 'mnt:[4026532100]',
         selfPidNs: 'pid:[4026532101]',
         processes: [
@@ -1087,10 +1086,16 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       expect(runLinux(`rm ${OUTSIDE}`, validMountInfo).exitCode).toBe(0);
       expect(sandboxedBashSafetyDenial(`rm ${OUTSIDE}`, cwd, { repoRoot: cwd, env, host: 'claude' })).toBeNull();
 
-      // Unisolated /proc (host PID in another mount namespace or init PID namespace) fails closed back to UserFileGuard.
+      // Unisolated /proc (probe error, unreadable host PID 1, or host PID in another mount namespace) fails closed back to UserFileGuard.
       for (const badProc of [
         null,
-        { ...isolatedProcSnapshot, selfNsPids: [2] },
+        {
+          ...isolatedProcSnapshot,
+          processes: [
+            { pid: 1, mntNs: null, pidNs: null },
+            { pid: 2, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+          ],
+        },
         { ...isolatedProcSnapshot, processes: [...isolatedProcSnapshot.processes, { pid: 500, mntNs: 'mnt:[4026531840]', pidNs: 'pid:[4026532101]' }] },
       ]) {
         const procDenied = runBashMutationGuard(
