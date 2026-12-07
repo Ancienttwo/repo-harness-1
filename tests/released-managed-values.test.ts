@@ -34,6 +34,29 @@ describe("released managed values", () => {
     ]);
   }, 60_000);
 
+  test("a release that adds a retired rule under the same header keeps one section per rule list", async () => {
+    // v0.39.2 and the #4059 merge commit on main use the same header; #4059 adds the CodeGraph rules.
+    // A shared clone tags that fixed commit as a release, so a later change to the retired rules does not change this case.
+    const fixture = tmpWorkspace("released-values-retired-rules");
+    let sections: Awaited<ReturnType<typeof buildReleasedManagedValues>>["projectGitignoreBlock"]["retiredSections"];
+    try {
+      rmSync(fixture, { recursive: true, force: true });
+      expect(run("git", ["clone", "--quiet", "--shared", "--no-checkout", REPO_ROOT, fixture], REPO_ROOT).status).toBe(0);
+      expect(run("git", ["tag", "v9.9.9", "2f244b2e06c59d24a361c46bb9d4540d85d537fd"], fixture).status).toBe(0);
+      sections = (await buildReleasedManagedValues(fixture, ["v0.39.2", "v9.9.9"])).projectGitignoreBlock.retiredSections;
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+    expect(sections.map((section) => section.header)).toEqual([
+      "# Retired runtime state that still exists; rh upgrade lists these files",
+      "# Retired runtime state that still exists; rh upgrade lists these files",
+    ]);
+    const [withCodegraph, without] = sections[0]!.rules.includes(".codegraph/") ? [sections[0]!, sections[1]!] : [sections[1]!, sections[0]!];
+    expect(without.rules).not.toContain(".codegraph/");
+    expect(withCodegraph.rules).toEqual([...without.rules, ".codegraph/", ".claude/.codegraph-state/"]);
+    for (const section of sections) expect(section.bases.length).toBeGreaterThan(0);
+  }, 60_000);
+
   test("a missing or malformed released values file fails closed", () => {
     const dir = tmpWorkspace("released-values-file");
     try {
