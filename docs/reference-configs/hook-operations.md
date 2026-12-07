@@ -292,23 +292,27 @@ handler failure on the Bash route exits 1 and does not block.
 
 Seat launches on macOS and Linux run inside an OS-level I1/I2 sandbox. On macOS,
 `sandbox-exec` enforces a `0400` Seatbelt policy (`REPO_HARNESS_SEAT_SANDBOX=darwin`,
-`REPO_HARNESS_SEAT_SANDBOX_POLICY=<path>`). On Linux, `bwrap` mounts `/` read-only
-and isolates `$HOME` with `--tmpfs` (`REPO_HARNESS_SEAT_SANDBOX=linux`).
+`REPO_HARNESS_SEAT_SANDBOX_POLICY=<path>`). On Linux, `bwrap` mounts `/` read-only,
+unshares the PID namespace (`--unshare-pid`) with an isolated `/proc`, and
+isolates `$HOME` with `--tmpfs` (`REPO_HARNESS_SEAT_SANDBOX=linux`).
 
 Before `PreToolUse.bash` reduces its check, `detectActiveSeatSandbox` verifies
 active kernel restrictions directly:
 
-- On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux` and reads
-  `/proc/self/mountinfo` to verify that the topmost `/` mount is `ro`, the
-  topmost `$HOME` mount is a read-only (`ro`) root `tmpfs` overlay (matching
-  `bwrap --remount-ro`), every topmost writable mount is a verified `/dev` or
-  `/proc` pseudo-mount or stays within the authorized seat scope with no
-  writable mount at or beneath protected paths, and existing protected files
-  and directories inside writable host roots stay covered by `ro` mounts. When
-  verified, `PreToolUse.bash` runs the thin advisory layer
-  (`sandboxedBashSafetyDenial`), keeping `RecursiveDeleteGuard` and
-  `CredentialGuard` while the Linux kernel enforces I2 out-of-root file writes
-  and deletes.
+- On Linux, the runtime checks `REPO_HARNESS_SEAT_SANDBOX=linux`, resolves
+  visible mounts from `/proc/self/mountinfo` using `(mountId, parentId)`
+  topology to verify that visible `/` is `ro`, visible `$HOME` is a read-only
+  (`ro`) root `tmpfs` overlay (matching `bwrap --remount-ro`), no secondary or
+  non-root `proc` mount exists, every visible writable mount is a verified
+  `/dev` or `/proc` pseudo-mount or stays within the authorized seat scope with
+  no writable mount at or beneath protected paths, and existing protected files
+  and directories inside writable host roots stay covered by visible `ro`
+  mounts. It also checks `/proc/self/status` (`NSpid`) and `/proc/<pid>/ns/{mnt,pid}`
+  to confirm nested PID-namespace and mount-namespace isolation so
+  `/proc/<host-pid>/root` cannot reach unsandboxed host mounts. When verified,
+  `PreToolUse.bash` runs the thin advisory layer (`sandboxedBashSafetyDenial`),
+  keeping `RecursiveDeleteGuard` and `CredentialGuard` while the Linux kernel
+  enforces I2 out-of-root file writes and deletes.
 - On macOS, Seatbelt enforces I1/I2 at the kernel level for every seat launch,
   but macOS exposes no kernel API to inspect the active Seatbelt profile of the
   current process. `detectActiveSeatSandbox` therefore fails closed on macOS so

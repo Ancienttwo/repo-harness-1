@@ -15,9 +15,12 @@ import {
   buildLandlockRuleset,
   buildSeatSandboxProfile,
   dirAuthorizesSandboxTarget,
+  isIsolatedLinuxProcNamespace,
   isLinuxSeatSandboxMountInfo,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
+  type LinuxProcNamespaceEntry,
+  type LinuxProcNamespaceSnapshot,
   type SeatLandlockRulesetV1,
   type SeatSandboxAuthorizedScope,
   type SeatSandboxEditScope,
@@ -39,9 +42,12 @@ export {
   buildLandlockRuleset,
   buildSeatSandboxProfile,
   dirAuthorizesSandboxTarget,
+  isIsolatedLinuxProcNamespace,
   isLinuxSeatSandboxMountInfo,
   isSeatSandboxSupportedPlatform,
   renderSeatbeltProfile,
+  type LinuxProcNamespaceEntry,
+  type LinuxProcNamespaceSnapshot,
   type SeatLandlockRulesetV1,
   type SeatSandboxAuthorizedScope,
   type SeatSandboxEditScope,
@@ -1144,11 +1150,58 @@ export interface ActiveSeatSandboxProbeOptions {
   readonly host?: SeatSandboxHost;
   /** Override `/proc/self/mountinfo` reads on Linux in unit tests. */
   readonly readLinuxMountInfo?: () => string | null;
+  /** Override `/proc` PID/mount namespace isolation inspection on Linux in unit tests. */
+  readonly readLinuxProcIsolation?: () => LinuxProcNamespaceSnapshot | null;
 }
 
 function defaultReadLinuxMountInfo(): string | null {
   try {
     return readFileSync('/proc/self/mountinfo', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+const MAX_LINUX_PROC_PID_SCAN = 256;
+
+function defaultReadLinuxProcIsolation(): LinuxProcNamespaceSnapshot | null {
+  try {
+    const statusText = readFileSync('/proc/self/status', 'utf8');
+    const nsPidMatch = /^NSpid:\s*(.+)$/mu.exec(statusText);
+    if (nsPidMatch === null) return null;
+    const rawNsPids = nsPidMatch[1]!.trim().split(/\s+/u).filter(Boolean);
+    if (rawNsPids.length === 0) return null;
+    const selfNsPids: number[] = [];
+    for (const token of rawNsPids) {
+      if (!/^\d+$/u.test(token)) return null;
+      const pid = Number(token);
+      if (!Number.isSafeInteger(pid) || pid < 1) return null;
+      selfNsPids.push(pid);
+    }
+    const selfPid = selfNsPids[selfNsPids.length - 1]!;
+    const selfMntNs = readlinkSync('/proc/self/ns/mnt');
+    const selfPidNs = readlinkSync('/proc/self/ns/pid');
+
+    const numericPidNames = readdirSync('/proc').filter(name => /^\d+$/u.test(name));
+    if (numericPidNames.length === 0 || numericPidNames.length > MAX_LINUX_PROC_PID_SCAN) {
+      return null;
+    }
+
+    const processes: LinuxProcNamespaceEntry[] = [];
+    for (const name of numericPidNames) {
+      const pid = Number(name);
+      if (!Number.isSafeInteger(pid) || pid < 1) return null;
+      try {
+        const mntNs = readlinkSync(`/proc/${name}/ns/mnt`);
+        const pidNs = readlinkSync(`/proc/${name}/ns/pid`);
+        processes.push({ pid, mntNs, pidNs });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ESRCH') continue;
+        processes.push({ pid, mntNs: null, pidNs: null });
+      }
+    }
+    return { selfPid, selfNsPids, selfMntNs, selfPidNs, processes };
   } catch {
     return null;
   }
@@ -1290,5 +1343,15 @@ export function detectActiveSeatSandbox(
     return null;
   }
   if (typeof mountInfo !== 'string' || mountInfo.length === 0) return null;
-  return isLinuxSeatSandboxMountInfo(mountInfo, authorizedScope) ? 'linux' : null;
+  if (!isLinuxSeatSandboxMountInfo(mountInfo, authorizedScope)) return null;
+
+  const readProcIsolation = options.readLinuxProcIsolation ?? defaultReadLinuxProcIsolation;
+  let procSnapshot: LinuxProcNamespaceSnapshot | null;
+  try {
+    procSnapshot = readProcIsolation();
+  } catch {
+    return null;
+  }
+  if (procSnapshot === null || !isIsolatedLinuxProcNamespace(procSnapshot)) return null;
+  return 'linux';
 }

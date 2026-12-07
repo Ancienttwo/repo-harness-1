@@ -20,6 +20,7 @@ import {
   discoverLinuxHerdrSocketPath,
   discoverLinuxHomeReadOnlyPaths,
   discoverOptionalHostWritableDirs,
+  isIsolatedLinuxProcNamespace,
   isLinuxSeatSandboxMountInfo,
   isSeatSandboxSupportedPlatform,
   prepareLinuxWritablePaths,
@@ -30,6 +31,7 @@ import {
   resolveHostConfigDirOverride,
   resolveSeatSandboxProfile,
   scrubSandboxEnv,
+  type LinuxProcNamespaceSnapshot,
   type SeatSandboxAuthorizedScope,
   type SeatSandboxErrorCode,
 } from '../../src/effects/runtime/seat-sandbox';
@@ -136,8 +138,8 @@ describe('seat sandbox pure profile and platform renderers (#4049)', () => {
     expect(sbpl).not.toContain('com.apple.SecurityServer');
 
     const bwrap = buildBwrapArgv(profile, ['/usr/bin/codex', '--full-auto']);
-    expect(bwrap.slice(0, 11)).toEqual([
-      'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--die-with-parent', '--tmpfs', '/home/dev',
+    expect(bwrap.slice(0, 12)).toEqual([
+      'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-pid', '--die-with-parent', '--tmpfs', '/home/dev',
     ]);
     expect(bwrap).not.toContain('--bind-try');
     expect(bwrap).toContain('--bind');
@@ -1104,6 +1106,41 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
     expect(isLinuxSeatSandboxMountInfo(binfmtMiscTmpfs, linuxScope)).toBe(false);
     const binfmtMiscNonRoot = `${validMountInfo}\n36 35 0:44 /sub /proc/sys/fs/binfmt_misc rw,relatime - binfmt_misc binfmt_misc rw`;
     expect(isLinuxSeatSandboxMountInfo(binfmtMiscNonRoot, linuxScope)).toBe(false);
+
+    // Secondary procfs mounts (even ro) or non-root /proc binds must fail closed to prevent /proc/<pid>/root escapes.
+    const secondaryRoProc = `${validMountInfo}\n58 46 0:4 / /tmp/host-proc ro,nosuid,nodev,noexec - proc proc rw`;
+    expect(isLinuxSeatSandboxMountInfo(secondaryRoProc, linuxScope)).toBe(false);
+    const secondaryRwProc = `${validMountInfo}\n58 46 0:4 / /tmp/host-proc rw,nosuid,nodev,noexec - proc proc rw`;
+    expect(isLinuxSeatSandboxMountInfo(secondaryRwProc, linuxScope)).toBe(false);
+    const nonRootProc = validMountInfo.replace('35 29 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw', '35 29 0:4 /123 /proc ro,nosuid,nodev,noexec - proc proc rw');
+    expect(isLinuxSeatSandboxMountInfo(nonRootProc, linuxScope)).toBe(false);
+
+    // /proc PID + mount namespace isolation validator rejects init PID namespaces, cross-mount-ns PIDs, and unreadable PIDs.
+    const isolatedProc: LinuxProcNamespaceSnapshot = {
+      selfPid: 3,
+      selfNsPids: [4200, 3],
+      selfMntNs: 'mnt:[4026532100]',
+      selfPidNs: 'pid:[4026532101]',
+      processes: [
+        { pid: 1, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+        { pid: 2, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+        { pid: 3, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+      ],
+    };
+    expect(isIsolatedLinuxProcNamespace(isolatedProc)).toBe(true);
+    expect(isIsolatedLinuxProcNamespace({ ...isolatedProc, selfNsPids: [3] })).toBe(false);
+    expect(isIsolatedLinuxProcNamespace({
+      ...isolatedProc,
+      processes: [...isolatedProc.processes, { pid: 99, mntNs: 'mnt:[4026531840]', pidNs: 'pid:[4026532101]' }],
+    })).toBe(false);
+    expect(isIsolatedLinuxProcNamespace({
+      ...isolatedProc,
+      processes: [...isolatedProc.processes, { pid: 99, mntNs: null, pidNs: null }],
+    })).toBe(false);
+    expect(isIsolatedLinuxProcNamespace({
+      ...isolatedProc,
+      processes: isolatedProc.processes.filter(p => p.pid !== 1),
+    })).toBe(false);
     const devShmExt4Bind = `${validMountInfo}\n55 30 8:2 /data /dev/shm rw,relatime - ext4 /dev/sdb1 rw`;
     expect(isLinuxSeatSandboxMountInfo(devShmExt4Bind, linuxScope)).toBe(false);
     const nonRootTmpfsHomeBind = [
@@ -1276,6 +1313,17 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         readLinuxMountInfo: () => `29 1 8:1 / / ro - ext4 /dev/sda1 rw\n44 29 0:42 / ${home} ro - tmpfs tmpfs rw`,
       })).toBeNull();
 
+      const isolatedProcSnapshot: LinuxProcNamespaceSnapshot = {
+        selfPid: 2,
+        selfNsPids: [4200, 2],
+        selfMntNs: 'mnt:[4026532100]',
+        selfPidNs: 'pid:[4026532101]',
+        processes: [
+          { pid: 1, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+          { pid: 2, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+        ],
+      };
+
       // Missing repoRoot/host scope always fails closed on Linux.
       const linuxMountOk = [
         '29 1 8:1 / / ro,relatime - ext4 /dev/sda1 rw',
@@ -1285,9 +1333,10 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
 
-      // Linux: verifies mountinfo against canonical HOME and authorized writable scope.
+      // Linux: verifies mountinfo and /proc namespace isolation against canonical HOME and authorized writable scope.
       const linuxMountExtraData = `${linuxMountOk}\n46 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw\n`;
       const linuxMountWritableHome = linuxMountOk.replace(`${home} ro,nosuid`, `${home} rw,nosuid`);
       const linuxMountBad = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
@@ -1296,36 +1345,67 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBe('linux');
+      // Unisolated /proc (probe failure, init PID namespace, or host PID in another mount namespace) fails closed.
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => null,
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => ({ ...isolatedProcSnapshot, selfNsPids: [2] }),
+      })).toBeNull();
+      expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
+        platform: 'linux',
+        repoRoot: repo,
+        host: 'claude',
+        readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => ({
+          ...isolatedProcSnapshot,
+          processes: [...isolatedProcSnapshot.processes, { pid: 500, mntNs: 'mnt:[4026531840]', pidNs: 'pid:[4026532101]' }],
+        }),
+      })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountWritableHome,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountExtraData,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountBad,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => null,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountOk,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
 
       // Custom config-dir / REPO_HARNESS_HOME env overrides fail closed so they cannot authorize /data.
@@ -1334,18 +1414,21 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         repoRoot: repo,
         host: 'codex',
         readLinuxMountInfo: () => linuxMountExtraData,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, CLAUDE_CONFIG_DIR: '/data' }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountExtraData,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home, REPO_HARNESS_HOME: '/data' }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'claude',
         readLinuxMountInfo: () => linuxMountExtraData,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
 
       // Linux: existing protected file inside writable host dir requires an ro overlay mount.
@@ -1360,12 +1443,14 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         repoRoot: repo,
         host: 'pi',
         readLinuxMountInfo: () => piMountWithoutRo,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'pi',
         readLinuxMountInfo: () => piMountWithRo,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBe('linux');
 
       // Linux: writable submount beneath a read-only protected directory (~/.codex/skills/my-skill) fails closed.
@@ -1384,12 +1469,14 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
         repoRoot: repo,
         host: 'codex',
         readLinuxMountInfo: () => codexMountClean,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBe('linux');
       expect(detectActiveSeatSandbox({ [SEAT_SANDBOX_ENV]: 'linux', HOME: home }, {
         platform: 'linux',
         repoRoot: repo,
         host: 'codex',
         readLinuxMountInfo: () => codexMountWritableSubmount,
+        readLinuxProcIsolation: () => isolatedProcSnapshot,
       })).toBeNull();
 
       // Checkout-controlled `.git` metadata (forged fake-gitdir/commondir or an external linked-worktree
@@ -1503,10 +1590,17 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
       const probeModule = join(import.meta.dir, '../../src/effects/runtime/seat-sandbox.ts');
       const probeScript = [
-        `const { readFileSync } = await import('node:fs');`,
+        `const { readFileSync, readdirSync, readlinkSync } = await import('node:fs');`,
         `const { detectActiveSeatSandbox } = await import(${JSON.stringify(probeModule)});`,
         `const detected = detectActiveSeatSandbox(process.env, { repoRoot: ${JSON.stringify(repo)}, host: 'claude' });`,
-        `process.stdout.write(JSON.stringify({ detected, mountinfo: detected === 'linux' ? null : readFileSync('/proc/self/mountinfo', 'utf8') }));`,
+        `const diag = detected === 'linux' ? null : {`,
+        `  marker: process.env.REPO_HARNESS_SEAT_SANDBOX ?? null,`,
+        `  nsPid: (/^NSpid:.*$/mu.exec(readFileSync('/proc/self/status', 'utf8')) ?? [null])[0],`,
+        `  selfMntNs: readlinkSync('/proc/self/ns/mnt'),`,
+        `  pids: readdirSync('/proc').filter(n => /^\\d+$/u.test(n)),`,
+        `  mountinfo: readFileSync('/proc/self/mountinfo', 'utf8'),`,
+        `};`,
+        `process.stdout.write(JSON.stringify({ detected, diag }));`,
       ].join(' ');
       const prepared = prepareSeatSandboxLaunch({
         host: 'claude',
@@ -1522,12 +1616,12 @@ describe('active OS seat sandbox kernel detection (#4049)', () => {
 
       const real = spawnSync(prepared.argv[0]!, prepared.argv.slice(1), {
         cwd: repo,
-        env: prepared.env,
+        env: { ...prepared.env, [SEAT_SANDBOX_ENV]: 'linux' },
         encoding: 'utf8',
       });
       expect(real.status, real.stderr).toBe(0);
-      const parsed = JSON.parse(real.stdout) as { detected: string | null; mountinfo: string | null };
-      expect(parsed.detected, parsed.mountinfo ?? '').toBe('linux');
+      const parsed = JSON.parse(real.stdout) as { detected: string | null; diag: unknown };
+      expect(parsed.detected, JSON.stringify(parsed.diag)).toBe('linux');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

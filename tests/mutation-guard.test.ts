@@ -1067,15 +1067,40 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       const writableTmpfsHomeMountInfo = validMountInfo.replace(`${home} ro,nosuid`, `${home} rw,nosuid`);
       const extraWritableDataMountInfo = `${validMountInfo}\n46 29 8:2 / /data rw,relatime - ext4 /dev/sdb1 rw\n`;
       const spoofedMountInfo = `29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n44 29 8:1 ${home} ${home} rw - ext4 /dev/sda1 rw\n`;
+      const isolatedProcSnapshot = {
+        selfPid: 2,
+        selfNsPids: [4200, 2],
+        selfMntNs: 'mnt:[4026532100]',
+        selfPidNs: 'pid:[4026532101]',
+        processes: [
+          { pid: 1, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+          { pid: 2, mntNs: 'mnt:[4026532100]', pidNs: 'pid:[4026532101]' },
+        ],
+      };
       const runLinux = (command: string, mountInfo: string) => runBashMutationGuard(
         { repoRoot: cwd, payload: { cwd, tool_input: { command } }, identity: hookIdentity({ host: 'claude' }), env },
         'linux',
-        { readLinuxMountInfo: () => mountInfo },
+        { readLinuxMountInfo: () => mountInfo, readLinuxProcIsolation: () => isolatedProcSnapshot },
       );
 
       // Verified Linux sandbox skips UserFileGuard (I2 delegated to bwrap).
       expect(runLinux(`rm ${OUTSIDE}`, validMountInfo).exitCode).toBe(0);
       expect(sandboxedBashSafetyDenial(`rm ${OUTSIDE}`, cwd, { repoRoot: cwd, env, host: 'claude' })).toBeNull();
+
+      // Unisolated /proc (host PID in another mount namespace or init PID namespace) fails closed back to UserFileGuard.
+      for (const badProc of [
+        null,
+        { ...isolatedProcSnapshot, selfNsPids: [2] },
+        { ...isolatedProcSnapshot, processes: [...isolatedProcSnapshot.processes, { pid: 500, mntNs: 'mnt:[4026531840]', pidNs: 'pid:[4026532101]' }] },
+      ]) {
+        const procDenied = runBashMutationGuard(
+          { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'claude' }), env },
+          'linux',
+          { readLinuxMountInfo: () => validMountInfo, readLinuxProcIsolation: () => badProc },
+        );
+        expect(procDenied.exitCode).toBe(2);
+        expect(procDenied.stderr).toContain('[UserFileGuard]');
+      }
 
       // RecursiveDeleteGuard and CredentialGuard stay active in the thin advisory layer.
       const rec = runLinux('rm -rf .', validMountInfo);
@@ -1117,7 +1142,7 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         const codexDenied = runBashMutationGuard(
           { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env },
           'linux',
-          { readLinuxMountInfo: () => badCodexMount },
+          { readLinuxMountInfo: () => badCodexMount, readLinuxProcIsolation: () => isolatedProcSnapshot },
         );
         expect(codexDenied.exitCode).toBe(2);
         expect(codexDenied.stderr).toContain('[UserFileGuard]');
@@ -1127,7 +1152,7 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
       const envOverrideDenied = runBashMutationGuard(
         { repoRoot: cwd, payload: { cwd, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'codex' }), env: { ...env, CODEX_HOME: '/data' } },
         'linux',
-        { readLinuxMountInfo: () => extraWritableDataMountInfo },
+        { readLinuxMountInfo: () => extraWritableDataMountInfo, readLinuxProcIsolation: () => isolatedProcSnapshot },
       );
       expect(envOverrideDenied.exitCode).toBe(2);
       expect(envOverrideDenied.stderr).toContain('[UserFileGuard]');
@@ -1153,7 +1178,7 @@ describe('safety hook: OS seat sandbox thin advisory gate (#4049)', () => {
         const forgedDenied = runBashMutationGuard(
           { repoRoot: forgedRepo, payload: { cwd: forgedRepo, tool_input: { command: `rm ${OUTSIDE}` } }, identity: hookIdentity({ host: 'claude' }), env },
           'linux',
-          { readLinuxMountInfo: () => forgedGitMountInfo },
+          { readLinuxMountInfo: () => forgedGitMountInfo, readLinuxProcIsolation: () => isolatedProcSnapshot },
         );
         expect(forgedDenied.exitCode).toBe(2);
         expect(forgedDenied.stderr).toContain('[UserFileGuard]');

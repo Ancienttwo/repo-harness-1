@@ -646,6 +646,7 @@ export function buildBwrapArgv(
     '--ro-bind', '/', '/',
     '--dev', '/dev',
     '--proc', '/proc',
+    '--unshare-pid',
     '--die-with-parent',
   ];
   const isolateSystemTmp = !profile.sharedHostTmp;
@@ -1068,6 +1069,9 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
   }
 
   for (const [mountPoint, entry] of visibleMounts) {
+    if (entry.fsType === 'proc' && (mountPoint !== '/proc' || entry.root !== '/')) {
+      return false;
+    }
     if (entry.readOnly) continue;
     if (isVerifiedLinuxPseudoMount(mountPoint, entry)) continue;
     if (isProtectedTarget(mountPoint, normalized)) return false;
@@ -1089,4 +1093,44 @@ export function isLinuxSeatSandboxMountInfo(mountInfoText: string, scope: SeatSa
   }
 
   return true;
+}
+
+export interface LinuxProcNamespaceEntry {
+  readonly pid: number;
+  readonly mntNs: string | null;
+  readonly pidNs: string | null;
+}
+
+export interface LinuxProcNamespaceSnapshot {
+  readonly selfPid: number;
+  readonly selfNsPids: readonly number[];
+  readonly selfMntNs: string;
+  readonly selfPidNs: string;
+  readonly processes: readonly LinuxProcNamespaceEntry[];
+}
+
+/**
+ * Verify that `/proc` exposes only processes in the current process's nested
+ * (non-init) PID namespace and verified mount namespace, preventing
+ * `/proc/<host-pid>/{root,cwd,fd}` escapes into unsandboxed host mounts.
+ */
+export function isIsolatedLinuxProcNamespace(snapshot: LinuxProcNamespaceSnapshot): boolean {
+  if (!Number.isSafeInteger(snapshot.selfPid) || snapshot.selfPid < 1) return false;
+  if (snapshot.selfNsPids.length < 2) return false;
+  for (const pid of snapshot.selfNsPids) {
+    if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  }
+  if (snapshot.selfNsPids[snapshot.selfNsPids.length - 1] !== snapshot.selfPid) return false;
+  if (!/^mnt:\[\d+\]$/u.test(snapshot.selfMntNs) || !/^pid:\[\d+\]$/u.test(snapshot.selfPidNs)) return false;
+  if (snapshot.processes.length === 0) return false;
+
+  let sawPid1 = false;
+  let sawSelf = false;
+  for (const proc of snapshot.processes) {
+    if (!Number.isSafeInteger(proc.pid) || proc.pid < 1) return false;
+    if (proc.mntNs !== snapshot.selfMntNs || proc.pidNs !== snapshot.selfPidNs) return false;
+    if (proc.pid === 1) sawPid1 = true;
+    if (proc.pid === snapshot.selfPid) sawSelf = true;
+  }
+  return sawPid1 && sawSelf;
 }
