@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { registerBot } from '../../src/effects/bot-registry';
 import { formatWindowsSidBytes, readPrivateWindowsAcl, readPrivateWindowsAclAsyncForTests, WindowsPrivateAclInvalidError } from '../../src/effects/git/windows-private-acl';
 import { readSlackReviewThreads, readWindowsAcl, SLACK_REPLY_LIMIT, startSlackReviewCollector } from '../../src/effects/operator/slack-review-collector';
@@ -278,6 +280,80 @@ describe('Dot review collector', () => {
       })),
       readConfig: async () => { configReads += 1; return '{}'; },
     })).rejects.toThrow('slack_unavailable');
+    // Non-absolute paths and extended \\?\ / \\?\UNC\ paths with dot segments are refused before resolve or spawn.
+    const relativeReadMarker = join(injectDir, 'relative-read-spawned.txt');
+    for (const nonAbsolute of [
+      'relative/slack.local.json',
+      './slack.local.json',
+      'C:slack.local.json',
+      '\\slack.local.json',
+      '\\\\?\\C:\\a\\.\\slack.local.json',
+      '\\\\?\\C:\\a\\..\\slack.local.json',
+      '\\\\?\\UNC\\srv\\sh\\.\\slack.local.json',
+      '\\\\?\\UNC\\srv\\sh\\..\\..\\other',
+    ]) {
+      await expect(readPrivateWindowsAclAsyncForTests(nonAbsolute, {
+        allowNonWindows: true,
+        helperArgv: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(relativeReadMarker)}, "SPAWNED")`],
+      })).rejects.toThrow(WindowsPrivateAclInvalidError);
+      expect(() => readPrivateWindowsAcl(nonAbsolute, {
+        user: fakeUser,
+        api: { CreateFileW: () => { throw new Error('CreateFileW must not run'); } },
+      })).toThrow(WindowsPrivateAclInvalidError);
+    }
+    expect(existsSync(relativeReadMarker)).toBe(false);
+    // Stdout arriving after 'exit' (beyond the removed 50 ms grace) is still accepted on 'close';
+    // a response truncated by 'close' fails closed.
+    const slackConfigPath = join(env.REPO_HARNESS_HOME!, 'slack.local.json');
+    expect(await readPrivateWindowsAclAsyncForTests(slackConfigPath, {
+      deadlineMs: 5_000,
+      allowNonWindows: true,
+      spawnChild: (() => {
+        const fakeChild = Object.assign(new EventEmitter(), {
+          pid: 12345,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          kill: () => true,
+          unref: () => fakeChild,
+        });
+        const reqChunks: Buffer[] = [];
+        fakeChild.stdin.on('data', (chunk: Buffer) => reqChunks.push(chunk));
+        fakeChild.stdin.on('end', () => {
+          const { nonce } = JSON.parse(Buffer.concat(reqChunks).toString('utf8')) as { nonce: string };
+          fakeChild.emit('exit', 0, null);
+          setTimeout(() => {
+            fakeChild.stdout.write(`${JSON.stringify({ ok: true, nonce, acl: ownerOnly })}\n`);
+            fakeChild.stdout.end();
+            fakeChild.emit('close', 0, null);
+          }, 80);
+        });
+        return fakeChild;
+      }) as unknown as typeof spawn,
+    })).toEqual(ownerOnly);
+    await expect(readSlackReviewThreads({
+      env, fetch, platform: 'win32',
+      readAcl: async (path) => JSON.stringify(await readPrivateWindowsAclAsyncForTests(path, {
+        allowNonWindows: true,
+        helperArgv: ['-e', 'await Bun.stdin.text(); process.stdout.write(`{"ok":true,"nonce":`);'],
+      })),
+      readConfig: async () => { configReads += 1; return '{}'; },
+    })).rejects.toThrow('slack_unavailable');
+    // Abort firing in the window between the initial aborted check and listener registration still stops the probe.
+    const abortWindowController = new AbortController();
+    const abortWindowSignal = abortWindowController.signal;
+    const origAddEventListener = abortWindowSignal.addEventListener.bind(abortWindowSignal);
+    abortWindowSignal.addEventListener = ((...args: Parameters<AbortSignal['addEventListener']>) => {
+      abortWindowController.abort();
+      return origAddEventListener(...args);
+    }) as AbortSignal['addEventListener'];
+    const abortStartedAt = Date.now();
+    await expect(readPrivateWindowsAclAsyncForTests(slackConfigPath, {
+      deadlineMs: 10_000,
+      signal: abortWindowSignal,
+      allowNonWindows: true,
+      helperArgv: ['-e', 'setTimeout(() => {}, 60_000)'],
+    })).rejects.toThrow('Windows ACL probe aborted.');
+    expect(Date.now() - abortStartedAt).toBeLessThan(3_000);
     expect(configReads).toBe(0);
     expect(calls).toHaveLength(0);
     // Binary SID formatting: decimal below 2^32 and for sub-authorities; 0x + 12 hex digits at/above 2^32 (MS-DTYP).
@@ -368,6 +444,7 @@ describe('Dot review collector', () => {
     writePrivateFile(path, JSON.stringify({ protocol: 1, token: TOKEN, channel_id: CHANNEL }));
 
     const stdout = await readWindowsAcl(path);
+    await expect(readWindowsAcl('\\slack.local.json')).rejects.toThrow(WindowsPrivateAclInvalidError);
     let acl: Record<string, unknown> | null;
     try { acl = JSON.parse(stdout); }
     catch { throw new Error(`Windows ACL PowerShell returned invalid JSON: ${JSON.stringify(stdout)}`); }

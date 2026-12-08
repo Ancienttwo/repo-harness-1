@@ -10,7 +10,7 @@ import type { HcEventStream, HcStreamItem, HcTerminal } from '../../src/effects/
 import { NOTIFY_CHANNEL_SECRET_KEYS } from '../../src/core/decision/notify-secret-keys';
 import { OWNER_INBOX_KIND, OWNER_INBOX_PROTOCOL, formatOwnerInboxDigest } from '../../src/core/board/owner-inbox';
 import { containsSecret, hasUnredactedSecret, isSecretFieldName, redactSecretAssignments, replaceSecrets } from '../../src/core/security/secret-patterns';
-import { stagePrivateWindowsFileForTests, WindowsPrivateAclTimeoutError } from '../../src/effects/git/windows-private-acl';
+import { stagePrivateWindowsFileForTests, WindowsPrivateAclInvalidError, WindowsPrivateAclTimeoutError } from '../../src/effects/git/windows-private-acl';
 import { writePrivateFile } from '../../src/effects/terminal/herdr-notify-install';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 import { createNotifyRelay, postNotifyEvent, postNotifyEventDetailed, runNotifyRelay } from '../../src/effects/terminal/notify-relay';
@@ -1380,6 +1380,15 @@ describe('herdr notify install and uninstall', () => {
       })).toThrow('Could not create a private Windows notify file.');
       expect(existsSync(target)).toBe(false);
       expect(readdirSync(dirname(target))).toEqual([]);
+      // Non-absolute paths are refused in the parent before serializing the request or spawning a child.
+      const relativeSpawnMarker = join(root, 'relative-stage-spawned.txt');
+      for (const nonAbsolute of ['relative-notify.env', './notify.env', 'C:relative.env', '\\drive-relative.env']) {
+        expect(() => stagePrivateWindowsFileForTests(nonAbsolute, {
+          allowNonWindows: true,
+          helperArgv: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(relativeSpawnMarker)}, "SPAWNED")`],
+        })).toThrow(WindowsPrivateAclInvalidError);
+      }
+      expect(existsSync(relativeSpawnMarker)).toBe(false);
       writePrivateFile(target, 'fixture', { platform: 'win32', stageWindowsFile });
       expect(readdirSync(dirname(target))).toEqual(['notify.env']);
       expect(readFileSync(target, 'utf8')).toBe('fixture');
