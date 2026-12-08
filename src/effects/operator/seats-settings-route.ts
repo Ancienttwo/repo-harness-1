@@ -70,13 +70,17 @@ export const SEATS_CONFIGURATION_FAILURES: Readonly<Record<SeatsConfigurationErr
 
 /** GET: the stored base catalog section, or the defaults, with its revision, the defaults and the ranges the form may offer. */
 export async function readSeatsSettings(env?: NodeJS.ProcessEnv): Promise<SeatsSettingsV1> {
-  const { revision, base_seats, enabled_runtimes, has_stored_seats } = readSeatsConfigurationForEditing(env);
+  const { revision, base_seats, enabled_runtimes, has_stored_seats, overrides } = readSeatsConfigurationForEditing(env);
   const agyModels = await agyCatalogModels(enabled_runtimes, env);
   const pool = readSeatPoolCache(env);
   const defaults = pool === null
     ? DEFAULT_SEATS_CONFIG
-    : resolveDefaultSeatsFromPool(pool.report, { enabledRuntimes: enabled_runtimes }).seats;
-  const displayedSeats = has_stored_seats ? base_seats : defaults;
+    : resolveDefaultSeatsFromPool(pool.report, { enabledRuntimes: enabled_runtimes, overrides }).seats;
+  const displayedSeats = has_stored_seats
+    ? base_seats
+    : base_seats['worker-deep'] !== null && defaults['worker-deep'] === null
+      ? { ...defaults, 'worker-deep': base_seats['worker-deep'] }
+      : defaults;
   const settings = decodeSeatsSettings({ protocol: 1, kind: 'operator_seats_settings', config: { revision, ...displayedSeats },
     defaults, ranges: seatsRanges(enabled_runtimes, agyModels, displayedSeats) });
   return pool === null ? settings : { ...settings, model_pool: pool };

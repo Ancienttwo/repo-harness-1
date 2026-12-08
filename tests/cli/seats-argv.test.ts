@@ -19,13 +19,17 @@ import { SeatResetAckError, SeatResetError, ackSeatReset, readSeatResetAck, read
 import { assertBoardPostSeat } from "../../src/cli/commands/board";
 import { seatHandoff, seatResetLaunch, seatResetTarget } from "../../src/cli/commands/seats";
 import { resolveCouncilMemberSeat } from "../../src/cli/commands/seats-runtime";
+import { MODEL_CATALOG } from "../../src/core/board/model-catalog";
+import { SEAT_RECOMMENDED_MODELS } from "../../src/core/board/recommended-models";
 import { AGY_ADVISOR_ALLOWED_SEAT_TOOLS, AGY_ADVISOR_SEAT_TOOLS, AGY_WORKER_SEAT_TOOLS, DEFAULT_SEATS_CONFIG, LAUNCH_SEAT_IDS, NATIVE_SEATS_PRESET, PI_SUB_AGENT_DEFAULTS, SEAT_IDS, WORKER_SEAT_IDS, decodeSeatsConfig, defaultSeatsConfig, isCouncilSeat, isReviewSeat, isWorkerSeat } from "../../src/core/board/seats-settings";
-import { emptySeatPoolProbe, resolveDefaultSeatRoute, resolveDefaultSeats, type SeatPoolProbe } from "../../src/core/board/seat-pool";
+import { decodeEffectiveSeats } from "../../src/core/board/seat-overrides";
+import { buildSeatPool, emptySeatPoolProbe, resolveDefaultSeatRoute, resolveDefaultSeats, resolveDefaultSeatsFromPool, type SeatPoolProbe } from "../../src/core/board/seat-pool";
+import { readSeatsConfiguration } from "../../src/effects/board/seats-configuration";
 import { migrateAdvisorTools, stripRetiredAdvisorTools } from "../../src/core/board/seats-settings-migration";
 import { SEAT_RANGES } from "../../src/effects/board/seats-settings-ranges";
 import { repoHarnessRepoIdFor } from "../../src/effects/repo-registry";
 import { classifyQuotaReading, decodeCodexRateLimitsResult } from "../../src/core/board/quota";
-import { effectiveSeatConfig, formatSeatRoutes, seatAccountQuotas } from "../../src/core/board/seat-routing";
+import { effectiveSeatConfig, formatSeatRoutes, seatAccountQuotas, selectSeatRoute } from "../../src/core/board/seat-routing";
 import { assertPiShell } from "../../src/effects/board/pi-shell";
 import { readClaudeQuota } from "../../src/effects/board/quota";
 import { buildAntigravityHooks } from "../../src/cli/installer/managed-entries";
@@ -1589,7 +1593,7 @@ describe("rh seats argv", () => {
   });
 
   test("every configured worker seat keeps its brief, labels and issue pane naming", () => {
-    const seats = { ...PI_ACP_SEATS, 'worker-light': { runtime: 'pi', model: null, effort: null, tools: DEFAULT_SEATS_CONFIG.worker.tools, fleet: [] } };
+    const seats = { ...PI_ACP_SEATS, 'worker-deep': PI_ACP_SEATS.worker, 'worker-light': { runtime: 'pi', model: null, effort: null, tools: DEFAULT_SEATS_CONFIG.worker.tools, fleet: [] } };
     withHome(seats, home => withRepository(home, "rh", repo => {
       for (const seat of WORKER_SEAT_IDS) {
         const result = run(registryEnv(home), [seat, "--repository-id", "1", "--issue", "1925", "--parent", "1924", "--json"], repo);
@@ -4445,7 +4449,7 @@ describe("rh seats overrides (#3641)", () => {
       };
       const seats = { ...PI_ACP_SEATS, advisor,
         worker: { ...PI_ACP_SEATS.worker, runtime: "pi" as const, model: "magpie/agy-cli/gemini-4-argon" },
-        'worker-deep': { ...PI_ACP_SEATS['worker-deep'], runtime: "pi" as const, model: "magpie/agy-cli/gemini-4-hydrogen" },
+        'worker-deep': { ...PI_ACP_SEATS.worker, runtime: "pi" as const, model: "magpie/agy-cli/gemini-4-hydrogen" },
         'worker-neon': { ...PI_ACP_WORKER_NEON, model: "gemini-app/gemini-neon" },
         pi_sub_agent_models: { explorer: "magpie/agy-cli/gemini-3.8-flash" },
       };
@@ -4826,14 +4830,14 @@ describe("custom worker seats and rh seats add/set/remove (#3958)", () => {
 
     // Put worker-claude into routing.important_deep: remove must refuse.
     const rawWithRoute = JSON.parse(readFileSync(configPath, "utf8"));
-    rawWithRoute.seats.routing.important_deep = ["worker-claude", "worker-deep"];
+    rawWithRoute.seats.routing.important_deep = ["worker-claude", "worker-opus"];
     writeFileSync(configPath, JSON.stringify(rawWithRoute));
     const removeRouted = f.run(["remove", "worker-claude"]);
     expect([removeRouted.status, JSON.parse(removeRouted.stderr).error]).toEqual([1, "seat_in_use"]);
     expect(JSON.parse(removeRouted.stderr).message).toContain("important_deep");
 
     // Take worker-claude out of routing, then simulate a live hc terminal using worker-claude: remove must refuse.
-    rawWithRoute.seats.routing.important_deep = ["worker-opus", "worker-deep"];
+    rawWithRoute.seats.routing.important_deep = ["worker-opus", "worker-neon-deep"];
     writeFileSync(configPath, JSON.stringify(rawWithRoute));
     const hcStub = join(f.home, "bin", "hc");
     writeFileSync(hcStub, `#!${process.execPath}
@@ -4926,6 +4930,10 @@ console.log(JSON.stringify({ terminals: [{ address: "t42", name: "rh-w-3958", st
     });
     expect(claudeCodex.seats.advisor).toMatchObject({ runtime: "claude", model: "opus" });
     expect(claudeCodex.seats.worker).toMatchObject({ runtime: "codex", model: "gpt-6.2-sol" });
+    expect(claudeCodex.seats["worker-deep"]).toBeNull();
+    expect(claudeCodex.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(claudeCodex.seats.routing.simple_deep).toEqual(["worker-opus"]);
+    expect(claudeCodex.seats.routing.simple_fast).toEqual(["worker"]);
     expect(claudeCodex.unavailable.advisor).toBeUndefined();
     expect(claudeCodex.unavailable["worker-neon"]).toContain("Antigravity is disabled in Hosts");
     expect(claudeCodex.unavailable["worker-light"]).toContain("No detected host can serve");
@@ -4938,13 +4946,180 @@ console.log(JSON.stringify({ terminals: [{ address: "t42", name: "rh-w-3958", st
       piMagpieOnly,
     ], { enabledRuntimes: [] });
     expect(piOnly.seats.worker).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
-    expect(piOnly.seats["worker-deep"]).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
+    expect(piOnly.seats["worker-deep"]).toBeNull();
+    expect(piOnly.resolved["worker-deep"]).toEqual({ status: "optional_off", seat: null });
     expect(piOnly.seats.gatekeeper).toMatchObject({ runtime: "pi", model: "magpie/codex/gpt-6.2-sol" });
     expect(piOnly.seats["worker-light"]).toMatchObject({ runtime: "pi", model: "zai/glm-5.3-flash" });
     expect(piOnly.seats["gatekeeper-light"]).toMatchObject({ runtime: "pi", model: "magpie/group/deepseek-v4.1-flash" });
     for (const id of ["orchestrator", "advisor", "worker-opus", "worker-neon", "worker-neon-deep", "reviewer"] as const) {
       expect(piOnly.unavailable[id], id).toContain("No detected host can serve");
       expect(piOnly.unavailable[id], id).not.toContain("magpie");
+    }
+
+    // Stored worker-deep configured with gpt-6.2-sol decodes cleanly and is marked outside_recommendations in the seat pool (#4181).
+    expect(MODEL_CATALOG.sol.planes).toEqual(["worker", "gatekeeper", "deep-reasoner", "harness-evaluator"]);
+    expect(SEAT_RECOMMENDED_MODELS["worker-deep"]).toEqual([
+      { runtime: "claude", model: "opus" },
+      { runtime: "agy", model: "gemini-4-neon-xhigh" },
+      { runtime: "pi", model: "antigravity-acp/gemini-4-neon", effort: "xhigh" },
+      { runtime: "codex", model: "gpt-6.2-astra", effort: "medium" },
+    ]);
+    const storedSolDeep = decodeSeatsConfig({ ...DEFAULT_SEATS_CONFIG, "worker-deep": DEFAULT_SEATS_CONFIG.worker });
+    const solDeepPool = buildSeatPool(storedSolDeep, [claudeOk, codexOk, emptySeatPoolProbe("agy", "not_installed"), emptySeatPoolProbe("pi", "not_installed")], "2026-12-09T00:00:00.000Z");
+    expect(solDeepPool.seats.find(row => row.seat === "worker-deep")?.configured).toEqual({
+      field: "seats.worker-deep.model", table_entry: false, in_pool: false, reason: "outside_recommendations",
+    });
+    const fromPool = resolveDefaultSeatsFromPool(solDeepPool, { enabledRuntimes: ["claude", "codex"] });
+    expect(fromPool.seats["worker-deep"]).toBeNull();
+    expect(fromPool.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(fromPool.seats.routing.simple_fast).toEqual(["worker"]);
+
+    // Existing active owner override on worker-deep with absent seats decodes cleanly against prior base defaults,
+    // while an explicit seats["worker-deep"]: null with an active override still fails closed (#4181 R1).
+    const astraDeepOverride = {
+      runtime: "codex" as const,
+      model: "gpt-6.2-astra",
+      effort: "medium",
+      authorized_at: "2026-12-08T12:00:00.000Z",
+      instruction: "Authorize Astra for worker-deep",
+    };
+    const overrideOnlyDeep = decodeEffectiveSeats({ seat_overrides: { "worker-deep": astraDeepOverride } });
+    expect(overrideOnlyDeep.seats["worker-deep"]).toMatchObject({
+      runtime: "codex",
+      model: "gpt-6.2-astra",
+      effort: "medium",
+      tools: DEFAULT_SEATS_CONFIG.worker.tools,
+      fleet: DEFAULT_SEATS_CONFIG.worker.fleet,
+    });
+    expect(() => decodeEffectiveSeats({
+      seats: { ...DEFAULT_SEATS_CONFIG, "worker-deep": null },
+      seat_overrides: { "worker-deep": astraDeepOverride },
+    })).toThrow("seat_overrides_invalid");
+
+    // Active owner overrides keep worker-neon-deep and worker-light in derived default routing chains (live and cached),
+    // while inactive overrides stay pruned (#4181 R1).
+    const opusNeonDeepOverride = {
+      runtime: "claude" as const,
+      model: "opus",
+      effort: "high",
+      authorized_at: "2026-12-08T12:00:00.000Z",
+      instruction: "Authorize Claude Opus for worker-neon-deep",
+    };
+    const solLightOverride = {
+      runtime: "codex" as const,
+      model: "gpt-6.2-sol",
+      effort: "high",
+      authorized_at: "2026-12-08T12:00:00.000Z",
+      instruction: "Authorize Codex Sol for worker-light",
+    };
+    const claudeCodexProbes = [claudeOk, codexOk, emptySeatPoolProbe("agy", "not_installed"), emptySeatPoolProbe("pi", "not_installed")] as const;
+    const activeOverrides = { "worker-neon-deep": opusNeonDeepOverride, "worker-light": solLightOverride };
+    const overriddenDefaults = resolveDefaultSeats(claudeCodexProbes, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: activeOverrides,
+    });
+    expect(overriddenDefaults.seats.routing.important_deep).toEqual(["worker-opus", "worker-neon-deep"]);
+    expect(overriddenDefaults.seats.routing.simple_deep).toEqual(["worker-neon-deep", "worker-opus"]);
+    expect(overriddenDefaults.seats.routing.simple_fast).toEqual(["worker-light", "worker"]);
+    const inactiveDefaults = resolveDefaultSeats(claudeCodexProbes, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: {
+        "worker-neon-deep": { ...opusNeonDeepOverride, active: false },
+        "worker-light": { ...solLightOverride, active: false },
+      },
+    });
+    expect(inactiveDefaults.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(inactiveDefaults.seats.routing.simple_deep).toEqual(["worker-opus"]);
+    expect(inactiveDefaults.seats.routing.simple_fast).toEqual(["worker"]);
+    // Non-Tier-S active overrides (e.g. codex gpt-6.2-sol or reduced-effort Opus) do NOT keep unavailable
+    // optional seats in derived deep chains, while non-deep overrides (worker-light) still stay (#4181 R2).
+    const solNeonDeepOverride = {
+      runtime: "codex" as const,
+      model: "gpt-6.2-sol",
+      effort: "high",
+      authorized_at: "2026-12-08T12:00:00.000Z",
+      instruction: "Authorize Codex Sol for worker-neon-deep",
+    };
+    const nonTierSDeepDefaults = resolveDefaultSeats(claudeCodexProbes, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: { "worker-neon-deep": solNeonDeepOverride, "worker-light": solLightOverride },
+    });
+    expect(nonTierSDeepDefaults.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(nonTierSDeepDefaults.seats.routing.simple_deep).toEqual(["worker-opus"]);
+    expect(nonTierSDeepDefaults.seats.routing.simple_fast).toEqual(["worker-light", "worker"]);
+    const reducedEffortOpusDefaults = resolveDefaultSeats(claudeCodexProbes, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: { "worker-neon-deep": { ...opusNeonDeepOverride, effort: "medium" } },
+    });
+    expect(reducedEffortOpusDefaults.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(reducedEffortOpusDefaults.seats.routing.simple_deep).toEqual(["worker-opus"]);
+    const cachedWithOverrides = resolveDefaultSeatsFromPool(solDeepPool, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: activeOverrides,
+    });
+    expect(cachedWithOverrides.seats.routing.simple_deep).toEqual(["worker-neon-deep", "worker-opus"]);
+    expect(cachedWithOverrides.seats.routing.simple_fast).toEqual(["worker-light", "worker"]);
+    const cachedWithSolDeepOverride = resolveDefaultSeatsFromPool(solDeepPool, {
+      enabledRuntimes: ["claude", "codex"],
+      overrides: { "worker-neon-deep": solNeonDeepOverride, "worker-light": solLightOverride },
+    });
+    expect(cachedWithSolDeepOverride.seats.routing.important_deep).toEqual(["worker-opus"]);
+    expect(cachedWithSolDeepOverride.seats.routing.simple_deep).toEqual(["worker-opus"]);
+    expect(cachedWithSolDeepOverride.seats.routing.simple_fast).toEqual(["worker-light", "worker"]);
+
+    // End-to-end readSeatsConfiguration (quota path) + rh seats argv worker/worker-deep on override-only default configs (#4181 R1).
+    const overrideHome = mkdtempSync(join(tmpdir(), "seats-default-overrides-"));
+    try {
+      mkdirSync(join(overrideHome, ".repo-harness"), { recursive: true });
+      writeFileSync(join(overrideHome, ".repo-harness", "config.json"), JSON.stringify({
+        agents: { enabled: ["claude", "codex"], uses: { docs: [], review: [] }, default_docs: null },
+        seat_overrides: { "worker-deep": astraDeepOverride, ...activeOverrides },
+      }));
+      const read = readSeatsConfiguration({ HOME: overrideHome }, { probes: claudeCodexProbes });
+      expect(read.seats["worker-deep"]).toMatchObject({ runtime: "codex", model: "gpt-6.2-astra", effort: "medium" });
+      expect(read.seats.routing.simple_deep).toEqual(["worker-neon-deep", "worker-opus"]);
+      expect(read.seats.routing.simple_fast).toEqual(["worker-light", "worker"]);
+      const quotas = seatAccountQuotas([], read.seats.routing);
+      expect(selectSeatRoute("simple_deep", read.seats, quotas, undefined, undefined, read.overrides).id).toBe("worker-neon-deep");
+      expect(selectSeatRoute("simple_fast", read.seats, quotas, undefined, undefined, read.overrides).id).toBe("worker-light");
+      const codexBin = join(overrideHome, "bin");
+      mkdirSync(codexBin, { recursive: true });
+      writeFileSync(join(codexBin, "codex"), `#!${process.execPath}
+const args = process.argv.slice(2).join(" ");
+if (args === "--version") { console.log("codex-cli 99.0.0"); process.exit(0); }
+if (args === "app-server --help") { console.log("Usage: codex app-server"); process.exit(0); }
+if (args === "login status") { console.error("Logged in using ChatGPT"); process.exit(0); }
+if (args !== "app-server --listen stdio://" && args !== "app-server") process.exit(9);
+const out = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") out({ id: m.id, result: {} });
+  else if (m.method === "model/list") out({ id: m.id, result: { data: [{ model: "gpt-6.2-sol" }, { model: "gpt-6.2-astra" }], nextCursor: null } });
+  else if (m.method === "config/read") out({ id: m.id, result: { config: { model: "gpt-6.2-sol" } } });
+  else if (m.method === "account/rateLimits/read") {
+    out({ id: m.id, result: { rateLimits: {
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 4 * 3600 },
+      secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 48 * 3600 },
+      credits: { hasCredits: false, unlimited: false, balance: null },
+      planType: "pro",
+      rateLimitReachedType: null,
+    } } });
+  }
+});
+`, { mode: 0o755 });
+      const isolatedEnv = { HOME: overrideHome, REPO_HARNESS_HOME: join(overrideHome, "state"), PATH: [codexBin, "/usr/bin", "/bin"].join(delimiter), TMPDIR: overrideHome };
+      const workerArgv = spawnSync(process.execPath, [CLI, "seats", "argv", "worker", "--json"], { env: isolatedEnv, encoding: "utf8", timeout: 40_000 });
+      expect(workerArgv.status, workerArgv.stderr).toBe(0);
+      expect(JSON.parse(workerArgv.stdout)).toMatchObject({ seat: "worker", runtime: "codex" });
+      const deepArgv = spawnSync(process.execPath, [CLI, "seats", "argv", "worker-deep", "--json"], { env: isolatedEnv, encoding: "utf8", timeout: 40_000 });
+      expect(deepArgv.status, deepArgv.stderr).toBe(0);
+      expect(JSON.parse(deepArgv.stdout)).toMatchObject({
+        seat: "worker-deep",
+        runtime: "codex",
+        argv: expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="medium"']),
+      });
+    } finally {
+      rmSync(overrideHome, { recursive: true, force: true });
     }
 
     // Pi + antigravity-acp only -> Neon/Hydrogen/orchestrator/advisor resolve through antigravity-acp.
@@ -4984,7 +5159,7 @@ console.log(JSON.stringify({ terminals: [{ address: "t42", name: "rh-w-3958", st
       emptySeatPoolProbe("pi", "not_installed"),
     ], { enabledRuntimes: [] });
     for (const id of SEAT_IDS) {
-      if (id === "council" || id === "gatekeeper-fallback") {
+      if (id === "council" || id === "gatekeeper-fallback" || id === "worker-deep") {
         expect(none.resolved[id]).toEqual({ status: "optional_off", seat: null });
       } else {
         expect(none.resolved[id].status, id).toBe("unavailable");

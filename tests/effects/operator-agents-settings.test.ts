@@ -556,7 +556,7 @@ describe('agent settings routes', () => {
     const codexSeats = {
       ...PI_ACP_SEATS,
       worker: { ...PI_ACP_SEATS.worker, runtime: 'codex' as const, model: 'gpt-6.1-terra' },
-      'worker-deep': { ...PI_ACP_SEATS['worker-deep'], runtime: 'codex' as const, model: 'gpt-6.2-sol' },
+      'worker-deep': { ...PI_ACP_SEATS.worker, runtime: 'codex' as const, model: 'gpt-6.2-sol' },
       gatekeeper: { ...PI_ACP_SEATS.gatekeeper, runtime: 'codex' as const, model: 'gpt-6.2-sol' },
     };
     const harness = await startHarness({ agents: PANE_AGENTS, seats: codexSeats });
@@ -679,17 +679,26 @@ describe('seat settings contract without transport', () => {
       neon,
       { runtime: 'claude', model: 'fable' }, { runtime: 'pi', model: 'antigravity-acp/gemini-4-carbon' },
     ]);
-    for (const id of WORKER_SEAT_IDS) expect(before.ranges.seats[id].models).toEqual([
-      opus, { runtime: 'agy', model: 'claude-opus-5-5-high' },
-      ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-neon-${effort}` })),
-      neon,
-      { runtime: 'pi', model: 'magpie/codex/gpt-6.2-sol' }, { runtime: 'codex', model: 'gpt-6.2-sol' },
-      { runtime: 'pi', model: 'zai/glm-5.3-flash' }, { runtime: 'pi', model: 'magpie/group/deepseek-v4.1-flash' },
-      ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-hydrogen-${effort}` })),
-      { runtime: 'pi', model: 'antigravity-acp/gemini-4-hydrogen' },
-      ...(id === 'worker' || id === 'worker-deep' ? [{ runtime: 'codex' as const, model: 'gpt-6.2-astra', effort: 'medium' }] : []),
-      ...(id === 'worker-light' ? [{ runtime: 'pi' as const, model: 'magpie/zcode/GLM-5.4' }] : []),
-    ]);
+    for (const id of WORKER_SEAT_IDS) expect(before.ranges.seats[id].models).toEqual(
+      id === 'worker-deep'
+        ? [
+            opus,
+            { runtime: 'agy', model: 'gemini-4-neon-xhigh' },
+            { ...neon, effort: 'xhigh' },
+            { runtime: 'codex', model: 'gpt-6.2-astra', effort: 'medium' },
+          ]
+        : [
+            opus, { runtime: 'agy', model: 'claude-opus-5-5-high' },
+            ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-neon-${effort}` })),
+            neon,
+            { runtime: 'pi', model: 'magpie/codex/gpt-6.2-sol' }, { runtime: 'codex', model: 'gpt-6.2-sol' },
+            { runtime: 'pi', model: 'zai/glm-5.3-flash' }, { runtime: 'pi', model: 'magpie/group/deepseek-v4.1-flash' },
+            ...['low', 'medium', 'high', 'xhigh'].map(effort => ({ runtime: 'agy' as const, model: `gemini-4-hydrogen-${effort}` })),
+            { runtime: 'pi', model: 'antigravity-acp/gemini-4-hydrogen' },
+            ...(id === 'worker' ? [{ runtime: 'codex' as const, model: 'gpt-6.2-astra', effort: 'medium' }] : []),
+            ...(id === 'worker-light' ? [{ runtime: 'pi' as const, model: 'magpie/zcode/GLM-5.4' }] : []),
+          ],
+    );
     const { revision, ...section } = before.config;
     const saved = await route.decode({ expected_revision: revision, seats: { ...section, advisor: { ...section.advisor, effort: 'medium' } } }, []).execute();
     expect(saved.status).toBe(200);
@@ -766,7 +775,7 @@ describe('seat settings contract without transport', () => {
     ['worker', 'pi', 'magpie/codex/gpt-6.2-astra'],
     ['worker-deep', 'pi', 'magpie/codex/gpt-6.2-astra'],
   ] as const)('refuses a %s on %s/%s at save', (seat, runtime, model) => {
-    const config = { ...PI_ACP_SEATS[seat], runtime, model, effort: 'medium', fleet: [] };
+    const config = { ...(PI_ACP_SEATS[seat] ?? PI_ACP_SEATS.worker), runtime, model, effort: 'medium', fleet: [] };
     const route = seatsSettingsWriteRoute();
     expect(() => route.decode({ expected_revision: 'absent', seats: { ...PI_ACP_SEATS, [seat]: config } }, []))
       .toThrow(`seats_settings_request_invalid: seats.${seat}.model`);
@@ -852,12 +861,13 @@ describe('seat settings contract without transport', () => {
       ] });
     expect(settings.defaults['gatekeeper-fallback']).toBeNull();
     expect(settings.defaults.council).toBeNull();
+    expect(settings.defaults['worker-deep']).toBeNull();
     expect(settings.ranges.seats.council).toEqual({ tools: ['net', 'read', 'shell'], fleet: ['explorer'], models: [
       { runtime: 'claude', model: 'fable' }, { runtime: 'agy', model: 'gemini-4-carbon-high' },
       { runtime: 'pi', model: 'antigravity-acp/gemini-4-carbon' },
       { runtime: 'pi', model: 'magpie/codex/gpt-6.2-astra' }, { runtime: 'codex', model: 'gpt-6.2-astra' },
     ] });
-    for (const id of SEAT_IDS.filter(id => id !== 'gatekeeper-fallback' && id !== 'council')) {
+    for (const id of SEAT_IDS.filter(id => id !== 'gatekeeper-fallback' && id !== 'council' && id !== 'worker-deep')) {
       expect(settings.defaults[id]?.tools).toEqual(expect.arrayContaining(['net']));
     }
   });
@@ -882,14 +892,14 @@ describe('seat settings contract without transport', () => {
     const decoded = decodeSeatsConfig(JSON.parse(migratedBytes).seats);
     for (const id of ['orchestrator', 'advisor', 'worker', 'worker-light'] as const) expect(decoded[id]).toEqual(originalSeats[id]);
     expect(decoded.worker.model).toBe('gpt-6.1-sol');
-    expect(decoded['worker-deep']).toEqual(DEFAULT_SEATS_CONFIG['worker-deep']);
+    expect(decoded['worker-deep']).toBeNull();
     expect(decoded.routing).toEqual({ ...DEFAULT_SEATS_CONFIG.routing,
-      important_deep: ['worker-opus', 'worker-neon', 'worker-deep'], simple_deep: ['worker-neon', 'worker-deep'] });
+      important_deep: ['worker-opus'], simple_deep: ['worker-opus'] });
     const routing: SeatRoutingV1 = { ...before.config.routing, claude_saving_below_remaining: 30, claude_hyper_at_or_above_remaining: 60, codex_credit_mode: 'review', codex_credit_floor: 2000,
       important_fast: ['worker-opus', 'worker-neon', 'worker'], simple_fast: ['worker-deep', 'worker'], frontend: ['worker-neon'] };
     const { revision: _revision, ...storedSection } = before.config;
     const section = { ...storedSection,
-      'worker-deep': { ...storedSection['worker-deep'], runtime: 'codex' as const, model: 'gpt-6.2-sol' },
+      'worker-deep': { ...storedSection.worker, runtime: 'codex' as const, model: 'gpt-6.2-sol' },
       'worker-neon': { ...storedSection['worker-neon'], runtime: 'claude' as const, model: 'opus' },
       'worker-light': null,
       gatekeeper: { ...storedSection.gatekeeper, runtime: 'codex' as const, model: 'gpt-6.2-sol' },
@@ -897,6 +907,7 @@ describe('seat settings contract without transport', () => {
     const response = await seatsSettingsWriteRoute(env).decode({ expected_revision: before.config.revision, seats: section }, []).execute();
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ config_revision: sha256(path), changed_keys: [
+      'seats.worker-deep',
       'seats.worker-neon.runtime', 'seats.worker-neon.model',
       'seats.worker-light',
       'seats.routing.important_fast', 'seats.routing.simple_fast', 'seats.routing.frontend', 'seats.routing.claude_saving_below_remaining', 'seats.routing.claude_hyper_at_or_above_remaining',
@@ -1003,6 +1014,100 @@ describe('seat settings contract without transport', () => {
     expect([(await applySeatsSettings({ expected_revision: saved.config_revision, seats: { ...stored, advisor: { ...stored.advisor, effort: 'medium' } } }, env)).changed_keys,
       JSON.parse(readFileSync(path, 'utf8')).seats.advisor.effort]).toEqual([['seats.advisor.effort'], 'medium']);
   });
+
+  test('readSeatsSettings preserves active owner overrides on cached default routing and decodes override-only worker-deep (#4181 R1)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'seats-cached-overrides-'));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const dir = join(home, '.repo-harness');
+    const poolDir = join(dir, 'seats');
+    mkdirSync(poolDir, { recursive: true });
+    // Seed a cached pool built before overrides (Claude + Codex only, no Antigravity or Pi).
+    const cachedPool = buildSeatPool(
+      DEFAULT_SEATS_CONFIG,
+      [
+        { id: 'claude', installation: 'available', sign_in: 'logged_in', models: 'ok', listed: [{ id: 'opus', disabled: false }] },
+        { id: 'codex', installation: 'available', sign_in: 'logged_in', models: 'ok', listed: [{ id: 'gpt-6.2-sol', disabled: false }, { id: 'gpt-6.2-astra', disabled: false }] },
+        emptySeatPoolProbe('agy', 'not_installed'),
+        emptySeatPoolProbe('pi', 'not_installed'),
+      ],
+      new Date().toISOString(),
+    );
+    writeFileSync(join(poolDir, 'pool.json'), JSON.stringify(cachedPool), { mode: 0o600 });
+    const agents = { enabled: ['claude', 'codex'], uses: { docs: [], review: [] }, default_docs: null };
+    const env = { HOME: home };
+
+    // Without active overrides, unavailable optional seats are pruned from cached default chains.
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ agents }));
+    const unoverridden = await readSeatsSettings(env);
+    expect(unoverridden.defaults.routing.important_deep).toEqual(['worker-opus']);
+    expect(unoverridden.defaults.routing.simple_deep).toEqual(['worker-opus']);
+    expect(unoverridden.defaults.routing.simple_fast).toEqual(['worker']);
+
+    // Active owner overrides on worker-deep, worker-neon-deep, and worker-light decode cleanly and stay in cached default chains.
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      agents,
+      seat_overrides: {
+        'worker-deep': { runtime: 'codex', model: 'gpt-6.2-astra', effort: 'medium', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Astra deep' },
+        'worker-neon-deep': { runtime: 'claude', model: 'opus', effort: 'high', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Opus neon deep' },
+        'worker-light': { runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Sol light' },
+      },
+    }));
+    const withOverrides = await readSeatsSettings(env);
+    expect(withOverrides.defaults['worker-deep']).toBeNull();
+    expect(withOverrides.config['worker-deep']).toEqual(DEFAULT_SEATS_CONFIG.worker);
+    expect(withOverrides.defaults.routing.important_deep).toEqual(['worker-opus', 'worker-neon-deep']);
+    expect(withOverrides.defaults.routing.simple_deep).toEqual(['worker-neon-deep', 'worker-opus']);
+    expect(withOverrides.defaults.routing.simple_fast).toEqual(['worker-light', 'worker']);
+    expect(withOverrides.config.routing.simple_deep).toEqual(['worker-neon-deep', 'worker-opus']);
+    expect(withOverrides.config.routing.simple_fast).toEqual(['worker-light', 'worker']);
+    expect(readSeatOverridesSettings(env).overrides['worker-deep']?.model).toBe('gpt-6.2-astra');
+
+    // Editing an unrelated seat effort from the returned Settings draft validates without seat_override_active (#4181 R2).
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      agents: ALL_PANE_AGENTS,
+      seat_overrides: {
+        'worker-deep': { runtime: 'codex', model: 'gpt-6.2-astra', effort: 'medium', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Astra deep' },
+      },
+    }));
+    const legacyDeepSettings = await readSeatsSettings(env);
+    expect(legacyDeepSettings.defaults['worker-deep']).toBeNull();
+    expect(legacyDeepSettings.config['worker-deep']).toEqual(DEFAULT_SEATS_CONFIG.worker);
+    const { revision: overrideRevision, ...editableDraft } = legacyDeepSettings.config;
+    const editedDraft = { ...editableDraft, worker: { ...editableDraft.worker, effort: 'medium' } };
+    expect(seatsSettingsWriteRoute(env).decode({ expected_revision: overrideRevision, seats: editedDraft }, []).operation).toBe('settings_seats');
+    const validatedEdit = await applySeatsSettings({ expected_revision: overrideRevision, seats: editedDraft }, env, { dry_run: true });
+    expect(validatedEdit.changed_keys).toContain('seats.worker.effort');
+    await expect(applySeatsSettings({
+      expected_revision: overrideRevision,
+      seats: { ...editedDraft, 'worker-deep': null },
+    }, env, { dry_run: true })).rejects.toMatchObject({ code: 'seat_override_active' });
+
+    // Non-Tier-S active override on worker-neon-deep (codex gpt-6.2-sol) is pruned from cached deep chains (#4181 R2).
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      agents,
+      seat_overrides: {
+        'worker-neon-deep': { runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Sol neon deep' },
+        'worker-light': { runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Sol light' },
+      },
+    }));
+    const withNonTierSDeep = await readSeatsSettings(env);
+    expect(withNonTierSDeep.defaults.routing.important_deep).toEqual(['worker-opus']);
+    expect(withNonTierSDeep.defaults.routing.simple_deep).toEqual(['worker-opus']);
+    expect(withNonTierSDeep.config.routing.simple_deep).toEqual(['worker-opus']);
+    expect(withNonTierSDeep.defaults.routing.simple_fast).toEqual(['worker-light', 'worker']);
+
+    // Inactive overrides stay pruned from cached default chains.
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      agents,
+      seat_overrides: {
+        'worker-neon-deep': { runtime: 'claude', model: 'opus', effort: 'high', active: false, authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Inactive' },
+        'worker-light': { runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', active: false, authorized_at: '2026-12-08T12:00:00.000Z', instruction: 'Inactive' },
+      },
+    }));
+    const withInactive = await readSeatsSettings(env);
+    expect(withInactive.defaults.routing.simple_deep).toEqual(['worker-opus']);
+    expect(withInactive.defaults.routing.simple_fast).toEqual(['worker']);
+  });
 });
 
 describe('seat settings routes', () => {
@@ -1022,7 +1127,7 @@ describe('seat settings routes', () => {
     expect(() => readSeatsConfiguration(env)).toThrow('seats.worker.model');
     expect((await readSeatsSettings(env)).config.worker.model).toBe(forbidden);
     expect(readSeatOverridesSettings(env).overrides['worker-light']?.model).toBe(forbidden);
-    await setSeat('worker-deep', { runtime: 'codex', model: 'gpt-6.2-sol' }, env);
+    await setSeat('worker-deep', { runtime: 'codex', model: 'gpt-6.2-astra', effort: 'medium' }, env);
     const { revision, ...section } = (await readSeatsSettings(env)).config;
     const saved = await seatsSettingsWriteRoute(env).decode({
       expected_revision: revision, seats: { ...section, worker: PI_ACP_SEATS.worker },
@@ -1033,7 +1138,7 @@ describe('seat settings routes', () => {
     const first = revokeSeatOverride({ expected_revision: config_revision, seat: 'worker', owner_approved: true }, env);
     revokeSeatOverride({ expected_revision: first.config_revision, seat: 'worker-light', owner_approved: true }, env);
     expect(readSeatsConfiguration(env).seats.worker).toEqual(PI_ACP_SEATS.worker);
-    expect(readSeatsConfiguration(env).seats['worker-deep'].model).toBe('gpt-6.2-sol');
+    expect(readSeatsConfiguration(env).seats['worker-deep']?.model).toBe('gpt-6.2-astra');
   });
 
   test.each([
@@ -1481,7 +1586,13 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
     const harness = await startHarness({ agents: ALL_PANE_AGENTS });
     const { config: { revision, ...section }, ranges } = await seats(harness);
     const route = { runtime: 'agy', model } as const;
-    for (const id of WORKER_SEAT_IDS) expect(ranges.seats[id].models).toContainEqual(route);
+    for (const id of WORKER_SEAT_IDS) {
+      if (id === 'worker-deep' && model !== 'gemini-4-neon-xhigh') {
+        expect(ranges.seats[id].models).not.toContainEqual(route);
+      } else {
+        expect(ranges.seats[id].models).toContainEqual(route);
+      }
+    }
     const worker = { ...route, effort: null, advisor_model: null, tools: ['edit', 'gh', 'net', 'read', 'shell'], fleet: [] } as const;
     const response = await post(harness, { expected_revision: revision, seats: { ...section, worker, 'worker-opus': worker } }, 'seats');
     expect(response.status).toBe(200);
@@ -1619,7 +1730,8 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
     for (const id of ['orchestrator', 'council', 'worker', 'worker-deep', 'worker-opus', 'worker-neon', 'worker-neon-deep'] as const) {
       expect(value.ranges.seats[id].fleet).toEqual(['explorer']);
     }
-    for (const id of WORKER_SEAT_IDS) {
+    expect(value.defaults['worker-deep']).toBeNull();
+    for (const id of WORKER_SEAT_IDS.filter(seat => seat !== 'worker-deep')) {
       expect(value.defaults[id]?.fleet).toEqual(id === 'worker-neon' || id === 'worker-neon-deep' || id === 'worker-light' ? [] : ['explorer']);
     }
     for (const id of ['worker-light', 'gatekeeper', 'gatekeeper-fallback', 'reviewer'] as const) {
@@ -1950,7 +2062,7 @@ ${agyCatalogScript([{ id: 'gemini-4-hydrogen', efforts: ['high'] }])}`, { mode: 
         fleet: ['explorer'] as const,
       },
       'worker-deep': {
-        ...DEFAULT_SEATS_CONFIG['worker-deep'],
+        ...DEFAULT_SEATS_CONFIG.worker,
         tools: ['edit', 'net', 'read'] as const,
         fleet: ['explorer'] as const,
       },

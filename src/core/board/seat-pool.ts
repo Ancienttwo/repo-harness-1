@@ -3,7 +3,7 @@ import { modelFamily } from '../review/model-family';
 import { SEAT_RECOMMENDED_MODELS, recommendedModelsForSeat } from './recommended-models';
 import { applySeatOverrideToConfig, SeatOverrideValidationError, type SeatOverridesV1 } from './seat-overrides';
 import { disabledAgySeat, EMPTY_UNAVAILABLE_DEFAULTS, seatAccount, seatRoutingBlocked, unavailableDefaultSeatReason, type SeatAccountQuotas, type UnavailableDefaultSeats } from './seat-routing';
-import { DEFAULT_SEAT_CANDIDATES, DEFAULT_SEATS_CONFIG, RETIRED_SEAT_MODELS, SEAT_IDS, SEAT_RUNTIMES, allSeatIds, getSeatConfig, isCustomWorkerSeatId, seatConfigField, seatHostId, unavailablePiSeat, type BuiltinSeatId, type SeatConfigV1, type SeatId, type SeatModelEntryV1, type SeatRoutingV1, type SeatRuntime, type SeatsConfigV1 } from './seats-settings';
+import { DEFAULT_SEAT_CANDIDATES, DEFAULT_SEATS_CONFIG, RETIRED_SEAT_MODELS, ROUTING_CLASSES, SEAT_IDS, SEAT_RUNTIMES, allSeatIds, getSeatConfig, isBuiltinSeatId, isCustomWorkerSeatId, isDeepRoutingClass, isDeepSeatModelEligible, isOptionalSeat, seatConfigField, seatHostId, unavailablePiSeat, type BuiltinSeatId, type RoutingClass, type SeatConfigV1, type SeatId, type SeatModelEntryV1, type SeatRoutingV1, type SeatRuntime, type SeatsConfigV1 } from './seats-settings';
 
 export { EMPTY_UNAVAILABLE_DEFAULTS, unavailableDefaultSeatReason, type UnavailableDefaultSeats };
 
@@ -228,6 +228,8 @@ export interface DefaultSeatResolutionOptions {
   /** Enabled hosts from `config.agents.enabled` (when known). Native `agy` requires `'antigravity'` to be enabled. */
   readonly enabledRuntimes?: readonly string[];
   readonly routing?: SeatRoutingV1;
+  /** Active owner overrides from `config.seat_overrides` so overridden optional seats stay in derived default chains. */
+  readonly overrides?: SeatOverridesV1;
 }
 
 export type DefaultSeatResolution =
@@ -302,6 +304,33 @@ export function resolveDefaultSeatRoute(
     : { status: 'unavailable', seat: null, reason: result.reason };
 }
 
+function activeOverrideRetainsRoute(
+  task: RoutingClass,
+  id: SeatId,
+  overrides: SeatOverridesV1 | undefined,
+): boolean {
+  const override = overrides?.[id];
+  if (override === undefined || override.active === false) return false;
+  return !isDeepRoutingClass(task) || isDeepSeatModelEligible(override);
+}
+
+function deriveDefaultRouting(
+  routing: SeatRoutingV1,
+  resolved: Readonly<Record<BuiltinSeatId, DefaultSeatResolution>>,
+  overrides: SeatOverridesV1 | undefined,
+): SeatRoutingV1 {
+  const routes = Object.fromEntries(ROUTING_CLASSES.map(task => [
+    task,
+    Object.freeze(routing[task].filter(id => !(
+      isBuiltinSeatId(id)
+      && isOptionalSeat(id)
+      && resolved[id].status !== 'resolved'
+      && !activeOverrideRetainsRoute(task, id, overrides)
+    ))),
+  ])) as Pick<SeatRoutingV1, RoutingClass>;
+  return Object.freeze({ ...routing, ...routes });
+}
+
 /** Resolve all built-in seat defaults from the detected host probes without inventing unavailable hosts (#4031). */
 export function resolveDefaultSeats(
   probes: readonly SeatPoolProbe[],
@@ -324,9 +353,10 @@ export function resolveDefaultSeats(
       seatValues[id] = DEFAULT_SEATS_CONFIG[id];
     }
   }
+  const resolved = Object.freeze(resolvedEntries as Record<BuiltinSeatId, DefaultSeatResolution>);
   return Object.freeze({
-    resolved: Object.freeze(resolvedEntries as Record<BuiltinSeatId, DefaultSeatResolution>),
-    seats: Object.freeze({ ...(seatValues as Pick<SeatsConfigV1, BuiltinSeatId>), routing }),
+    resolved,
+    seats: Object.freeze({ ...(seatValues as Pick<SeatsConfigV1, BuiltinSeatId>), routing: deriveDefaultRouting(routing, resolved, options.overrides) }),
     unavailable: Object.freeze(unavailable),
   });
 }
@@ -378,9 +408,10 @@ export function resolveDefaultSeatsFromPool(
       seatValues[id] = DEFAULT_SEATS_CONFIG[id];
     }
   }
+  const resolved = Object.freeze(resolvedEntries as Record<BuiltinSeatId, DefaultSeatResolution>);
   return Object.freeze({
-    resolved: Object.freeze(resolvedEntries as Record<BuiltinSeatId, DefaultSeatResolution>),
-    seats: Object.freeze({ ...(seatValues as Pick<SeatsConfigV1, BuiltinSeatId>), routing }),
+    resolved,
+    seats: Object.freeze({ ...(seatValues as Pick<SeatsConfigV1, BuiltinSeatId>), routing: deriveDefaultRouting(routing, resolved, options.overrides) }),
     unavailable: Object.freeze(unavailable),
   });
 }

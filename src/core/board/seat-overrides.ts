@@ -8,6 +8,7 @@ import {
   AGY_ADVISOR_ALLOWED_SEAT_TOOLS,
   AGY_WORKER_SEAT_TOOLS,
   AgySeatSettingsError,
+  DEFAULT_SEATS_CONFIG,
   SEAT_IDS,
   SEAT_RUNTIMES,
   SeatsDecodeError,
@@ -592,7 +593,7 @@ export function applySeatOverrides(seats: SeatsConfigV1, overrides: SeatOverride
     advisor: resolveRequiredSeat('advisor', seats, overrides),
     council: resolveOptionalSeat('council', seats, overrides),
     worker: resolveRequiredSeat('worker', seats, overrides),
-    'worker-deep': resolveRequiredSeat('worker-deep', seats, overrides),
+    'worker-deep': resolveOptionalSeat('worker-deep', seats, overrides),
     'worker-opus': resolveRequiredSeat('worker-opus', seats, overrides),
     'worker-neon': resolveRequiredSeat('worker-neon', seats, overrides),
     'worker-neon-deep': resolveOptionalSeat('worker-neon-deep', seats, overrides),
@@ -631,15 +632,20 @@ export function decodeEffectiveSeatsWithBase(
   const overrides: SeatOverridesV1 = Object.freeze(Object.fromEntries(
     Object.entries(pool_overrides).filter(([, route]) => route !== undefined && route.active !== false),
   ));
-  const resolvedBase: SeatsConfigV1 = overrideBase === undefined
+  const activeBuiltinOverrides = SEAT_IDS.filter(id => overrides[id] !== undefined);
+  const needsBasePatch = activeBuiltinOverrides.length > 0
+    && (overrideBase !== undefined || (config.seats === undefined && overrides['worker-deep'] !== undefined));
+  const resolvedBase: SeatsConfigV1 = !needsBasePatch
     ? base_seats
     : Object.freeze({
       ...base_seats,
-      ...Object.fromEntries(
-        SEAT_IDS
-          .filter(id => overrides[id] !== undefined)
-          .map(id => [id, overrideBase[id]]),
-      ),
+      ...Object.fromEntries(activeBuiltinOverrides.map((id): [BuiltinSeatId, SeatConfigV1 | null] => [
+        id,
+        // Preserve existing active `worker-deep` overrides saved against the pre-#4181 default layout when no `seats` section exists.
+        id === 'worker-deep' && config.seats === undefined
+          ? DEFAULT_SEATS_CONFIG.worker
+          : (overrideBase ?? base_seats)[id],
+      ])),
     }) as SeatsConfigV1;
   const seats = applySeatOverrides(resolvedBase, overrides);
   return Object.freeze({ seats, base_seats: resolvedBase, overrides, pool_overrides });

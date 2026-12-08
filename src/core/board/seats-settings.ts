@@ -36,14 +36,15 @@ export type SeatId = BuiltinSeatId | CustomWorkerSeatId;
 export type LaunchSeatId = Exclude<SeatId, 'gatekeeper-fallback'>;
 export const LAUNCH_SEAT_IDS = SEAT_IDS.filter((id): id is Exclude<BuiltinSeatId, 'gatekeeper-fallback'> => id !== 'gatekeeper-fallback');
 /** The seats that may be null in the section. */
-export type OptionalSeatId = 'worker-neon-deep' | 'worker-light' | 'gatekeeper-fallback' | 'council';
+export type OptionalSeatId = 'worker-deep' | 'worker-neon-deep' | 'worker-light' | 'gatekeeper-fallback' | 'council';
 export const isBuiltinSeatId = (id: string): id is BuiltinSeatId => (SEAT_IDS as readonly string[]).includes(id);
 export const isBuiltinWorkerSeatId = (id: string): id is BuiltinWorkerSeatId => (WORKER_SEAT_IDS as readonly string[]).includes(id);
 export const isCustomWorkerSeatId = (id: string): id is CustomWorkerSeatId => CUSTOM_WORKER_SEAT_ID.test(id) && !isBuiltinSeatId(id);
 export const isSeatId = (id: string): id is SeatId => isBuiltinSeatId(id) || isCustomWorkerSeatId(id);
 export const isLaunchSeatId = (id: string): id is LaunchSeatId => id !== 'gatekeeper-fallback' && isSeatId(id);
 export const isCouncilSeat = (id: string): id is 'council' => id === 'council';
-export const isOptionalSeat = (id: string): id is OptionalSeatId => id === 'worker-neon-deep' || id === 'worker-light' || id === 'gatekeeper-fallback' || isCouncilSeat(id);
+export const isOptionalSeat = (id: string): id is OptionalSeatId =>
+  id === 'worker-deep' || id === 'worker-neon-deep' || id === 'worker-light' || id === 'gatekeeper-fallback' || isCouncilSeat(id);
 export const isReviewSeat = (id: string): id is 'gatekeeper' | 'gatekeeper-fallback' | 'gatekeeper-light' | 'reviewer' =>
   id === 'gatekeeper' || id === 'gatekeeper-fallback' || id === 'gatekeeper-light' || id === 'reviewer';
 export const isWorkerSeat = (seat: string): seat is WorkerSeatId => isBuiltinWorkerSeatId(seat) || isCustomWorkerSeatId(seat);
@@ -155,6 +156,40 @@ export function frontendSeatModelFamily(seat: Pick<SeatConfigV1, 'runtime' | 'mo
   if (seat.runtime === 'claude') return 'claude';
   if (isNeonSeat(seat)) return 'neon';
   return seat.runtime === 'agy' && seat.model === AGY_OPUS_HIGH_MODEL ? 'agy opus' : null;
+}
+
+export const isDeepRoutingClass = (task: RoutingClass): boolean =>
+  task === 'important_deep' || task === 'simple_deep';
+
+/** Tier-S model and effort eligibility for automatic pool substitutions on `*_deep` routes (#4181). */
+export function isDeepSeatModelEligible(seat: Pick<SeatConfigV1, 'runtime' | 'model' | 'effort'>): boolean {
+  if (seat.runtime === 'claude') {
+    return (seat.model === 'opus' || seat.model?.startsWith('claude-opus-') === true)
+      && (seat.effort === null || seat.effort === 'high' || seat.effort === 'xhigh');
+  }
+  if (seat.runtime === 'agy') {
+    if (seat.model === AGY_OPUS_HIGH_MODEL) return seat.effort === null || seat.effort === 'high' || seat.effort === 'xhigh';
+    if (seat.model === AGY_NEON_XHIGH_MODEL) return seat.effort === null || seat.effort === 'xhigh';
+    return seat.model === AGY_NEON_MODEL && seat.effort === 'xhigh';
+  }
+  if (seat.runtime === 'pi') {
+    return seat.model === PI_NEON_MODEL && seat.effort === 'xhigh';
+  }
+  if (seat.runtime === 'codex') {
+    return seat.model === ASTRA_MODEL
+      && (seat.effort === null || seat.effort === 'medium' || seat.effort === 'high' || seat.effort === 'xhigh');
+  }
+  return false;
+}
+
+/** Shared routing-class model and effort eligibility for automatic pool substitutions during dispatch and retry. */
+export function isRoutingClassSubstitutionEligible(
+  task: RoutingClass,
+  seat: Pick<SeatConfigV1, 'runtime' | 'model' | 'effort'>,
+): boolean {
+  if (task === 'frontend') return frontendSeatModelFamily(seat) !== null;
+  if (isDeepRoutingClass(task)) return isDeepSeatModelEligible(seat);
+  return true;
 }
 
 /** Fleet access depends on the seat's role range, independent of the model that the runtime runs. */
@@ -331,9 +366,9 @@ const DEFAULT_ROUTING: SeatRoutingV1 = Object.freeze({
   exhausted_at_or_above_used: DEFAULT_EXHAUSTED_AT_OR_ABOVE_USED,
   codex_credit_mode: 'off',
   codex_credit_floor: 0,
-  important_deep: Object.freeze(['worker-opus', 'worker-neon-deep', 'worker-deep'] as const),
-  important_fast: Object.freeze(['worker-opus', 'worker-neon', 'worker', 'worker-light'] as const),
-  simple_deep: Object.freeze(['worker-neon-deep', 'worker-deep'] as const),
+  important_deep: Object.freeze(['worker-opus', 'worker-neon-deep'] as const),
+  important_fast: Object.freeze(['worker', 'worker-neon', 'worker-opus'] as const),
+  simple_deep: Object.freeze(['worker-neon-deep', 'worker-opus'] as const),
   simple_fast: Object.freeze(['worker-light', 'worker'] as const),
   frontend: Object.freeze(['worker-opus', 'worker-neon'] as const),
   low_quota_explorer: Object.freeze({ model: 'haiku', effort: 'high' }),
@@ -367,10 +402,7 @@ export const DEFAULT_SEAT_CANDIDATES: Readonly<Record<BuiltinSeatId, readonly Se
     Object.freeze({ runtime: 'codex', model: 'gpt-6.2-sol', advisor_model: null, effort: 'high', tools: WORKER_TOOLS, fleet: EXPLORER_ONLY_FLEET }),
     Object.freeze({ runtime: 'pi', model: `${PI_CODEX_MODEL_PREFIX}gpt-6.2-sol`, advisor_model: null, effort: 'high', tools: WORKER_TOOLS, fleet: EXPLORER_ONLY_FLEET }),
   ]),
-  'worker-deep': Object.freeze([
-    Object.freeze({ runtime: 'codex', model: 'gpt-6.2-sol', advisor_model: null, effort: 'high', tools: WORKER_TOOLS, fleet: EXPLORER_ONLY_FLEET }),
-    Object.freeze({ runtime: 'pi', model: `${PI_CODEX_MODEL_PREFIX}gpt-6.2-sol`, advisor_model: null, effort: 'high', tools: WORKER_TOOLS, fleet: EXPLORER_ONLY_FLEET }),
-  ]),
+  'worker-deep': Object.freeze([]),
   'worker-opus': Object.freeze([
     Object.freeze({ runtime: 'claude', model: 'opus', advisor_model: null, effort: 'high', tools: WORKER_TOOLS, fleet: EXPLORER_ONLY_FLEET }),
     Object.freeze({ runtime: 'agy', model: AGY_OPUS_HIGH_MODEL, advisor_model: null, effort: null, tools: AGY_WORKER_SEAT_TOOLS, fleet: EMPTY_FLEET }),
@@ -419,7 +451,7 @@ export function defaultSeatsConfig(preset: 'native' | 'magpie' = 'native'): Seat
       advisor: DEFAULT_SEAT_CANDIDATES.advisor[0]!,
       council: null,
       worker: DEFAULT_SEAT_CANDIDATES.worker[0]!,
-      'worker-deep': DEFAULT_SEAT_CANDIDATES['worker-deep'][0]!,
+      'worker-deep': null,
       'worker-opus': DEFAULT_SEAT_CANDIDATES['worker-opus'][0]!,
       'worker-neon': DEFAULT_SEAT_CANDIDATES['worker-neon'][0]!,
       'worker-neon-deep': DEFAULT_SEAT_CANDIDATES['worker-neon-deep'][0]!,
@@ -436,7 +468,7 @@ export function defaultSeatsConfig(preset: 'native' | 'magpie' = 'native'): Seat
     advisor: DEFAULT_SEAT_CANDIDATES.advisor[0]!,
     council: null,
     worker: DEFAULT_SEAT_CANDIDATES.worker[1]!,
-    'worker-deep': DEFAULT_SEAT_CANDIDATES['worker-deep'][1]!,
+    'worker-deep': null,
     'worker-opus': DEFAULT_SEAT_CANDIDATES['worker-opus'][0]!,
     'worker-neon': DEFAULT_SEAT_CANDIDATES['worker-neon'][0]!,
     'worker-neon-deep': DEFAULT_SEAT_CANDIDATES['worker-neon-deep'][0]!,
