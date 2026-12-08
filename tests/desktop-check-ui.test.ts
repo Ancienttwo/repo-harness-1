@@ -139,6 +139,27 @@ describe("desktop check-ui layering gate", () => {
       ]);
     });
 
+    test("rejects an arbitrary class literal in a non-kit app module outside the screen roots and in App.tsx", async () => {
+      const sharedSources = {
+        "app/theme/shared-layout.ts": `export const PANEL_WIDTH = "w-[42px]";`,
+        "app/features/demo/Page.tsx": `import { View } from "nsh";\nimport { PANEL_WIDTH } from "../../theme/shared-layout";\nexport const Page = () => <View class={PANEL_WIDTH} />;`,
+      };
+      expect(await checkUi.layeringFailures(sharedSources)).toEqual([
+        `app/theme/shared-layout.ts: ${arbitrary} (compose app/ui instead)`,
+      ]);
+      expect(
+        await checkUi.layeringFailures({
+          "app/App.tsx": `import { View } from "nsh";\nexport const App = () => <View class="w-[42px]" />;`,
+        }),
+      ).toEqual([`app/App.tsx: ${arbitrary} (compose app/ui instead)`]);
+      expect(
+        await checkUi.layeringFailures({
+          "app/ui/button.tsx": `export const cls = "w-[42px]";`,
+          "app/test-entries/Batch3AEntry.tsx": `export const Entry = () => <Text class="text-[12px]" />;`,
+        }),
+      ).toEqual([]);
+    });
+
     test("reads a class a component forwards through a render helper, a default or an assignment to its props", async () => {
       expect(await checkUi.ruleViolations(`const render = (tone: string) => <View class={tone} />;\nfunction Box(props: { tone: string }) { return render(props.tone); }\nconst a = <Box tone="w-[1px]" />;`)).toContain(arbitrary);
       expect(await checkUi.ruleViolations(`const render = ({ tone }: { tone: string }) => <View class={tone} />;\nfunction Box(props: { tone: string }) { return render({ tone: props.tone }); }\nconst a = <Box tone="w-[1px]" />;`)).toContain(arbitrary);

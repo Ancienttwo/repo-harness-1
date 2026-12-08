@@ -1,15 +1,17 @@
 // Checks the app's one UI standard, the shadcn/ui kit in app/ui (app/ui/README.md):
 // - the Lucide icons in assets/icons stay byte-equal to the pinned lucide-static devDependency;
 // - screens (app/shell, app/features, app/desktop, app/components) compose the kit only: no `nsh/base` control
-//   (window chrome `TitleBar` excepted), no import of app/legacy-ui, no arbitrary `-[…]` / `[prop:value]` class token
-//   in any string or template literal, no raw hex or rgb() color literal, and no value import that reaches
-//   app/legacy-ui (see `legacyTaint`).
+//   (window chrome `TitleBar` excepted), no import of app/legacy-ui, no raw hex or rgb() color literal, and no value
+//   import that reaches app/legacy-ui (see `legacyTaint`);
+// - every non-kit source file under app/ (excluding app/ui, app/test-entries, *.test.*, *.fixture.* and *.d.ts;
+//   screens, app/App.tsx, app/theme and shared modules included) writes no arbitrary `-[…]` / `[prop:value]` class
+//   token in any string or template literal.
 // The rules read TSX syntax nodes (TypeScript's parser, `typescript/unstable`), so comments, JSX text, regular
-// expressions and types are never read as code or literals. A screen string or template literal that legitimately
-// contains arbitrary-class-shaped text (for example a display label) must carry a standalone
-// `// check-ui-allow-arbitrary: <reason>` comment on the immediately preceding line; it applies to a single matching
-// literal on that next line only, never to a block or whole file. `--sync-icons` refreshes the icon copies instead of
-// checking them.
+// expressions and non-literal types (such as tuple types) are never read as literals; string literal types are scanned
+// as string literals. A literal that legitimately contains arbitrary-class-shaped text (for example a display label)
+// must carry a standalone `// check-ui-allow-arbitrary: <reason>` comment on the immediately preceding line; it applies
+// to a single matching literal on that next line only, never to a block or whole file. `--sync-icons` refreshes the
+// icon copies instead of checking them.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -24,6 +26,8 @@ const SCREEN_DIRS = ["app/shell", "app/features", "app/desktop", "app/components
 
 // The kit is a clean boundary: it composes `nsh/base` by design, and no legacy taint passes through it.
 const KIT_DIR = "app/ui/";
+const TEST_ENTRIES_DIR = "app/test-entries/";
+const EXCLUDED_SCAN_FILE = /\.test\.tsx?$|\.fixture\.tsx?$|\.d\.ts$/;
 // The earlier `Rh*` components, deleted when the last screen moved to the kit. An import of it fails the check.
 const LEGACY_UI = /(?:^|\/)legacy-ui(?:\/|$)/;
 
@@ -213,10 +217,15 @@ function importsDisallowedNshBase({ imports }) {
   });
 }
 
+const ARBITRARY_RULE = {
+  name: "writes an arbitrary [...] class",
+  test: ({ unallowedArbitrary }) => unallowedArbitrary,
+};
+
 const RULES = [
   { name: "imports a control from nsh/base", test: importsDisallowedNshBase },
   { name: "imports app/legacy-ui", test: ({ imports }) => imports.some((entry) => LEGACY_UI.test(entry.specifier)) },
-  { name: "writes an arbitrary [...] class", test: ({ unallowedArbitrary }) => unallowedArbitrary },
+  ARBITRARY_RULE,
   {
     name: "writes a hex or rgb() color literal",
     test: ({ strings }) => strings.some((text) => HEX_LITERAL.test(text) || hasRgbColor(text)),
@@ -277,33 +286,48 @@ function moduleFiles(dir) {
   return readdirSync(join(ROOT, dir)).flatMap((name) => {
     const path = posix.join(dir, name);
     if (statSync(join(ROOT, path)).isDirectory()) return moduleFiles(path);
-    return /\.tsx?$/.test(name) && !/\.test\.tsx?$|\.d\.ts$/.test(name) ? [path] : [];
+    return /\.tsx?$/.test(name) && !EXCLUDED_SCAN_FILE.test(name) ? [path] : [];
   });
 }
 
 function isScreen(file) {
-  return SCREEN_DIRS.some((dir) => file.startsWith(`${dir}/`));
+  return !EXCLUDED_SCAN_FILE.test(file) && SCREEN_DIRS.some((dir) => file.startsWith(`${dir}/`));
+}
+
+function isArbitraryScanFile(file) {
+  return (
+    file.startsWith("app/") &&
+    !file.startsWith(KIT_DIR) &&
+    !file.startsWith(TEST_ENTRIES_DIR) &&
+    !EXCLUDED_SCAN_FILE.test(file)
+  );
 }
 
 export function listScreenFiles() {
   return moduleFiles("app").filter(isScreen).sort();
 }
 
-// The app's modules the taint can pass through: all but tests and the kit.
+// The app's modules the taint can pass through: all but tests, fixtures, declarations and the kit.
 function readModules() {
   const files = moduleFiles("app").filter((file) => !file.startsWith(KIT_DIR));
   return Object.fromEntries(files.map((file) => [file, readFileSync(join(ROOT, file), "utf8")]));
 }
 
-/** The layering failures of the screens among `sources` (path → source; default: the app's modules). */
+/** The layering failures of the app modules among `sources` (path → source; default: the app's modules). */
 export async function layeringFailures(sources = readModules()) {
   const known = new Set(Object.keys(sources));
   const facts = await parseSources(sources);
   const taint = legacyTaint(facts, known);
   const failures = [];
-  for (const file of [...known].filter(isScreen).sort()) {
-    const broken = fileViolations(facts.get(file));
-    if (taint.has(file)) broken.push(`imports legacy code: ${[file, ...taint.get(file)].join(" → ")}`);
+  for (const file of [...known].sort()) {
+    const own = facts.get(file);
+    const broken = [];
+    if (isScreen(file)) {
+      broken.push(...fileViolations(own));
+      if (taint.has(file)) broken.push(`imports legacy code: ${[file, ...taint.get(file)].join(" → ")}`);
+    } else if (isArbitraryScanFile(file) && own.unallowedArbitrary) {
+      broken.push(ARBITRARY_RULE.name);
+    }
     if (broken.length > 0) failures.push(`${file}: ${broken.join("; ")} (compose app/ui instead)`);
   }
   return failures;
