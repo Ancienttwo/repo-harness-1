@@ -61,7 +61,7 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 - `Icon` draws a Lucide SVG as a template image tinted like the text beside it. The carrot mark is a brand image (`app/components/BrandMark`), not an icon.
 - Status never rests on color alone: an icon or dot sits beside its words.
 - Lists inside a card are rows separated by `hairline` rules, not nested bordered sub-cards.
-- Every screen composes the kit only. A look the kit lacks becomes a kit variant first. `scripts/check-ui.mjs` fails a screen that imports `app/legacy-ui` or reaches it through the app modules it imports (the walk stops at the kit).
+- Every screen composes the kit only. A look the kit lacks becomes a kit variant first. `scripts/check-ui.mjs` strict-scans every string and template literal in screen files for arbitrary `-[…]` / `[prop:value]` class tokens, hex literals and `rgb()` colors (a non-class literal that matches an arbitrary class token requires a standalone `// check-ui-allow-arbitrary: <reason>` comment on the line immediately above it, covering that one literal only), and fails a screen that imports `app/legacy-ui` or reaches it through the app modules it imports (the walk stops at the kit).
 
 ## 5. Motion & Reduced Motion Policy
 
