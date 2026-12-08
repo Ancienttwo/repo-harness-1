@@ -4,17 +4,37 @@ import { isRecord } from '../../core/evidence/is-record';
 import { isRemoteHcAddress } from '../../core/terminal/hc-address';
 import { configuredGitBinary, resolveGitCommonDirectory } from '../git/common-directory';
 import { gitExecFileSync, withoutRepositorySelectingGitEnv } from '../git/runner';
-import { isHcAddress } from './herdr-labels';
-import { HerdrCoreError, hcRunForHerdrTab, invokeHerdrApp, type HerdrCoreErrorReason, type HerdrCoreOptions } from './herdr-core';
+import { HERDR_APP_LABEL, RH_LABEL, isHcAddress } from './herdr-labels';
+import {
+  HerdrCoreError,
+  hcReadLocalLiveTerminals,
+  hcRunForHerdrTab,
+  invokeHerdrApp,
+  type HcLocalLiveTerminal,
+  type HerdrCoreErrorReason,
+  type HerdrCoreOptions,
+} from './herdr-core';
 
 export const HERDR_SPACE_MISSING_CODE = 'seat_space_missing' as const;
+export const HERDR_SPACE_CONFLICT_CODE = 'seat_space_conflict' as const;
+export type HerdrSpaceErrorCode = typeof HERDR_SPACE_MISSING_CODE | typeof HERDR_SPACE_CONFLICT_CODE;
 
-/** No local Herdr.app space has a folder in the repository of the seat folder (#4067). */
+/** No clean local Herdr.app space matches the repository of the seat folder (#4067, #4174). */
 export class HerdrSpaceMissingError extends Error {
-  readonly code = HERDR_SPACE_MISSING_CODE;
-  constructor(message: string) {
+  readonly code: HerdrSpaceErrorCode;
+  constructor(message: string, code: HerdrSpaceErrorCode = HERDR_SPACE_MISSING_CODE) {
     super(message);
+    this.code = code;
     this.name = 'HerdrSpaceMissingError';
+  }
+}
+
+/** A candidate local Herdr.app space hosts live labeled seats for another repository (#4174). */
+export class HerdrSpaceConflictError extends HerdrSpaceMissingError {
+  override readonly code = HERDR_SPACE_CONFLICT_CODE;
+  constructor(message: string) {
+    super(message, HERDR_SPACE_CONFLICT_CODE);
+    this.name = 'HerdrSpaceConflictError';
   }
 }
 
@@ -222,27 +242,286 @@ function repositoryRootForError(folder: string, commonDir: string, env: NodeJS.P
   return checkout?.root ?? folder;
 }
 
+export interface ResolveRepositorySpaceOptions extends HerdrCoreOptions {
+  /** Optional GitHub numeric repository ID (`repo-harness.repository`) of the target repository. */
+  readonly repositoryId?: string;
+}
+
+interface ObservedLiveTerminal {
+  readonly address: string;
+  readonly repoId: string | null;
+  readonly seat: string | null;
+  readonly herdrSpace: string | null;
+  readonly launchCommonDir: string | null;
+  readonly fgCommonDir: string | null;
+  readonly hasForegroundCwd: boolean;
+  readonly effectiveCommonDir: string | null;
+}
+
+interface ConflictingSpace {
+  readonly space: HerdrAppSpace;
+  readonly foreignSeats: readonly ObservedLiveTerminal[];
+}
+
+const nonEmptyString = (value: string | null | undefined): string | null =>
+  value !== undefined && value !== null && value.trim() !== '' ? value.trim() : null;
+
+function observeLiveTerminal(
+  terminal: HcLocalLiveTerminal,
+  commonDirOf: (path: string | null) => string | null,
+): ObservedLiveTerminal {
+  const repoId = nonEmptyString(terminal.labels[RH_LABEL.repository]);
+  const seat = nonEmptyString(terminal.labels[RH_LABEL.seat]);
+  const herdrSpace = nonEmptyString(terminal.labels[HERDR_APP_LABEL.space]);
+  const fgCwd = terminal.foregroundCwd !== null && terminal.foregroundCwd.trim() !== '' ? terminal.foregroundCwd : null;
+  const launchCwd = terminal.cwd !== null && terminal.cwd.trim() !== '' ? terminal.cwd : null;
+  const launchCommonDir = commonDirOf(launchCwd);
+  const fgCommonDir = commonDirOf(fgCwd);
+  // Labeled seats carry their checkout/worktree as launch cwd (a foreground command may briefly visit another repo).
+  // Unlabeled user shells often start in $HOME or another repo and `cd` into the target repo, so foreground cwd wins.
+  const effectiveCommonDir = repoId !== null
+    ? (launchCommonDir ?? fgCommonDir)
+    : (fgCwd !== null ? fgCommonDir : launchCommonDir);
+  return {
+    address: terminal.address,
+    repoId,
+    seat,
+    herdrSpace,
+    launchCommonDir,
+    fgCommonDir,
+    hasForegroundCwd: fgCwd !== null,
+    effectiveCommonDir,
+  };
+}
+
+function formatSpaceConflictDetail(conflict: ConflictingSpace): string {
+  const byRepo = new Map<string, ObservedLiveTerminal[]>();
+  for (const term of conflict.foreignSeats) {
+    const repoId = term.repoId!;
+    let list = byRepo.get(repoId);
+    if (list === undefined) {
+      list = [];
+      byRepo.set(repoId, list);
+    }
+    list.push(term);
+  }
+  const seatSummary = [...byRepo.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([repoId, terms]) => {
+      const list = [...terms]
+        .sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0))
+        .map(term => (term.seat === null ? term.address : `${term.address}[${term.seat}]`))
+        .join(', ');
+      return `${RH_LABEL.repository}=${repoId} (${list})`;
+    })
+    .join(', ');
+  const folderLabel = conflict.space.folder === null || conflict.space.folder.trim() === '' ? 'none' : conflict.space.folder;
+  return `space ${conflict.space.id} (${JSON.stringify(conflict.space.name)}, folder=${folderLabel}) hosts live seats for ${seatSummary}`;
+}
+
 /**
- * The local Herdr.app space of the repository that holds `folder` (#4067): the one source of the seat space for
- * every placement path. Herdr names a space after its first terminal, not after its folder, so the name and the
- * caller's own space are never read. A space matches when its folder resolves to the same git common directory as
- * `folder`. When several match: the space whose folder is the primary checkout root, then the active space, then
- * the lowest id. Remote spaces never match. No match fails closed with `HerdrSpaceMissingError`.
+ * The local Herdr.app space of the repository that holds `folder` (#4067, #4174): the one source of the seat space for
+ * every placement path. Herdr names a space after its first terminal and freezes `space.folder` at creation time, so
+ * the name and the caller's own space are never read and live terminals in local spaces are cross-checked via `hc`.
+ * A local space hosting live `repo-harness.repository` seats of another repository is never selected, even when its
+ * `space.folder` points to `folder`. Clean local spaces (zero live foreign-checkout panes and zero unverified
+ * repository labels) always outrank suspect spaces and rank by live verified target `orchestrator`, then `advisor`,
+ * then other live verified target seats (a stale `space.folder` alone with only verified target seats stays clean),
+ * then clean live target terminals, then clean `space.folder` matching the target git common directory; ties break by
+ * primary checkout root folder, matching folder, anchored target terminal, active space, then lowest id. Remote spaces
+ * never match. Conflicting matches with no clean space fail closed with `HerdrSpaceConflictError`; no match fails
+ * closed with `HerdrSpaceMissingError`.
  */
-export function resolveRepositorySpace(folder: string, options: HerdrCoreOptions = {}): HerdrAppSpace {
+export function resolveRepositorySpace(folder: string, options: ResolveRepositorySpaceOptions = {}): HerdrAppSpace {
+  if (options.repositoryId !== undefined && options.repositoryId.trim() === '') {
+    throw new HerdrCoreError('hc', 'invalid_labels', undefined, undefined, 'repositoryId cannot be empty');
+  }
+  const explicitRepoId = options.repositoryId === undefined ? null : options.repositoryId.trim();
   const target = gitCommonDirectory(folder, options.env);
   if (target === null) throw new HerdrSpaceMissingError(`No Herdr.app space: ${folder} is not in a git repository.`);
-  const matches = herdrAppList(options).spaces
-    .filter(space => space.machine === null && space.folder !== null && space.folder.trim() !== '')
-    .filter(space => gitCommonDirectory(space.folder!, options.env) === target)
-    .map(space => ({ space, primary: isPrimaryCheckoutRoot(space.folder!, target, options.env) }));
-  if (matches.length === 0) {
+
+  const commonDirCache = new Map<string, string | null>();
+  const commonDirOf = (path: string | null): string | null => {
+    if (path === null || path.trim() === '') return null;
+    if (commonDirCache.has(path)) return commonDirCache.get(path)!;
+    const resolved = gitCommonDirectory(path, options.env);
+    commonDirCache.set(path, resolved);
+    return resolved;
+  };
+
+  const localSpaces = herdrAppList(options).spaces.filter(space => space.machine === null);
+  const spaceFolderCommonDirById = new Map<string, string | null>();
+  const listedSpaceByAddress = new Map<string, string>();
+  for (const space of localSpaces) {
+    spaceFolderCommonDirById.set(space.id, commonDirOf(space.folder));
+    for (const tab of space.tabs) {
+      for (const term of tab.terminals) {
+        if (isHcAddress(term.terminal)) listedSpaceByAddress.set(term.terminal, space.id);
+      }
+    }
+  }
+
+  // Only query `hc` when at least one local space holds a pane; fail closed on `hc` errors rather than trusting stale `space.folder`.
+  const observedTerminals = listedSpaceByAddress.size === 0
+    ? []
+    : hcReadLocalLiveTerminals(options).map(terminal => observeLiveTerminal(terminal, commonDirOf));
+
+  const repoIdsAtTarget = new Set<string>();
+  const launchCommonDirsByRepoId = new Map<string, Set<string>>();
+  const effectiveCommonDirsByRepoId = new Map<string, Set<string>>();
+  const terminalsBySpaceId = new Map<string, ObservedLiveTerminal[]>();
+  for (const space of localSpaces) terminalsBySpaceId.set(space.id, []);
+
+  const recordRepoCommonDir = (map: Map<string, Set<string>>, repoId: string, commonDir: string): void => {
+    let dirs = map.get(repoId);
+    if (dirs === undefined) {
+      dirs = new Set<string>();
+      map.set(repoId, dirs);
+    }
+    dirs.add(commonDir);
+  };
+
+  for (const terminal of observedTerminals) {
+    const spaceId = listedSpaceByAddress.get(terminal.address) ?? terminal.herdrSpace;
+    const spaceFolderCommonDir = spaceId === null ? null : spaceFolderCommonDirById.get(spaceId) ?? null;
+    // Infer repository identity only from labeled terminals with a Git-resolving launch cwd, never foreground visits.
+    if (terminal.repoId !== null) {
+      if (terminal.launchCommonDir !== null) {
+        if (terminal.launchCommonDir === target) repoIdsAtTarget.add(terminal.repoId);
+        recordRepoCommonDir(launchCommonDirsByRepoId, terminal.repoId, terminal.launchCommonDir);
+        recordRepoCommonDir(effectiveCommonDirsByRepoId, terminal.repoId, terminal.launchCommonDir);
+      } else if (terminal.fgCommonDir !== null && spaceFolderCommonDir !== target) {
+        // Non-Git-launched labeled shells outside a target-foldered space still prove foreign ownership via foreground cwd.
+        recordRepoCommonDir(effectiveCommonDirsByRepoId, terminal.repoId, terminal.fgCommonDir);
+      }
+    }
+    if (spaceId !== null) terminalsBySpaceId.get(spaceId)?.push(terminal);
+  }
+
+  // Only infer a repository ID when a single ID is launched at `target` and nowhere in a foreign Git checkout.
+  const inferredRepoId = explicitRepoId === null && repoIdsAtTarget.size === 1
+    ? (() => {
+        const candidate = [...repoIdsAtTarget][0]!;
+        const dirs = launchCommonDirsByRepoId.get(candidate);
+        return dirs !== undefined && dirs.size === 1 && dirs.has(target) ? candidate : null;
+      })()
+    : null;
+  const targetRepoId = explicitRepoId ?? inferredRepoId;
+  const isKnownForeignRepoId = (repoId: string): boolean => {
+    if (repoIdsAtTarget.has(repoId)) return false;
+    const dirs = effectiveCommonDirsByRepoId.get(repoId);
+    if (dirs === undefined) return false;
+    for (const dir of dirs) {
+      if (dir !== target) return true;
+    }
+    return false;
+  };
+  const isForeignLaunch = (term: ObservedLiveTerminal): boolean =>
+    term.launchCommonDir !== null && term.launchCommonDir !== target;
+  const isForeignEffective = (term: ObservedLiveTerminal): boolean =>
+    term.effectiveCommonDir !== null && term.effectiveCommonDir !== target;
+
+  const candidates: Array<{
+    readonly space: HerdrAppSpace;
+    readonly tier: number;
+    readonly primary: boolean;
+    readonly folderMatchesTarget: boolean;
+    readonly hasAnchoredTargetTerminal: boolean;
+  }> = [];
+  const conflicts: ConflictingSpace[] = [];
+
+  for (const space of localSpaces) {
+    const spaceTerminals = terminalsBySpaceId.get(space.id) ?? [];
+    const labeledTerminals = spaceTerminals.filter(term => term.repoId !== null);
+    const distinctRepoIds = new Set(labeledTerminals.map(term => term.repoId!));
+
+    const folderCommonDir = spaceFolderCommonDirById.get(space.id) ?? null;
+    const folderMatchesTarget = folderCommonDir === target;
+    const folderIsForeignRepo = folderCommonDir !== null && folderCommonDir !== target;
+    const hasAnchoredTargetTerminal = spaceTerminals.some(term =>
+      term.launchCommonDir === target && (term.repoId !== null || !term.hasForegroundCwd || term.fgCommonDir === target));
+    // Foreground-only visits count only for unlabeled shells; an uncorroborated labeled seat never proves target ownership.
+    const hasTargetVisit = spaceTerminals.some(term =>
+      term.repoId === null && term.fgCommonDir === target);
+    const hasActiveForeignTerminal = spaceTerminals.some(isForeignEffective);
+    const hasLiveForeignCheckout = hasActiveForeignTerminal || spaceTerminals.some(isForeignLaunch);
+    const hasForeignCheckoutEvidence = folderIsForeignRepo || hasLiveForeignCheckout;
+    const hasCleanTargetTerminal = !hasForeignCheckoutEvidence
+      && (hasAnchoredTargetTerminal || hasTargetVisit);
+
+    const isTargetAnchoredNonGitSeat = (term: ObservedLiveTerminal): boolean =>
+      term.launchCommonDir === null && term.fgCommonDir === target && folderMatchesTarget;
+
+    const foreignSeats = targetRepoId !== null
+      // A resolved foreign launch directory still proves the pane belongs to another checkout or repository.
+      ? labeledTerminals.filter(term => term.repoId !== targetRepoId || isForeignLaunch(term))
+      : distinctRepoIds.size > 1
+        ? labeledTerminals
+        : labeledTerminals.filter(term =>
+            isForeignLaunch(term)
+            || (isKnownForeignRepoId(term.repoId!) && !isTargetAnchoredNonGitSeat(term)));
+
+    // Only seats with a target Git launch directory count as verified target seats so a HOME-launched labeled pane
+    // never raises a space's rank or establishes a match outside a target-foldered space.
+    const targetSeats = explicitRepoId !== null
+      ? labeledTerminals.filter(term => term.repoId === explicitRepoId && term.launchCommonDir === target)
+      : distinctRepoIds.size > 1
+        ? []
+        : labeledTerminals.filter(term => term.launchCommonDir === target);
+
+    if (targetSeats.length === 0 && !hasCleanTargetTerminal && !folderMatchesTarget) continue;
+
+    if (foreignSeats.length > 0) {
+      conflicts.push({ space, foreignSeats });
+      continue;
+    }
+
+    // A non-target-folder space carrying live foreign launch or effective checkout evidence is never eligible, even with verified target seats.
+    if (!folderMatchesTarget && hasLiveForeignCheckout) continue;
+
+    // A terminal-only candidate (non-target folder, no verified target seat) cannot host uncorroborated labeled seats.
+    if (targetSeats.length === 0 && !folderMatchesTarget && labeledTerminals.length > 0) continue;
+
+    // Clean spaces (zero live foreign checkout panes and zero unverified repository labels) always rank strictly above
+    // suspect spaces (tiers <= 0); a stale space.folder alone with only verified target seats stays clean.
+    const hasForeignEffectiveLabeledSeat = labeledTerminals.some(isForeignEffective);
+    const hasUnverifiedLabeledSeat = targetSeats.length === 0 && labeledTerminals.length > 0;
+    const tier = !hasLiveForeignCheckout && !hasUnverifiedLabeledSeat
+      ? (targetSeats.some(term => term.seat === 'orchestrator') ? 5
+        : targetSeats.some(term => term.seat === 'advisor') ? 4
+        : targetSeats.length > 0 ? 3
+        : hasCleanTargetTerminal ? 2
+        : 1)
+      : labeledTerminals.length === 0 ? -2
+      : targetSeats.length === 0 && hasForeignEffectiveLabeledSeat ? -3
+      : !hasLiveForeignCheckout || targetSeats.length > 0 ? -1
+      : -2;
+    const primary = folderMatchesTarget && isPrimaryCheckoutRoot(space.folder!, target, options.env);
+    candidates.push({ space, tier, primary, folderMatchesTarget, hasAnchoredTargetTerminal });
+  }
+
+  if (candidates.length === 0) {
     const root = repositoryRootForError(folder, target, options.env);
+    if (conflicts.length > 0) {
+      const targetDesc = targetRepoId === null ? root : `${root} (${RH_LABEL.repository}=${targetRepoId})`;
+      const details = [...conflicts]
+        .sort((a, b) => (a.space.id < b.space.id ? -1 : a.space.id > b.space.id ? 1 : 0))
+        .map(formatSpaceConflictDetail)
+        .join('; ');
+      throw new HerdrSpaceConflictError(
+        `Refused conflicting Herdr.app space for repository ${targetDesc}: ${details}. Open a clean Herdr.app space on ${root}, then retry. No seat started.`,
+      );
+    }
     throw new HerdrSpaceMissingError(`No Herdr.app space has its folder in the repository ${root}. Open a Herdr.app space on ${root}, then retry. No seat started.`);
   }
-  matches.sort((a, b) => Number(b.primary) - Number(a.primary) || Number(b.space.active) - Number(a.space.active)
+
+  candidates.sort((a, b) => b.tier - a.tier
+    || Number(b.primary) - Number(a.primary)
+    || Number(b.folderMatchesTarget) - Number(a.folderMatchesTarget)
+    || Number(b.hasAnchoredTargetTerminal) - Number(a.hasAnchoredTargetTerminal)
+    || Number(b.space.active) - Number(a.space.active)
     || (a.space.id < b.space.id ? -1 : a.space.id > b.space.id ? 1 : 0));
-  return matches[0]!.space;
+  return candidates[0]!.space;
 }
 
 const TAB_SUFFIX = /^(?:[2-9]|[1-9][0-9]+)$/u;
