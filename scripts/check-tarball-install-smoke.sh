@@ -967,7 +967,7 @@ if [[ "$(bun -p 'process.platform')" == linux ]]; then
     export HOME="$SMOKE_HOME/cloud" BUN_INSTALL="$TMP_DIR/cloud-bun" TMPDIR="$TMP_DIR/cloud-tmp"
     export PATH="$APP_DIR/node_modules/.bin:$PATH"
     mkdir -p "$HOME" "$TMPDIR" "$BUN_INSTALL/install/global/node_modules"
-    # The global hook command must resolve the bundle from the same installed tarball.
+    # Doctor resolves the installed skill sources through the global package from the same tarball.
     ln -s "$INSTALLED_ROOT" "$BUN_INSTALL/install/global/node_modules/$PACKAGE_NAME"
     cd "$TARGET_REPO"
     "$CLI" install --target claude --profile cloud --no-cli --no-external-skills --report-language en >"$TMP_DIR/cloud-install.log"
@@ -976,10 +976,10 @@ if [[ "$(bun -p 'process.platform')" == linux ]]; then
     "$CLI" board dispatch --parent 1 2>"$TMP_DIR/cloud-dispatch.err"
     dispatch_status=$?
     set -e
-    bun - "$HOME" "$TARGET_REPO" "$TMP_DIR" "$dispatch_status" <<'JS_EOF'
+    bun - "$HOME" "$TMP_DIR" "$dispatch_status" <<'JS_EOF'
 import { join } from 'node:path';
 
-const [, , home, repo, tmp, dispatchStatus] = process.argv;
+const [, , home, tmp, dispatchStatus] = process.argv;
 const state = await Bun.file(join(home, '.repo-harness', 'install-state.json')).json();
 if (state.profile !== 'cloud' || JSON.stringify(state.selection) !== '["architecture","product"]') {
   throw new Error(`cloud install recorded ${JSON.stringify({ profile: state.profile, selection: state.selection })}`);
@@ -1007,17 +1007,10 @@ const failed = checks.filter(row => row.status === 'fail');
 if (failed.length) throw new Error(`cloud doctor failed checks: ${failed.map(row => `${row.id}: ${row.detail}`).join('; ')}`);
 const dispatch = await Bun.file(join(tmp, 'cloud-dispatch.err')).text();
 if (dispatchStatus !== '1' || !dispatch.includes('remote_only: rh board dispatch')) throw new Error(`cloud board dispatch did not fail closed (${dispatchStatus}): ${dispatch}`);
-const settings = await Bun.file(join(home, '.claude', 'settings.json')).json();
-const command = settings.hooks.SessionStart?.[0]?.hooks?.[0]?.command;
-const hook = Bun.spawnSync(['/bin/sh', '-c', command], {
-  cwd: repo,
-  stdin: Buffer.from(JSON.stringify({ session_id: 'tarball-smoke-cloud', hook_event_name: 'SessionStart', source: 'startup', cwd: repo })),
-});
-if (hook.exitCode !== 0 || !hook.stdout.toString().includes('[HarnessState]')) {
-  throw new Error(`cloud SessionStart hook failed (${hook.exitCode}): ${hook.stderr.toString()}`);
-}
+// The cloud profile installs no host hook adapters (#4072), so a clean HOME gets no Claude settings file.
+if (await Bun.file(join(home, '.claude', 'settings.json')).exists()) throw new Error('cloud install wrote ~/.claude/settings.json');
 JS_EOF
-    echo '[tarball-smoke] OK: cloud profile install, doctor, remote-only refusal and hook route.'
+    echo '[tarball-smoke] OK: cloud profile install, doctor, remote-only refusal and no hook settings.'
   )
 fi
 
