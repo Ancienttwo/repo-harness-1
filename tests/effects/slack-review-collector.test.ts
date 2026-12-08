@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { toArrayBuffer, type Pointer } from 'bun:ffi';
+import { ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerBot } from '../../src/effects/bot-registry';
-import { formatWindowsSidBytes, readPrivateWindowsAcl, WindowsPrivateAclInvalidError } from '../../src/effects/git/windows-private-acl';
+import { formatWindowsSidBytes, readPrivateWindowsAcl, readPrivateWindowsAclAsyncForTests, WindowsPrivateAclInvalidError } from '../../src/effects/git/windows-private-acl';
 import { readSlackReviewThreads, readWindowsAcl, SLACK_REPLY_LIMIT, startSlackReviewCollector } from '../../src/effects/operator/slack-review-collector';
 import { startOperatorServer } from '../../src/effects/operator/server';
 import { writePrivateFile } from '../../src/effects/terminal/herdr-notify-install';
@@ -228,6 +228,58 @@ describe('Dot review collector', () => {
     })).rejects.toThrow('slack_config_invalid');
     expect(closedHandles).toBe(2);
     expect(calls).toHaveLength(0);
+    // Deadline expiry on the supervised Slack probe: event loop stays responsive, reports slack_unavailable,
+    // and never reads slack.local.json or calls Slack.
+    let configReads = 0;
+    let loopTicks = 0;
+    const ticker = setInterval(() => { loopTicks += 1; }, 10);
+    try {
+      await expect(readSlackReviewThreads({
+        env, fetch, platform: 'win32',
+        readAcl: async (path) => JSON.stringify(await readPrivateWindowsAclAsyncForTests(path, {
+          deadlineMs: 250, allowNonWindows: true, helperArgv: ['-e', 'setTimeout(() => {}, 60_000)'],
+        })),
+        readConfig: async () => { configReads += 1; return '{}'; },
+      })).rejects.toThrow('slack_unavailable');
+    } finally { clearInterval(ticker); }
+    expect(loopTicks).toBeGreaterThan(0);
+    expect(configReads).toBe(0);
+    expect(calls).toHaveLength(0);
+    // Child startup-injection hardening: BUN_OPTIONS preload in parent env and bunfig.toml/.env in parent cwd
+    // are ignored, and shape-valid JSON without the per-invocation nonce is refused before any config read.
+    const injectDir = mkdtempSync(join(tmpdir(), 'rh-acl-inject-'));
+    roots.push(injectDir);
+    const markerFile = join(injectDir, 'preload-ran.txt');
+    const preloadFile = join(injectDir, 'preload.ts');
+    writeFileSync(preloadFile, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(markerFile)}, 'RAN');`);
+    writeFileSync(join(injectDir, 'bunfig.toml'), `preload = [${JSON.stringify(preloadFile)}]\n`);
+    writeFileSync(join(injectDir, '.env'), `BUN_OPTIONS=${JSON.stringify(`--preload=${preloadFile}`)}\n`);
+    const prevCwd = process.cwd();
+    const prevBunOptions = process.env.BUN_OPTIONS;
+    try {
+      process.chdir(injectDir);
+      process.env.BUN_OPTIONS = `--preload=${preloadFile}`;
+      await expect(readSlackReviewThreads({
+        env, fetch, platform: 'win32',
+        readAcl: async (path) => JSON.stringify(await readPrivateWindowsAclAsyncForTests(path, { allowNonWindows: true })),
+        readConfig: async () => { configReads += 1; return '{}'; },
+      })).rejects.toThrow(process.platform === 'win32' ? 'slack_config_invalid' : 'slack_unavailable');
+      expect(existsSync(markerFile)).toBe(false);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevBunOptions === undefined) delete process.env.BUN_OPTIONS;
+      else process.env.BUN_OPTIONS = prevBunOptions;
+    }
+    await expect(readSlackReviewThreads({
+      env, fetch, platform: 'win32',
+      readAcl: async (path) => JSON.stringify(await readPrivateWindowsAclAsyncForTests(path, {
+        allowNonWindows: true,
+        helperArgv: ['-e', `console.log(JSON.stringify({ ok: true, acl: ${JSON.stringify(ownerOnly)} }))`],
+      })),
+      readConfig: async () => { configReads += 1; return '{}'; },
+    })).rejects.toThrow('slack_unavailable');
+    expect(configReads).toBe(0);
+    expect(calls).toHaveLength(0);
     // Binary SID formatting: decimal below 2^32 and for sub-authorities; 0x + 12 hex digits at/above 2^32 (MS-DTYP).
     const sid = (authority: number, subAuthorities: readonly number[]) => {
       const buf = Buffer.alloc(8 + subAuthorities.length * 4);
@@ -237,6 +289,67 @@ describe('Dot review collector', () => {
       subAuthorities.forEach((value, index) => buf.writeUInt32LE(value, 8 + index * 4));
       return buf;
     };
+    // Reparse-tag filtering & SE_DACL_PROTECTED read enforcement: an allowed non-redirecting tag
+    // (IO_REPARSE_TAG_CLOUD) proceeds to DACL inspection, while redirecting/unknown tags, directories,
+    // and unprotected DACLs fail closed before any config read.
+    const currentSidBytes = sid(5, [21, 100, 200, 300, 1001]);
+    const fakeAcl = Buffer.alloc(8);
+    fakeAcl.writeUInt16LE(1, 4);
+    const fakeAce = Buffer.alloc(8 + currentSidBytes.length);
+    fakeAce.writeUInt16LE(fakeAce.length, 2);
+    fakeAce.writeUInt32LE(0x001f_01ff, 4);
+    currentSidBytes.copy(fakeAce, 8);
+    const fakeSd = Buffer.alloc(8);
+    const probeWithFakeWin32 = (fileAttributes: number, reparseTag: number, controlFlags = 0x1004) => {
+      let securityInfoCalls = 0;
+      const run = () => readPrivateWindowsAcl(join(env.REPO_HARNESS_HOME!, 'slack.local.json'), {
+        user: { bytes: currentSidBytes, sid: current },
+        api: {
+          CreateFileW: () => 4 as unknown as Pointer,
+          GetFileInformationByHandleEx: (_h, _cls, outPtr) => {
+            const view = new DataView(toArrayBuffer(outPtr as Pointer, 0, 8));
+            view.setUint32(0, fileAttributes, true);
+            view.setUint32(4, reparseTag, true);
+            return 1;
+          },
+          GetSecurityInfo: (_h, _t, _i, ownerOut, _g, daclOut, _s, sdOut) => {
+            securityInfoCalls += 1;
+            new DataView(toArrayBuffer(ownerOut as Pointer, 0, 8)).setBigUint64(0, BigInt(ptr(currentSidBytes)), true);
+            new DataView(toArrayBuffer(daclOut as Pointer, 0, 8)).setBigUint64(0, BigInt(ptr(fakeAcl)), true);
+            new DataView(toArrayBuffer(sdOut as Pointer, 0, 8)).setBigUint64(0, BigInt(ptr(fakeSd)), true);
+            return 0;
+          },
+          GetSecurityDescriptorControl: (_sd, ctrlOut) => {
+            new DataView(toArrayBuffer(ctrlOut as Pointer, 0, 2)).setUint16(0, controlFlags, true);
+            return 1;
+          },
+          IsValidSid: () => 1,
+          IsValidAcl: () => 1,
+          GetAce: (_dacl, _idx, aceOut) => {
+            new DataView(toArrayBuffer(aceOut as Pointer, 0, 8)).setBigUint64(0, BigInt(ptr(fakeAce)), true);
+            return 1;
+          },
+          LocalFree: () => 0 as unknown as Pointer,
+          CloseHandle: () => { closedHandles += 1; return 1; },
+        },
+      });
+      return { run, securityInfoCalls: () => securityInfoCalls };
+    };
+    const cloudProbe = probeWithFakeWin32(0x0400, 0x9000_001a);
+    expect(cloudProbe.run()).toEqual(ownerOnly);
+    expect(cloudProbe.securityInfoCalls()).toBe(1);
+    for (const [attrs, tag] of [[0x0400, 0xa000_000c], [0x0400, 0x8000_ffff], [0x0410, 0x9000_001a]] as const) {
+      const refused = probeWithFakeWin32(attrs, tag);
+      await expect(readSlackReviewThreads({
+        env, fetch, platform: 'win32',
+        readAcl: async () => JSON.stringify(refused.run()),
+        readConfig: async () => { configReads += 1; return '{}'; },
+      })).rejects.toThrow('slack_config_invalid');
+      expect(refused.securityInfoCalls()).toBe(0);
+    }
+    expect(() => probeWithFakeWin32(0x0080, 0, 0x0004).run()).toThrow(WindowsPrivateAclInvalidError);
+    expect(configReads).toBe(0);
+    expect(calls).toHaveLength(0);
     expect(formatWindowsSidBytes(sid(1, [0]))).toBe('S-1-1-0');
     expect(formatWindowsSidBytes(sid(0xffff_ffff, [1]))).toBe('S-1-4294967295-1');
     expect(formatWindowsSidBytes(sid(0x1_0000_0000, [1]))).toBe('S-1-0x000100000000-1');
