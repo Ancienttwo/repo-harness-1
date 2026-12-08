@@ -110,35 +110,65 @@ const WRAPPER_KINDS = new Set([
   SyntaxKind.NonNullExpression,
 ]);
 
+function selectionStep(pattern, element) {
+  if (element.dotDotDotToken) return null;
+  if (pattern.kind === SyntaxKind.ObjectBindingPattern) {
+    const key = propertyName(element.propertyName ?? element.name);
+    return key === null ? null : { kind: "prop", key };
+  }
+  if (pattern.kind === SyntaxKind.ArrayBindingPattern) {
+    const index = pattern.elements.indexOf(element);
+    return index < 0 ? null : { kind: "index", index };
+  }
+  return null;
+}
+
 /**
- * The values one destructured element takes from `init` when the initializer says which: the named property of an
- * object literal, or the element at its index of an array literal (`[]` when it has none). Null when it cannot say
- * (a spread, a rest element, a computed key, or any other initializer): the element may take any part of it.
+ * The values one selection step takes from `init` when the expression says which: the named property of an object
+ * literal, or the element at its index of an array literal (`[]` when it has none). Null when it cannot say (a spread,
+ * a rest element, a computed key, or any other expression): the selection may take any part of `init`.
  */
-function pickElement(pattern, element, init) {
+function pickStep(step, init) {
+  if (!step) return null;
   let source = init;
   while (WRAPPER_KINDS.has(source.kind)) source = source.expression;
-  if (element.dotDotDotToken) return null;
-  if (pattern.kind === SyntaxKind.ObjectBindingPattern && source.kind === SyntaxKind.ObjectLiteralExpression) {
-    const key = propertyName(element.propertyName ?? element.name);
-    if (key === null) return null;
+  if (step.kind === "prop" && source.kind === SyntaxKind.ObjectLiteralExpression) {
     const picked = [];
     for (const property of source.properties) {
-      if (property.kind === SyntaxKind.ShorthandPropertyAssignment && property.name.text === key) picked.push(property.name);
-      else if (property.kind === SyntaxKind.PropertyAssignment && propertyName(property.name) === key) picked.push(property.initializer);
+      if (property.kind === SyntaxKind.ShorthandPropertyAssignment && property.name.text === step.key) picked.push(property.name);
+      else if (property.kind === SyntaxKind.PropertyAssignment && propertyName(property.name) === step.key) picked.push(property.initializer);
       else if (property.kind !== SyntaxKind.PropertyAssignment && property.kind !== SyntaxKind.ShorthandPropertyAssignment) return null;
       else if (property.kind === SyntaxKind.PropertyAssignment && propertyName(property.name) === null) return null;
     }
     return picked;
   }
-  if (pattern.kind === SyntaxKind.ArrayBindingPattern && source.kind === SyntaxKind.ArrayLiteralExpression) {
-    const index = pattern.elements.indexOf(element);
-    const before = source.elements.slice(0, index + 1);
-    if (index < 0 || before.some((entry) => entry.kind === SyntaxKind.SpreadElement)) return null;
-    const value = source.elements[index];
+  if (step.kind === "index" && source.kind === SyntaxKind.ArrayLiteralExpression) {
+    const before = source.elements.slice(0, step.index + 1);
+    if (before.some((entry) => entry.kind === SyntaxKind.SpreadElement)) return null;
+    const value = source.elements[step.index];
     return value && value.kind !== SyntaxKind.OmittedExpression ? [value] : [];
   }
   return null;
+}
+
+/**
+ * Applies a destructuring selection path to `init`. Once a step cannot resolve a node, that node stays unresolved
+ * through the remaining steps instead of applying later steps to the original expression.
+ */
+function pickPath(path, init) {
+  if (!path || path.length === 0) return [init];
+  let resolved = [init];
+  const unresolved = [];
+  for (const step of path) {
+    const next = [];
+    for (const node of resolved) {
+      const picked = pickStep(step, node);
+      if (picked !== null) next.push(...picked);
+      else unresolved.push(node);
+    }
+    resolved = next;
+  }
+  return [...resolved, ...unresolved];
 }
 
 /** Every value a class can come from that the props of a component carry: a component's props flow to all. */
@@ -166,20 +196,28 @@ function sourceFacts(sourceFile, file) {
       return;
     }
     existing.values.push(...(decl.values ?? []));
-    for (const key of ["fn", "prop", "param", "import"]) existing[key] ??= decl[key];
+    if (decl.fn && (!existing.fn || (!existing.fn.body && decl.fn.body))) existing.fn = decl.fn;
+    for (const key of ["prop", "param", "import"]) existing[key] ??= decl[key];
   };
-  // A destructured name takes its default and the part of each initializer it selects; when an initializer cannot say
-  // which part (see `pickElement`), the whole of it, so a class read through the name reads all it can hold.
-  const declarePattern = (scope, pattern, decl, inits) => {
+  // A destructured name takes its default and the part of each initializer it selects; once a step cannot say which
+  // part (see `pickStep`), the initializer stays unresolved through the rest of the nested pattern.
+  const declarePattern = (scope, pattern, decl, resolved, unresolved = [], path = []) => {
     if (pattern.kind === SyntaxKind.Identifier) {
-      declare(scope, pattern.text, decl(pattern, inits));
+      declare(scope, pattern.text, decl(pattern, [...resolved, ...unresolved], path));
       return;
     }
     for (const element of pattern.elements) {
       if (!element.name) continue; // an array pattern's hole
-      const values = element.initializer ? [element.initializer] : [];
-      for (const init of inits) values.push(...(pickElement(pattern, element, init) ?? [init]));
-      declarePattern(scope, element.name, decl, values);
+      const step = selectionStep(pattern, element);
+      const nextResolved = element.initializer ? [element.initializer] : [];
+      const nextUnresolved = [...unresolved];
+      for (const init of resolved) {
+        const picked = pickStep(step, init);
+        if (picked !== null) nextResolved.push(...picked);
+        else nextUnresolved.push(init);
+      }
+      const nextPath = path === null || step === null ? null : [...path, step];
+      declarePattern(scope, element.name, decl, nextResolved, nextUnresolved, nextPath);
     }
   };
   const visit = (node) => {
@@ -242,19 +280,19 @@ function sourceFacts(sourceFile, file) {
       case SyntaxKind.Parameter: {
         const fn = node.parent;
         const index = fn.parameters?.indexOf(node) ?? -1;
-        // A parameter takes each call's argument at its index (`param`). A component's first parameter is its props:
-        // `props.tone` stands for the prop `tone`, a bare `props` for all.
-        const param = { fn, index };
+        // A parameter takes each call's argument at its index (`param`), narrowed by its destructured path. A
+        // component's first parameter is its props: `props.tone` stands for the prop `tone`, a bare `props` for all.
         const defaults = node.initializer ? [node.initializer] : [];
+        const rest = Boolean(node.dotDotDotToken);
         if (node.name.kind === SyntaxKind.Identifier) {
+          const param = { fn, index, rest, path: rest ? null : [] };
           declare(fn, node.name.text, { param, values: defaults, ...(index === 0 ? { prop: { fn, name: ALL_PROPS } } : {}) });
         } else {
-          declarePattern(fn, node.name, (id, values) => {
+          declarePattern(fn, node.name, (_, values, path) => {
+            const param = { fn, index, rest, path: rest ? null : path };
             if (index !== 0) return { param, values };
-            const element = id.parent;
-            const outer = element.kind === SyntaxKind.BindingElement && element.parent === node.name;
-            const name = outer && !element.dotDotDotToken ? propertyName(element.propertyName ?? element.name) : null;
-            return { param, values, prop: { fn, name: name ?? ALL_PROPS } };
+            const propName = !rest && path?.[0]?.kind === "prop" ? path[0].key : ALL_PROPS;
+            return { param, values, prop: { fn, name: propName } };
           }, defaults);
         }
         break;
@@ -311,20 +349,29 @@ function resolveLocal(facts, identifier) {
  * function's call argument is one when its parameter reaches a class (`render(props.tone)` → `class={tone}`).
  */
 function resolveClasses(facts, known) {
-  // Function → the props it passes to a class (`ALL_PROPS` for all), and the argument indexes it passes to one. Both
+  // Function → the props it passes to a class (`ALL_PROPS` for all), and the argument selections it passes to one. Both
   // grow until no walk adds an entry.
   const flows = new Map();
   const argFlows = new Map();
   let grew = true;
-  const addTo = (map, fn, entry) => {
-    const entries = map.get(fn) ?? new Set();
-    if (entries.has(entry)) return;
-    entries.add(entry);
-    map.set(fn, entries);
+  const addFlow = (fn, name) => {
+    const entries = flows.get(fn) ?? new Set();
+    if (entries.has(name)) return;
+    entries.add(name);
+    flows.set(fn, entries);
     grew = true;
   };
-  const addFlow = (fn, name) => addTo(flows, fn, name);
-  const addArgFlow = (param) => param && param.index >= 0 && addTo(argFlows, param.fn, param.index);
+  const addArgFlow = (param) => {
+    if (!param || param.index < 0) return;
+    const rest = Boolean(param.rest);
+    const path = !rest && param.path && param.path.length > 0 ? param.path : null;
+    const key = rest ? `${param.index}:...` : path ? `${param.index}:${JSON.stringify(path)}` : `${param.index}:*`;
+    const entries = argFlows.get(param.fn) ?? new Map();
+    if (entries.has(key)) return;
+    entries.set(key, { index: param.index, rest, path });
+    argFlows.set(param.fn, entries);
+    grew = true;
+  };
   const flowsInto = (fn, name) => flows.get(fn)?.has(ALL_PROPS) || flows.get(fn)?.has(name);
   const localFunctions = (own, identifier) => {
     const decl = resolveLocal(own, identifier);
@@ -382,12 +429,15 @@ function resolveClasses(facts, known) {
           return;
         }
         case SyntaxKind.PropertyAccessExpression: {
-          // `props.tone` reads the prop `tone`, the call's argument and any value assigned to `props`; a member name is
-          // never a binding of its own.
+          // `props.tone` reads the prop `tone`, the call's argument at that member and any value assigned to `props`;
+          // a member name is never a binding of its own.
           const decl = node.expression.kind === SyntaxKind.Identifier ? resolveLocal(facts.get(at), node.expression) : null;
-          if (decl?.prop?.name === ALL_PROPS) {
-            addFlow(decl.prop.fn, node.name.text);
-            addArgFlow(decl.param);
+          if (decl?.prop?.name === ALL_PROPS || decl?.param) {
+            if (decl.prop) addFlow(decl.prop.fn, decl.prop.name === ALL_PROPS ? node.name.text : decl.prop.name);
+            if (decl.param) {
+              const path = decl.param.path ? [...decl.param.path, { kind: "prop", key: node.name.text }] : null;
+              addArgFlow({ ...decl.param, path });
+            }
             visitValues(decl);
           } else collect(at, node.expression);
           return;
@@ -423,7 +473,19 @@ function resolveClasses(facts, known) {
       before = read.size;
       for (const call of own.calls) {
         for (const fn of localFunctions(own, call.expression)) {
-          for (const index of argFlows.get(fn) ?? []) if (call.arguments[index]) readRoot(call.arguments[index]);
+          for (const { index, rest, path } of argFlows.get(fn)?.values() ?? []) {
+            if (rest) {
+              for (const arg of call.arguments.slice(index)) readRoot(arg);
+              continue;
+            }
+            const spreads = call.arguments.slice(0, index + 1).filter((arg) => arg.kind === SyntaxKind.SpreadElement);
+            if (spreads.length > 0) {
+              spreads.forEach(readRoot);
+              if (call.arguments[index]) readRoot(call.arguments[index]);
+            } else if (call.arguments[index]) {
+              for (const value of pickPath(path, call.arguments[index])) readRoot(value);
+            }
+          }
         }
       }
       for (const element of own.elements) {

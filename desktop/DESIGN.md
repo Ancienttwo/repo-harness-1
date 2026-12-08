@@ -181,7 +181,7 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Clean confirmation | `showAlertDialog`: the platform's own sheet | The platform's |
 | Disk bar, judgment and outcome badges, cleanup results, refusal alerts | Instant re-render on the next snapshot or answer; a refusal `Alert` is `live` (announced) | Identical |
 | List and plan review swap (Review plan, Back) | Instant swap inside the page's `Scroll` | Identical |
-| Copy feedback on a command line (`Copy` → `Copied` / `Copy failed`, back after 1.8 s) | Instant label and icon swap (`copy` → `check`) | Identical |
+| Copy feedback on a command line (`Copy` → `Copied` / `Copy failed`, back after 1.8 s) | Instant label swap; on success, the icon swaps `copy` → `check` | Identical |
 
 ### Home, Repositories, Tests, Bots and Antigravity ACP motion inventory (#4110 b7)
 

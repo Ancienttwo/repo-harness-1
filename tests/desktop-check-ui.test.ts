@@ -163,6 +163,36 @@ describe("desktop check-ui layering gate", () => {
       expect(await checkUi.ruleViolations(`const [cls] = ["p-2", "v2-[build-id]"];\nconst a = <View class={cls} />;`)).toEqual([]);
     });
 
+    test("follows the body-bearing implementation of an overloaded local component", async () => {
+      const src = `function Box(props: { tone: string }): JSX.Element;\nfunction Box(props: { tone: string }) { return <View class={props.tone} />; }\nconst a = <Box tone="w-[1px]" />;`;
+      expect(await checkUi.ruleViolations(src)).toContain(arbitrary);
+    });
+
+    test("carries an unresolved selection through nested rest and computed destructuring", async () => {
+      const rest = `function Box(props: { tone: string }) { const [, ...[cls]] = ["p-2", props.tone]; return <View class={cls} />; }\nconst a = <Box tone="w-[1px]" />;`;
+      const computed = `function Box(props: { tone: string; k: "a" | "b" }) { const { [props.k]: { cls } } = { cls: "p-2", b: { cls: props.tone } }; return <View class={cls} />; }\nconst a = <Box tone="w-[1px]" k="b" />;`;
+      expect(await checkUi.ruleViolations(rest)).toContain(arbitrary);
+      expect(await checkUi.ruleViolations(computed)).toContain(arbitrary);
+    });
+
+    test("reads only the selected member of a destructured render-helper argument", async () => {
+      expect(
+        await checkUi.ruleViolations(
+          `const render = ({ tone, label }: { tone: string; label: string }) => <View class={tone}><Text>{label}</Text></View>;\nconst a = render({ tone: "p-2", label: "v2-[build-id]" });`,
+        ),
+      ).toEqual([]);
+      expect(
+        await checkUi.ruleViolations(
+          `const render = ([tone, label]: [string, string]) => <View class={tone}><Text>{label}</Text></View>;\nconst a = render(["p-2", "v2-[build-id]"]);`,
+        ),
+      ).toEqual([]);
+      expect(
+        await checkUi.ruleViolations(
+          `const render = ({ tone, label }: { tone: string; label: string }) => <View class={tone}><Text>{label}</Text></View>;\nconst a = render({ tone: "w-[1px]", label: "ok" });`,
+        ),
+      ).toContain(arbitrary);
+    });
+
     test("reads the binding each class name sees", async () => {
       const outer = `const cls = "w-[42px]";\nconst A = () => <View class={cls} />;\nfunction B() { const cls = "p-2"; return <View class={cls} />; }`;
       const siblings = `function A() { const cls = "w-[42px]"; return <View class={cls} />; }\nfunction B() { const cls = "p-2"; return <View class={cls} />; }`;
