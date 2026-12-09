@@ -3383,3 +3383,60 @@ test('dispatch-input preserves canonical multiline secret context across Markdow
     for (const expected of mustContain) expect(doc, `${label} missing ${expected}`).toContain(expected);
   }
 });
+
+test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns hardening while preserving Acceptance and verification commands', () => {
+  const body = [
+    'Set `PASSWORD=` locally before testing.',
+    'Set ``PASSWORD=`` and `PASSWORD= ` locally too.',
+    'Run `bun run check:type` and check `NODE_ENV=test`.',
+    'const value = useEnv ? process.env["PASSWORD"] : "" // Leave empty',
+    'if (process.env["PASSWORD"] === undefined) return;',
+    'if os.environ["PASSWORD"] == "": pass',
+    '',
+    '    const PASSWORD = ""',
+    '      + ""',
+    '',
+    '- Restart',
+    '+ Enable logging; keep defaults',
+    '+ "quoted text"',
+    '+ `bun run check:type`',
+    'curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status',
+    '',
+    'Use `PASSWORD=`**demo_sec_dispatch** and `PASSWORD="a"`demo_sec_dispatch',
+    'PASSWORD=prefix\\\r\ndemo_sec_dispatch',
+    'PASS\\\nWORD=demo_sec_dispatch',
+    'os.environ["PASSWORD"] = "demo_sec_dispatch"',
+    "process.env['PASSWORD'] = 'demo_sec_dispatch'",
+    "PASSWORD = (\n  'prefix'\n  'demo_sec_dispatch'\n)",
+    'PASSWORD = ""\n  + "ghp_abcdef1234567890demo_sec_dispatch"',
+    'curl --proxy-\\\nuser $(printf %s u:demo_sec_dispatch) https://svc.example/',
+    'curl $(curl --user $(printf %s user:demo_sec_dispatch) ...) https://b.example/',
+    'curl $(echo --user admin:demo_sec_dispatch) https://x',
+    "curl '--user'=$(printf %s user:demo_sec_dispatch) https://svc.example/",
+    `curl $(echo x) -d 'curl --user user:demo_sec_dispatch https://a' https://b`,
+    '',
+    '## Acceptance',
+    '- Verify: `bun run check:type`',
+  ].join('\n');
+  const doc = renderDispatchInputDocument({
+    parent: 4219,
+    lead_issue: 4213,
+    bundle_issues: [4213],
+    route_class: 'important_deep',
+    tier: 'high',
+    branch: 'feat/4213-harden-secret-patterns-v3',
+    claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
+    plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
+    issues: [{ status: 'observed', issue: 4213, title: 'Harden secret-patterns', body, comments: { truncated: false, comments: [] } }],
+    adr_paths: [],
+  });
+  expect(isHarnessOwnedDispatchInput(doc, 4213)).toBe(true);
+  expect(doc).not.toContain('demo_sec_dispatch');
+  expect(doc).toContain('## Acceptance');
+  expect(doc).toContain('- #4213: `bun run check:type`');
+  expect(doc).toContain('Run `bun run check:type` and check `NODE_ENV=test`.');
+  expect(doc).toContain('process.env["PASSWORD"] : ""');
+  expect(doc).toContain('- Restart');
+  expect(doc).toContain('+ Enable logging; keep defaults');
+  expect(doc).toContain('curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status');
+});

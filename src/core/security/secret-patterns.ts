@@ -56,7 +56,10 @@ export const SECRET_TOKEN_PATTERNS = [
 
 const SECRET_ASSIGNMENT_CORE = '(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS|DATABASE_?URL|POSTGRES_?URL|MONGODB_?URI|REDIS_?URL)';
 const SECRET_ASSIGNMENT_EXTENDED_CORE = '(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS|DATABASE[_-]?URL|POSTGRES[_-]?URL|MONGODB[_-]?URI|REDIS[_-]?URL|AUTHORIZATION|COOKIE)';
-const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?<!\\w)((?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]*)\\s*[:=][ \\t]*`, 'g');
+const SECRET_ASSIGNMENT_BARE_DEFAULT = `(?=[A-Z0-9_]*${SECRET_ASSIGNMENT_CORE})[A-Z0-9_]+`;
+const buildSubscriptAssignPattern = (k: string): string => `\\[[ \\t]*(?:"${k}"|'${k}'|\`${k}\`)[ \\t]*\\]\\s*=(?!=)`;
+const SECRET_ASSIGNMENT_HEADER = new RegExp(`(?:(?<!\\w)${SECRET_ASSIGNMENT_BARE_DEFAULT}\\s*[:=]|${buildSubscriptAssignPattern(SECRET_ASSIGNMENT_BARE_DEFAULT)})[ \\t]*`, 'g');
+const SECRET_ASSIGNMENT_KEY_DEFAULT = new RegExp(`^${SECRET_ASSIGNMENT_BARE_DEFAULT}$`);
 const SECRET_FIELD_NAME_PATTERN = new RegExp(`^(?:(?=[A-Za-z0-9_-]*${SECRET_ASSIGNMENT_EXTENDED_CORE})[A-Za-z0-9_-]+|_AUTH)$`, 'i');
 export const ABSENT_ASSIGNMENT_VALUE = /^(?:null|none|""|''|``|<unset>|redacted|(?:(?:bearer|basic)[ \t]+)?\[redacted\]|sha256:[0-9a-f]{64})$/i;
 const YAML_NODE_ANCHOR = '&[^\\s,\\[\\]{}]+';
@@ -68,9 +71,10 @@ const YAML_NODE_PROPERTIES_QUOTED_PREFIX = new RegExp(`^${YAML_NODE_PROPERTIES}[
 const SIBLING_KEY_LINE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_-]*:[ \t]+|[A-Z_][A-Z0-9_]*=)/;
 const DIGEST_FIELD_PREFIX = /^   (?:Question|Recommendation|Default): /;
 const DIGEST_STRUCTURAL_LINE = /^(?:   (?:Question|Recommendation|Default|Deadline|URL): |[1-9][0-9]*\. \[(?:high_security_uncertain|deployment_request|owner_question|blocking_hold|release_set_go)\] (?:parent|issue|PR) #[1-9][0-9]* \(parent #[1-9][0-9]*\)$|Reply in one message in the orchestrator or advisor pane\.)/;
-const CURL_COMMAND_START = /(?<![A-Za-z0-9_-])curl(?=[ \t])/gi;
+const CURL_COMMAND_START = /(?<![A-Za-z0-9_-])curl(?=[ \t]|\\\r?\n)/gi;
 const CURL_NOARG_SHORT_FLAG_CHAR = /[46#BfgGiIjJklLMnNOpqRsSvVZ]/;
 const CURL_VALUE_LONG_FLAGS = ['--user', '--proxy-user', '--oauth2-bearer', '--cookie'] as const;
+const CURL_MAX_LONG_FLAG_PREFIX = 16; // `--oauth2-bearer=`
 
 export interface RedactSecretAssignmentsOptions {
   readonly caseInsensitiveKeys?: boolean;
@@ -82,6 +86,10 @@ export interface RedactSecretAssignmentsOptions {
 /** True when a structured object key names a credential/authorization field. */
 export function isSecretFieldName(key: string): boolean {
   return SECRET_FIELD_NAME_PATTERN.test(key);
+}
+
+function isSecretAssignmentKey(key: string, caseInsensitive: boolean): boolean {
+  return caseInsensitive ? SECRET_FIELD_NAME_PATTERN.test(key) : SECRET_ASSIGNMENT_KEY_DEFAULT.test(key);
 }
 
 const ASSIGNMENT_HEADER_CACHE = new Map<string, RegExp>();
@@ -109,9 +117,10 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
     ? `(?:${bare}|(?:API|ACCESS|SECRET|AUTH|PRIVATE)[ \\t]+KEY|PASS[ \\t]+PHRASE|(?:DATABASE|POSTGRES|REDIS)[ \\t]+URL|MONGODB[ \\t]+URI)`
     : bare;
   const bareAssign = `${keyBoundary}${allowQuoted ? labelTarget : bare}\\s*[:=]`;
+  const subscriptAssign = buildSubscriptAssignPattern(bare);
   let compiled: RegExp;
   if (!allowQuoted) {
-    compiled = new RegExp(`${bareAssign}[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+    compiled = new RegExp(`(?:${bareAssign}|${subscriptAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   } else {
     const labelPrefix = '(?:[A-Za-z0-9_-]+[ \\t]+){0,3}';
     // Avoid re-entering wrapper runs (`~~~...`, `***...`, `"""...`, `` ```... ``) at every character.
@@ -119,10 +128,46 @@ function buildAssignmentHeaderRegex(options: RedactSecretAssignmentsOptions): Re
     const emphasisAfterColon = `${wrapperBoundary}[*~_]{1,6}${labelPrefix}${labelTarget}[:=][*~_]{1,6}(?=[ \\t\\r\\n"'\`]|$)`;
     const backtickAfterColon = `${wrapperBoundary}[*~_]{0,4}\`${labelPrefix}${labelTarget}[:=]\`[*~_]{0,4}(?=[ \\t\\r\\n"'\`]|$)`;
     const wrappedBeforeColon = `${wrapperBoundary}[*\`~_"']{1,8}${labelPrefix}${labelTarget}[*\`~_"']{0,8}\\s*[:=]`;
-    compiled = new RegExp(`(?:${emphasisAfterColon}|${backtickAfterColon}|${wrappedBeforeColon}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
+    compiled = new RegExp(`(?:${emphasisAfterColon}|${backtickAfterColon}|${wrappedBeforeColon}|${subscriptAssign}|${bareAssign})[ \\t]*`, caseInsensitive ? 'gi' : 'g');
   }
   ASSIGNMENT_HEADER_CACHE.set(cacheKey, compiled);
   return new RegExp(compiled.source, compiled.flags);
+}
+
+const isWordCharCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+const isAssignmentKeyChar = (c: number, ci: boolean): boolean => (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || (ci && ((c >= 97 && c <= 122) || c === 45));
+
+/** Single O(N) scan for assignment keys split by odd-backslash shell line continuations (`PASS\\\nWORD=...`), rejecting even `\\`, blank lines, and digest boundaries. */
+function findSplitContinuationAssignments(text: string, ci: boolean, allowQuoted: boolean, prose: boolean): readonly { readonly index: number; readonly valueStart: number }[] {
+  if (!text.includes('\\\n') && !text.includes('\\\r\n')) return [];
+  const contAt = (p: number): number => {
+    if (text[p] !== '\\') return 0;
+    let b = p + 1; while (b < text.length && text[b] === '\\') b += 1;
+    const nl = (b - p) % 2 === 1 ? (text[b] === '\n' ? 1 : (text[b] === '\r' && text[b + 1] === '\n' ? 2 : 0)) : 0;
+    if (nl === 0) return 0;
+    const ns = b + nl, ne = lineEndAt(text, ns);
+    return ns === ne || (prose && isDigestBoundaryLine(text, ns, ne)) ? 0 : (b - p) + nl;
+  };
+  const matches: Array<{ readonly index: number; readonly valueStart: number }> = [];
+  for (let i = 0; i < text.length;) {
+    if (!isAssignmentKeyChar(text.charCodeAt(i), ci) || (i > 0 && (ci ? isAssignmentKeyChar(text.charCodeAt(i - 1), true) : isWordCharCode(text.charCodeAt(i - 1))))) { i += 1; continue; }
+    let j = i, decoded = '', sawCont = false;
+    while (j < text.length) {
+      if (isAssignmentKeyChar(text.charCodeAt(j), ci)) { decoded += text[j]!; j += 1; continue; }
+      const c = contAt(j); if (c > 0) { sawCont = true; j += c; continue; } break;
+    }
+    const keyEnd = j;
+    if (allowQuoted && i > 0 && '*`~_"\''.includes(text[i - 1]!)) for (let w = 0; w < 8 && j < text.length && '*`~_"\''.includes(text[j]!); w += 1) j += 1;
+    while (j < text.length) {
+      if (text[j] === ' ' || text[j] === '\t') { j += 1; continue; }
+      const c = contAt(j); if (c > 0) { sawCont = true; j += c; continue; } break;
+    }
+    if (sawCont && (text[j] === '=' || text[j] === ':') && isSecretAssignmentKey(decoded, ci)) {
+      j = skipHorizontalSpaces(text, j + 1, text.length); matches.push({ index: i, valueStart: j }); i = j; continue;
+    }
+    i = Math.max(keyEnd, j);
+  }
+  return matches;
 }
 
 function endsWithUnescapedBackslash(text: string, lineStart: number, lineEnd: number): boolean {
@@ -136,10 +181,16 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number,
   if (!notificationProse) {
     let prevUnescapedSpace = false;
     let quote: '"' | "'" | '`' | null = null;
-    for (let i = start; i < lineEnd; i += 1) {
+    for (let i = start; i < limit; i += 1) {
       const ch = text[i];
-      if (ch === '\\' && i + 1 < lineEnd) {
+      if (ch === '\\' && i + 1 < limit) {
         i += 1;
+        prevUnescapedSpace = false;
+        continue;
+      }
+      if (ch === '\\' && i + 1 === limit && quote !== "'" && limit < text.length) {
+        i = nextLineStartAt(text, limit) - 1;
+        limit = lineEndAt(text, i + 1);
         prevUnescapedSpace = false;
         continue;
       }
@@ -180,13 +231,18 @@ function scanUnquotedAssignmentEnd(text: string, start: number, lineEnd: number,
   return limit;
 }
 
+const isStandaloneClosingPunct = (text: string, pos: number, le: number): boolean => {
+  let k = pos; while (k < le && '*~_'.includes(text[k]!)) k += 1; while (k < le && '.,)]}?!'.includes(text[k]!)) k += 1;
+  return k > pos && (k >= le || text[k] === ' ' || text[k] === '\t' || text[k] === ';');
+};
+
 /**
  * True only when a closed quoted assignment value terminates at a structural boundary
  * (end of line, `;`, a contiguous run of `, ) ] }` followed by end of line / horizontal whitespace / `;`,
- * or in non-prose mode a whitespace-preceded `#` comment). Any other trailing token, shell suffix, or
- * expression on the same line fails closed and extends through `scanUnquotedAssignmentEnd`.
+ * a matching closing Markdown inline-code backtick run followed by EOL, standalone closing punctuation,
+ * or separated non-quoted/non-concat prose, or in non-prose mode a whitespace-preceded `#` comment).
  */
-function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number, notificationProse = false): boolean {
+function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number, notificationProse = false, openInlineCodeTicks = 0): boolean {
   let next = afterQuote;
   while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
   if (next >= lineEnd) return true;
@@ -196,6 +252,19 @@ function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number
     let k = next + 1;
     while (k < lineEnd && (text[k] === ',' || text[k] === ')' || text[k] === ']' || text[k] === '}')) k += 1;
     return k >= lineEnd || text[k] === ' ' || text[k] === '\t' || text[k] === ';';
+  }
+  if (openInlineCodeTicks > 0 && ch === '`') {
+    let runEnd = next; while (runEnd < lineEnd && text[runEnd] === '`') runEnd += 1;
+    if (runEnd - next === openInlineCodeTicks) {
+      const afterTicks = skipHorizontalSpaces(text, runEnd, lineEnd);
+      if (afterTicks >= lineEnd) return true;
+      if (afterTicks === runEnd) {
+        if (isStandaloneClosingPunct(text, runEnd, lineEnd)) return true;
+        if (text[runEnd] === ';') { const a = skipHorizontalSpaces(text, runEnd + 1, lineEnd); return a >= lineEnd || (a > runEnd + 1 && !'`"\''.includes(text[a]!) && !text.startsWith('<!--', a)); }
+        return false;
+      }
+      return !'`"\'+'.includes(text[afterTicks]!) && !text.startsWith('<!--', afterTicks);
+    }
   }
   return !notificationProse && ch === '#' && next > afterQuote;
 }
@@ -263,19 +332,81 @@ function scanYamlBlockScalarEnd(
   return lastContentEnd;
 }
 
-interface QuoteScanState {
-  unclosedDoubleFrom: number;
-  unclosedSingleFrom: number;
-  unclosedBacktickFrom: number;
+interface CommandSubstCache { readonly substEnd: Map<number, number>; unclosedSubstFrom: number; lastLineStart: number; lastLineEnd: number; }
+interface InlineCodeLineState { backtickLineStart: number; backtickPos: number; openInlineCodeTicks: number; }
+interface AssignmentScanState extends CommandSubstCache, InlineCodeLineState {
+  unclosedDoubleFrom: number; unclosedSingleFrom: number; unclosedBacktickFrom: number;
+  unclosedTripleDoubleFrom: number; unclosedTripleSingleFrom: number; unclosedParenFrom: number;
+  unclosedBlockCommentFrom: number; unclosedHtmlCommentFrom: number; blockedHtmlCommentUntil: number;
+  readonly hasFences: boolean; fenceScanPos: number; fenceChar: '' | '`' | '~'; fenceLen: number; codeHeaderLineStart: number; codeHeaderResult: boolean;
+}
+const createAssignmentScanState = (text: string): AssignmentScanState => ({
+  unclosedDoubleFrom: Infinity, unclosedSingleFrom: Infinity, unclosedBacktickFrom: Infinity,
+  unclosedTripleDoubleFrom: Infinity, unclosedTripleSingleFrom: Infinity, unclosedParenFrom: Infinity,
+  unclosedBlockCommentFrom: Infinity, unclosedHtmlCommentFrom: Infinity, blockedHtmlCommentUntil: -1,
+  hasFences: text.includes('```') || text.includes('~~~'), fenceScanPos: 0, fenceChar: '', fenceLen: 0, codeHeaderLineStart: -1, codeHeaderResult: false,
+  substEnd: new Map<number, number>(), unclosedSubstFrom: Infinity, lastLineStart: -1, lastLineEnd: -1, backtickLineStart: -1, backtickPos: 0, openInlineCodeTicks: 0,
+});
+const CODE_ASSIGNMENT_HEADER_PATTERN = /^[ \t]*(?:(?:export[ \t]+)?(?:const|let|var|local|readonly|final|static|public|private|protected|return)[ \t]|[A-Za-z_$][A-Za-z0-9_$.]*(?:\[[^\r\n\]]+\]|\.[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=(?!=))/;
+const skipHorizontalSpaces = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && (text[i] === ' ' || text[i] === '\t')) i += 1; return i; };
+const isMarkdownHeadingLine = (text: string, ls: number, le: number): boolean => { let i = skipHorizontalSpaces(text, ls, le), h = 0; while (i < le && text[i] === '#' && h < 7) { i += 1; h += 1; } return h >= 1 && h <= 6 && (i >= le || text[i] === ' ' || text[i] === '\t'); };
+const pyPrefixLen = (text: string, p: number, le: number): number => /^(?:[rbuf]|r[bf]|[bf]r)(?=["'])/i.exec(text.slice(p, Math.min(le, p + 3)))?.[0].length ?? 0;
+
+function hasHeaderCodeEvidence(text: string, ls: number, le: number, state?: AssignmentScanState): boolean {
+  if (state !== undefined && state.hasFences) {
+    let pos = state.fenceScanPos;
+    while (pos < ls) {
+      const lEnd = lineEndAt(text, pos), i = skipHorizontalSpaces(text, pos, lEnd), ch = i < lEnd ? text[i]! : '';
+      if (ch === '`' || ch === '~') {
+        let r = i + 1; while (r < lEnd && text[r] === ch) r += 1;
+        if (r - i >= 3) {
+          if (state.fenceChar === '' && (ch === '~' || !text.slice(r, lEnd).includes('`'))) { state.fenceChar = ch; state.fenceLen = r - i; }
+          else if (ch === state.fenceChar && r - i >= state.fenceLen && skipHorizontalSpaces(text, r, lEnd) === lEnd) { state.fenceChar = ''; state.fenceLen = 0; }
+        }
+      }
+      pos = nextLineStartAt(text, lEnd);
+    }
+    state.fenceScanPos = pos;
+    if (state.fenceChar !== '') return true;
+  }
+  if (state !== undefined && state.codeHeaderLineStart === ls) return state.codeHeaderResult;
+  const matched = CODE_ASSIGNMENT_HEADER_PATTERN.test(text.slice(ls, le));
+  if (state !== undefined) { state.codeHeaderLineStart = ls; state.codeHeaderResult = matched; }
+  return matched;
 }
 
-function getUnclosedQuoteFrom(state: QuoteScanState, quote: '"' | "'" | '`'): number {
+function openInlineCodeTicksAt(text: string, lineStart: number, pos: number, state?: InlineCodeLineState): number {
+  let i = state !== undefined && state.backtickLineStart === lineStart && pos >= state.backtickPos ? state.backtickPos : lineStart;
+  let open = i > lineStart && state !== undefined ? state.openInlineCodeTicks : 0;
+  while (i < pos) {
+    if (open === 0 && text[i] === '\\' && i + 1 < pos && text[i + 1] === '`') { i += 2; continue; }
+    if (text[i] === '`') { let r = i + 1; while (r < pos && text[r] === '`') r += 1; open = open === 0 ? r - i : (r - i === open ? 0 : open); i = r; continue; }
+    i += 1;
+  }
+  if (state !== undefined) { state.backtickLineStart = lineStart; state.backtickPos = pos; state.openInlineCodeTicks = open; }
+  return open;
+}
+
+function closingInlineCodeSpanEnd(text: string, ls: number, pos: number, le: number, state?: InlineCodeLineState): number {
+  if (pos >= le || text[pos] !== '`') return -1;
+  let r = pos + 1; while (r < le && text[r] === '`') r += 1;
+  const open = openInlineCodeTicksAt(text, ls, pos, state);
+  if (open <= 0) return -1;
+  if (r - pos === open) return r;
+  if (r - pos < open) {
+    const j = skipHorizontalSpaces(text, r, le);
+    if (j < le && text[j] === '`') { let k = j + 1; while (k < le && text[k] === '`') k += 1; if (k - j === open) return k; }
+  }
+  return -1;
+}
+
+function getUnclosedQuoteFrom(state: AssignmentScanState, quote: '"' | "'" | '`'): number {
   if (quote === '"') return state.unclosedDoubleFrom;
   if (quote === "'") return state.unclosedSingleFrom;
   return state.unclosedBacktickFrom;
 }
 
-function setUnclosedQuoteFrom(state: QuoteScanState, quote: '"' | "'" | '`', pos: number): void {
+function setUnclosedQuoteFrom(state: AssignmentScanState, quote: '"' | "'" | '`', pos: number): void {
   if (quote === '"') state.unclosedDoubleFrom = Math.min(state.unclosedDoubleFrom, pos);
   else if (quote === "'") state.unclosedSingleFrom = Math.min(state.unclosedSingleFrom, pos);
   else state.unclosedBacktickFrom = Math.min(state.unclosedBacktickFrom, pos);
@@ -286,7 +417,7 @@ function scanNextLineContinuation(
   start: number,
   headerLineStart: number,
   lineEnd: number,
-  quoteState?: QuoteScanState,
+  state?: AssignmentScanState,
 ): { readonly start: number; readonly end: number; readonly value: string } {
   if (lineEnd >= text.length) return { start, end: start, value: '' };
   const nextStart = nextLineStartAt(text, lineEnd);
@@ -301,7 +432,7 @@ function scanNextLineContinuation(
   if (nextIndent <= headerIndent && SIBLING_KEY_LINE_PATTERN.test(nextTrimmed)) {
     return { start, end: start, value: '' };
   }
-  const firstLine = scanAssignmentValue(text, nextContentStart, nextStart, nextEnd, true, quoteState);
+  const firstLine = scanAssignmentValue(text, nextContentStart, nextStart, nextEnd, true, state);
   const firstChar = text[firstLine.start];
   const closedQuoteOnNextLine = (firstChar === '"' || firstChar === "'" || firstChar === '`')
     && firstLine.value.length >= 2
@@ -341,69 +472,203 @@ function scanUntilDigestBoundaryEnd(text: string, start: number, curLineEnd: num
   return end;
 }
 
-function scanQuotedAssignment(
-  text: string,
-  start: number,
-  lineEnd: number,
-  notificationProse: boolean,
-  quoteState?: QuoteScanState,
-): { readonly start: number; readonly end: number; readonly value: string } {
-  const quote = text[start] as '"' | "'" | '`';
-  const searchLimit = notificationProse
-    ? (quoteState !== undefined && start >= getUnclosedQuoteFrom(quoteState, quote) ? lineEnd : text.length)
-    : lineEnd;
-  let closeIndex = -1;
-  let closeLineEnd = lineEnd;
-  let stoppedAtDigestBoundary = -1;
-  for (let i = start + 1; i < searchLimit; i += 1) {
-    const ch = text[i]!;
-    if (ch === '\\' && i + 1 < searchLimit && text[i + 1] !== '\n' && text[i + 1] !== '\r') {
+interface RawLiteralScan { readonly closed: boolean; readonly end: number; readonly closeLineEnd: number; readonly stoppedAtDigestBoundary: number; }
+
+function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`', le: number, prose: boolean, state?: AssignmentScanState): RawLiteralScan {
+  const isTriple = quote !== '`' && text[qs + 1] === quote && text[qs + 2] === quote;
+  let cle = le, stop = -1;
+  if (!isTriple && !prose) {
+    for (let i = qs + 1; i < cle;) {
+      const ch = text[i]!;
+      if (ch === '\\') { if (i + 1 < cle) { i += 2; continue; } if (quote !== "'" && cle < text.length) { i = nextLineStartAt(text, cle); cle = lineEndAt(text, i); continue; } }
+      if (ch === quote) return { closed: true, end: i + 1, closeLineEnd: cle, stoppedAtDigestBoundary: -1 };
       i += 1;
+    }
+    return { closed: false, end: cle, closeLineEnd: cle, stoppedAtDigestBoundary: -1 };
+  }
+  const uf = state === undefined ? Infinity : isTriple ? (quote === '"' ? state.unclosedTripleDoubleFrom : state.unclosedTripleSingleFrom) : getUnclosedQuoteFrom(state, quote);
+  const lim = qs >= uf ? le : text.length, ol = isTriple ? 3 : 1;
+  for (let i = qs + ol; i < lim; i += 1) {
+    const ch = text[i]!;
+    if (ch === '\\' && i + 1 < lim && text[i + 1] !== '\n' && text[i + 1] !== '\r') { i += 1; continue; }
+    if (ch === quote && (!isTriple || (text[i + 1] === quote && text[i + 2] === quote))) return { closed: true, end: i + ol, closeLineEnd: cle, stoppedAtDigestBoundary: -1 };
+    if (ch === '\n' || ch === '\r') {
+      const ns = ch === '\r' && text[i + 1] === '\n' ? i + 2 : i + 1, ne = lineEndAt(text, ns);
+      if (prose && isDigestBoundaryLine(text, ns, ne)) { stop = i; break; }
+      cle = ne; if (ch === '\r' && text[i + 1] === '\n') i += 1;
+    }
+  }
+  if (stop === -1 && lim === text.length && state !== undefined) {
+    if (isTriple) { if (quote === '"') state.unclosedTripleDoubleFrom = Math.min(state.unclosedTripleDoubleFrom, qs + 3); else state.unclosedTripleSingleFrom = Math.min(state.unclosedTripleSingleFrom, qs + 3); }
+    else setUnclosedQuoteFrom(state, quote, qs + 1);
+  }
+  return { closed: false, end: stop !== -1 ? stop : le, closeLineEnd: stop !== -1 ? cle : le, stoppedAtDigestBoundary: stop };
+}
+
+function scanBalancedParenSpan(text: string, start: number, ls: number, le: number, prose: boolean, state?: AssignmentScanState): RawLiteralScan {
+  if (state !== undefined && start >= state.unclosedParenFrom) return { closed: false, end: le, closeLineEnd: le, stoppedAtDigestBoundary: -1 };
+  let depth = 1, i = start + 1, curLs = ls, curLe = le, stop = -1;
+  while (i < text.length && depth > 0) {
+    if (i >= curLe) {
+      const ns = nextLineStartAt(text, curLe); if (ns >= text.length) break;
+      const ne = lineEndAt(text, ns); if (prose && isDigestBoundaryLine(text, ns, ne)) { stop = curLe; break; }
+      i = curLs = ns; curLe = ne; continue;
+    }
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const lit = scanQuotedLiteralSpan(text, i, ch, curLe, prose, state);
+      if (lit.stoppedAtDigestBoundary !== -1) { stop = lit.stoppedAtDigestBoundary; break; }
+      i = lit.closed ? lit.end : Math.max(lit.end, i + 1);
+      if (lit.closeLineEnd !== curLe) { curLe = lit.closed ? lit.closeLineEnd : lineEndAt(text, i); curLs = lineStartAt(text, i); }
       continue;
     }
-    if (ch === quote) {
-      closeIndex = i;
+    if ((ch === '#' && (i === curLs || text[i - 1] === ' ' || text[i - 1] === '\t')) || (ch === '/' && text[i + 1] === '/' && (i === curLs || text[i - 1] !== ':'))) { i = curLe; continue; }
+    if (ch === '/' && i + 1 < curLe && text[i + 1] === '*') {
+      const close = state !== undefined && i >= state.unclosedBlockCommentFrom ? -1 : text.indexOf('*/', i + 2);
+      if (close === -1) { if (state !== undefined) state.unclosedBlockCommentFrom = Math.min(state.unclosedBlockCommentFrom, i); break; }
+      for (let lc = nextLineStartAt(text, curLe); lc <= close && lc < text.length;) {
+        const lEnd = lineEndAt(text, lc); if (prose && isDigestBoundaryLine(text, lc, lEnd)) { stop = lc - (text[lc - 2] === '\r' ? 2 : 1); break; }
+        curLs = lc; curLe = lEnd; lc = nextLineStartAt(text, lEnd);
+      }
+      if (stop !== -1) break; i = close + 2; continue;
+    }
+    if (ch === '(') depth += 1; else if (ch === ')' && --depth === 0) return { closed: true, end: i + 1, closeLineEnd: curLe, stoppedAtDigestBoundary: -1 };
+    i += 1;
+  }
+  if (stop === -1 && state !== undefined) state.unclosedParenFrom = Math.min(state.unclosedParenFrom, start + 1);
+  return { closed: false, end: stop !== -1 ? stop : le, closeLineEnd: stop !== -1 ? curLe : le, stoppedAtDigestBoundary: stop };
+}
+
+const matchSameLineConcatOp = (text: string, p: number, le: number): number => p >= le ? 0 : ((text[p] === '+' && text[p + 1] !== '+' && text[p + 1] !== '=') || (text[p] === '%' && text[p + 1] !== '=') ? 1 : ((text[p] === '?' && text[p + 1] === '?') || (text[p] === '|' && text[p + 1] === '|') || (text[p] === '&' && text[p + 1] === '&') ? 2 : 0));
+const isTrailingCodeComment = (text: string, p: number, le: number, prose: boolean): boolean => p < le && ((text[p] === '/' && text[p + 1] === '/') || (!prose && text[p] === '#'));
+
+function scanStructuredOperand(text: string, p: number, ls: number, le: number, prose: boolean, allowBt: boolean, state?: AssignmentScanState): { readonly end: number; readonly closeLineEnd: number } | null {
+  if (p >= le) return null;
+  if (text[p] === '(') { const r = scanBalancedParenSpan(text, p, ls, le, prose, state); return r.closed ? r : null; }
+  const py = pyPrefixLen(text, p, le), q = text[p + py];
+  if (q === '"' || q === "'" || (py === 0 && allowBt && q === '`')) { const r = scanQuotedLiteralSpan(text, p + py, q, le, prose, state); return r.closed ? r : null; }
+  return null;
+}
+
+function advanceSameLineOperands(text: string, startEnd: number, startLs: number, startLe: number, prose: boolean, state?: AssignmentScanState) {
+  let end = startEnd, le = startLe, advanced = false;
+  for (;;) {
+    const next = skipHorizontalSpaces(text, end, le), ls = le === startLe ? startLs : lineStartAt(text, end);
+    if (next < le && (text[next] === '"' || text[next] === "'" || pyPrefixLen(text, next, le) > 0)) {
+      const op = scanStructuredOperand(text, next, ls, le, prose, false, state); if (op !== null) { end = op.end; le = op.closeLineEnd; advanced = true; continue; }
+    }
+    if (next + 1 === le && text[next] === '\\') return { end, le, advanced, trailingOp: false, trailingBs: true };
+    const opLen = matchSameLineConcatOp(text, next, le);
+    if (opLen > 0) {
+      const rhs = skipHorizontalSpaces(text, next + opLen, le);
+      if (rhs >= le || isTrailingCodeComment(text, rhs, le, prose) || (rhs + 1 === le && text[rhs] === '\\')) return { end, le, advanced, trailingOp: true, trailingBs: false };
+      const op = scanStructuredOperand(text, rhs, ls, le, prose, true, state); if (op !== null) { end = op.end; le = op.closeLineEnd; advanced = true; continue; }
+    }
+    return { end, le, advanced, trailingOp: false, trailingBs: false };
+  }
+}
+
+/** Extend a closed string/`(...)` across same-line operands, explicit trailing `+`/`\`, and indented/code-evidenced next-line `+` operands. */
+function extendStructuredConcat(text: string, initialEnd: number, hLs: number, hLe: number, initialLe: number, prose: boolean, state?: AssignmentScanState) {
+  let end = initialEnd, curLe = initialLe, extended = false, cachedIndent = -1;
+  const getHeaderIndent = () => cachedIndent >= 0 ? cachedIndent : (cachedIndent = headerIndentWidth(text, hLs, hLe, prose));
+  for (;;) {
+    const same = advanceSameLineOperands(text, end, curLe === hLe ? hLs : lineStartAt(text, end), curLe, prose, state);
+    if (same.advanced) { end = same.end; curLe = same.le; extended = true; }
+    if ((same.trailingOp || same.trailingBs) && curLe < text.length) {
+      let ns = nextLineStartAt(text, curLe), ne = lineEndAt(text, ns), np = skipHorizontalSpaces(text, ns, ne);
+      if (same.trailingOp) {
+        while (ns < text.length && !(prose && isDigestBoundaryLine(text, ns, ne)) && !isMarkdownHeadingLine(text, ns, ne) && isTrailingCodeComment(text, np, ne, prose)) {
+          ns = nextLineStartAt(text, ne); ne = lineEndAt(text, ns); np = skipHorizontalSpaces(text, ns, ne);
+        }
+      }
+      if (ns < text.length && ((prose && isDigestBoundaryLine(text, ns, ne)) || isMarkdownHeadingLine(text, ns, ne))) return { end: curLe, closeLineEnd: curLe, trailingComment: true };
+      if (ns < text.length) {
+        if (same.trailingBs) { const lo = matchSameLineConcatOp(text, np, ne); if (lo > 0) np = skipHorizontalSpaces(text, np + lo, ne); }
+        const op = scanStructuredOperand(text, np, ns, ne, prose, true, state); if (op !== null) { end = op.end; curLe = op.closeLineEnd; extended = true; continue; }
+      }
       break;
     }
-    if (notificationProse && (ch === '\n' || ch === '\r')) {
-      const nextStart = ch === '\r' && text[i + 1] === '\n' ? i + 2 : i + 1;
-      const nextEnd = lineEndAt(text, nextStart);
-      if (isDigestBoundaryLine(text, nextStart, nextEnd)) {
-        stoppedAtDigestBoundary = i;
-        break;
+    const next = skipHorizontalSpaces(text, end, curLe);
+    if ((next >= curLe || isTrailingCodeComment(text, next, curLe, prose)) && curLe < text.length) {
+      const ns = nextLineStartAt(text, curLe), ne = lineEndAt(text, ns), nextIndent = lineIndentWidth(text, ns, ne), leadPos = ns + nextIndent;
+      if (ns < text.length && !(prose && isDigestBoundaryLine(text, ns, ne)) && !isMarkdownHeadingLine(text, ns, ne) && leadPos < ne && text[leadPos] === '+' && text[leadPos + 1] !== '+' && text[leadPos + 1] !== '=') {
+        const codeEv = hasHeaderCodeEvidence(text, hLs, hLe, state);
+        const firstOp = nextIndent > getHeaderIndent() || codeEv ? scanStructuredOperand(text, skipHorizontalSpaces(text, leadPos + 1, ne), ns, ne, prose, codeEv, state) : null;
+        if (firstOp !== null) {
+          const tail = advanceSameLineOperands(text, firstOp.end, firstOp.closeLineEnd === ne ? ns : lineStartAt(text, firstOp.end), firstOp.closeLineEnd, prose, state);
+          const tp = skipHorizontalSpaces(text, tail.end, tail.le);
+          if (tail.trailingOp || tail.trailingBs || tp >= tail.le || matchSameLineConcatOp(text, tp, tail.le) > 0 || isTrailingCodeComment(text, tp, tail.le, prose) || isQuotedValueBoundary(text, tail.end, tail.le, prose, 0)) { end = tail.end; curLe = tail.le; extended = true; continue; }
+        }
       }
-      closeLineEnd = nextEnd;
-      if (ch === '\r' && text[i + 1] === '\n') i += 1;
     }
+    break;
   }
-  if (closeIndex === -1) {
-    const fallbackEnd = stoppedAtDigestBoundary !== -1 ? stoppedAtDigestBoundary : lineEnd;
-    if (notificationProse && stoppedAtDigestBoundary === -1 && searchLimit === text.length && quoteState !== undefined) {
-      setUnclosedQuoteFrom(quoteState, quote, start + 1);
-    }
-    let end = fallbackEnd;
-    while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
-    return { start, end, value: text.slice(start, end) };
-  }
-  const afterQuote = closeIndex + 1;
-  if (isQuotedValueBoundary(text, afterQuote, closeLineEnd, notificationProse)) {
-    return { start, end: afterQuote, value: text.slice(start, afterQuote) };
-  }
-  if (!notificationProse) {
-    const end = scanUnquotedAssignmentEnd(text, afterQuote, closeLineEnd, false);
-    return { start, end, value: text.slice(start, end) };
-  }
-  // Any non-boundary quote close in notification prose fails closed through the next digest
-  // boundary or end of text so trailing dedented/multiline credentials cannot escape.
-  const end = scanUntilDigestBoundaryEnd(text, start, closeLineEnd);
+  return extended ? { end, closeLineEnd: curLe, trailingComment: isTrailingCodeComment(text, skipHorizontalSpaces(text, end, curLe), curLe, prose) } : null;
+}
+
+function scanQuotedAssignment(text: string, start: number, qs: number, hLs: number, le: number, prose: boolean, openTicks: number, state?: AssignmentScanState): { readonly start: number; readonly end: number; readonly value: string } {
+  const scanned = scanQuotedLiteralSpan(text, qs, text[qs] as '"' | "'" | '`', le, prose, state);
+  if (!scanned.closed) { let end = scanned.end; while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1; return { start, end, value: text.slice(start, end) }; }
+  const ext = extendStructuredConcat(text, scanned.end, hLs, le, scanned.closeLineEnd, prose, state);
+  const ve = ext !== null ? ext.end : scanned.end, vle = ext !== null ? ext.closeLineEnd : scanned.closeLineEnd;
+  if ((ext !== null && ext.trailingComment) || ((prose || ext === null || vle > le) && isQuotedValueBoundary(text, ve, vle, prose, vle === le ? openTicks : 0))) return { start, end: ve, value: text.slice(start, ve) };
+  const end = prose ? scanUntilDigestBoundaryEnd(text, start, vle) : scanTrailingPlusEnd(text, start, ve, hLs, le, vle, false, state);
   return { start, end, value: text.slice(start, end) };
+}
+
+function scanTrailingPlusEnd(text: string, valueStart: number, segStart: number, hLs: number, hLe: number, segLe: number, prose: boolean, state?: AssignmentScanState): number {
+  let end = scanUnquotedAssignmentEnd(text, segStart, segLe, prose), curLe = end <= segLe ? segLe : lineEndAt(text, end), curSeg = segStart;
+  while (end > curSeg && curLe < text.length && !ABSENT_ASSIGNMENT_VALUE.test(text.slice(valueStart, end)) && endsWithTrailingPlus(text, curSeg, end)) {
+    const ns = nextLineStartAt(text, curLe), ne = lineEndAt(text, ns), np = skipHorizontalSpaces(text, ns, ne);
+    if (ns >= text.length || np >= ne || (prose && isDigestBoundaryLine(text, ns, ne)) || isMarkdownHeadingLine(text, ns, ne)) break;
+    const op = scanStructuredOperand(text, np, ns, ne, prose, true, state);
+    if (op !== null) { const ext = extendStructuredConcat(text, op.end, hLs, hLe, op.closeLineEnd, prose, state); return ext !== null ? ext.end : op.end; }
+    curSeg = np; end = scanUnquotedAssignmentEnd(text, np, ne, prose); curLe = end <= ne ? ne : lineEndAt(text, end);
+  }
+  return end;
+}
+
+function scanClosingInlineCodeAssignment(text: string, start: number, afterClose: number, le: number, prose: boolean, state?: AssignmentScanState): { readonly start: number; readonly end: number; readonly value: string } {
+  const np = skipHorizontalSpaces(text, afterClose, le);
+  if (np >= le) return { start, end: afterClose, value: '' };
+  const scanFrom = (p: number, lim: number) => { const e = scanUnquotedAssignmentEnd(text, p, lim, prose); return { start: p, end: e, value: text.slice(p, e) }; };
+  if (text.startsWith('<!--', np)) {
+    if (state !== undefined && np < state.blockedHtmlCommentUntil) return { start, end: afterClose, value: '' };
+    const idx = state !== undefined && np >= state.unclosedHtmlCommentFrom ? -1 : text.indexOf('-->', np + 4);
+    if (idx === -1) { if (state !== undefined) state.unclosedHtmlCommentFrom = Math.min(state.unclosedHtmlCommentFrom, np); }
+    else {
+      let hit = false;
+      for (let lc = nextLineStartAt(text, le); lc <= idx && lc < text.length;) {
+        const lEnd = lineEndAt(text, lc);
+        if (prose && isDigestBoundaryLine(text, lc, lEnd)) { hit = true; if (state !== undefined) state.blockedHtmlCommentUntil = Math.max(state.blockedHtmlCommentUntil, lc); break; }
+        lc = nextLineStartAt(text, lEnd);
+      }
+      if (!hit) { const ac = idx + 3, cle = lineEndAt(text, ac), vs = skipHorizontalSpaces(text, ac, cle); return vs < cle ? scanFrom(vs, cle) : { start, end: ac, value: '' }; }
+    }
+  }
+  if (text[np] === ';') { const a = skipHorizontalSpaces(text, np + 1, le); return a < le && ('`"\''.includes(text[a]!) || (np === afterClose && a === np + 1)) ? scanFrom(a, le) : { start, end: afterClose, value: '' }; }
+  if ('`"\''.includes(text[np]!)) return scanFrom(np, le);
+  return np === afterClose && !isStandaloneClosingPunct(text, np, le) ? scanFrom(np, le) : { start, end: afterClose, value: '' };
+}
+
+function endsWithTrailingPlus(text: string, start: number, end: number): boolean {
+  let lim = end, q: '"' | "'" | '`' | null = null;
+  for (let i = start; i < lim; i += 1) {
+    const c = text[i]!;
+    if (q !== null) { if (c === '\\' && i + 1 < lim) i += 1; else if (c === q) q = null; }
+    else if (c === '"' || c === "'" || c === '`') q = c;
+    else if (c === '/' && i + 1 < lim && text[i + 1] === '/' && (i === start || text[i - 1] !== ':')) { lim = i; break; }
+  }
+  while (lim > start && (text[lim - 1] === ' ' || text[lim - 1] === '\t')) lim -= 1;
+  return lim > start && text[lim - 1] === '+' && (lim - start < 2 || text[lim - 2] !== '+');
 }
 
 /**
  * Scan one assignment value starting at `start` up to `lineEnd` in linear time.
- * In default mode, distinguishes unescaped whitespace-preceded `#` comments from literal or escaped `#`
- * characters inside secrets. When `notificationProse` is true, treats `#` as prose value text and
- * additionally captures closed multiline quoted values, YAML block scalars, and next-line values.
+ * Captures quoted/triple-quoted literals, balanced parenthesized multiline expressions, shell
+ * substitutions, backslash continuations, YAML block scalars, and next-line prose values while
+ * keeping Markdown inline-code closing backticks from consuming subsequent spans.
  */
 function scanAssignmentValue(
   text: string,
@@ -411,11 +676,11 @@ function scanAssignmentValue(
   headerLineStart: number,
   lineEnd: number,
   notificationProse = false,
-  quoteState?: QuoteScanState,
+  state?: AssignmentScanState,
 ): { readonly start: number; readonly end: number; readonly value: string } {
   if (start >= lineEnd) {
     if (!notificationProse) return { start, end: start, value: '' };
-    return scanNextLineContinuation(text, start, headerLineStart, lineEnd, quoteState);
+    return scanNextLineContinuation(text, start, headerLineStart, lineEnd, state);
   }
   const first = text[start];
   if (!notificationProse && first === '#' && start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) {
@@ -429,22 +694,42 @@ function scanAssignmentValue(
         return { start, end: blockEnd, value: text.slice(start, blockEnd) };
       }
     } else if (YAML_NODE_PROPERTIES_ONLY_LINE.test(restOfLine)) {
-      const cont = scanNextLineContinuation(text, lineEnd, headerLineStart, lineEnd, quoteState);
+      const cont = scanNextLineContinuation(text, lineEnd, headerLineStart, lineEnd, state);
       if (cont.end > lineEnd) {
         return { start, end: cont.end, value: text.slice(start, cont.end) };
       }
     } else if (first === '&' || first === '!') {
       const quotedPrefix = YAML_NODE_PROPERTIES_QUOTED_PREFIX.exec(restOfLine);
       if (quotedPrefix !== null) {
-        const quoted = scanQuotedAssignment(text, start + quotedPrefix[0].length, lineEnd, notificationProse, quoteState);
+        const qPos = start + quotedPrefix[0].length;
+        const quoted = scanQuotedAssignment(text, qPos, qPos, headerLineStart, lineEnd, notificationProse, 0, state);
         return { start, end: quoted.end, value: text.slice(start, quoted.end) };
       }
     }
   }
-  if (first === '"' || first === "'" || first === '`') {
-    return scanQuotedAssignment(text, start, lineEnd, notificationProse, quoteState);
+  if (first === '`') { const ce = closingInlineCodeSpanEnd(text, headerLineStart, start, lineEnd, state); if (ce > start) return scanClosingInlineCodeAssignment(text, start, ce, lineEnd, notificationProse, state); }
+  const openTicks = openInlineCodeTicksAt(text, headerLineStart, start, state);
+  const closeEndOrUnquoted = (ve: number, vle: number, trailingCmt = false) => {
+    const e = trailingCmt || isQuotedValueBoundary(text, ve, vle, notificationProse, vle === lineEnd ? openTicks : 0) ? ve : scanUnquotedAssignmentEnd(text, ve, vle, notificationProse);
+    return { start, end: e, value: text.slice(start, e) };
+  };
+  if (first === '$' && start + 1 < lineEnd && text[start + 1] === '(' && state !== undefined) {
+    const se = scanBalancedCommandSubst(text, start, null, state, headerLineStart, lineEnd);
+    if (se !== -1) return closeEndOrUnquoted(se, se <= lineEnd ? lineEnd : lineEndAt(text, se));
   }
-  const end = scanUnquotedAssignmentEnd(text, start, lineEnd, notificationProse);
+  if (first === '(') {
+    const p = scanBalancedParenSpan(text, start, headerLineStart, lineEnd, notificationProse, state);
+    if (p.closed) {
+      const ext = extendStructuredConcat(text, p.end, headerLineStart, lineEnd, p.closeLineEnd, notificationProse, state);
+      return closeEndOrUnquoted(ext !== null ? ext.end : p.end, ext !== null ? ext.closeLineEnd : p.closeLineEnd, ext !== null && ext.trailingComment);
+    }
+    if (p.stoppedAtDigestBoundary !== -1) { let end = p.stoppedAtDigestBoundary; while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1; return { start, end, value: text.slice(start, end) }; }
+  }
+  const py = first === '"' || first === "'" || first === '`' ? 0 : pyPrefixLen(text, start, lineEnd);
+  if (first === '"' || first === "'" || first === '`' || py > 0) {
+    return scanQuotedAssignment(text, start, start + py, headerLineStart, lineEnd, notificationProse, openTicks, state);
+  }
+  const end = scanTrailingPlusEnd(text, start, start, headerLineStart, lineEnd, lineEnd, notificationProse, state);
   return { start, end, value: text.slice(start, end) };
 }
 
@@ -561,32 +846,117 @@ function isEscapedQuoteOpener(
     : null;
 }
 
+/** Scan balanced shell `$(...)` with an explicit stack, heredocs, and memoized `cache.substEnd` in strict O(N). */
+function scanBalancedCommandSubst(text: string, start: number, outerQ: '"' | "'" | null, cache: CommandSubstCache, knownLs?: number, knownLe?: number): number {
+  const cached = cache.substEnd.get(start);
+  if (cached !== undefined) return cached;
+  if (start >= cache.unclosedSubstFrom) return -1;
+  const stack: Array<{ readonly openPos: number; readonly isCmd: boolean; readonly outerQ: '"' | "'" | null }> = [{ openPos: start, isCmd: true, outerQ: null }];
+  let quote: '"' | "'" | null = null, escQ: '"' | "'" | null = null, heredocs: Array<{ readonly delim: string; readonly quoted: boolean; readonly stripTabs: boolean }> = [];
+  let i = start + 2, curLs = knownLs ?? lineStartAt(text, start), curLe = knownLe ?? lineEndAt(text, i), stoppedEarly = false;
+  const nextLine = (consumeHd: boolean): boolean => {
+    const ns = nextLineStartAt(text, curLe); if (ns >= text.length) { i = text.length; return false; }
+    const ne = lineEndAt(text, ns); if (isDigestBoundaryLine(text, ns, ne)) { stoppedEarly = true; return false; }
+    if (!consumeHd || heredocs.length === 0) { i = curLs = ns; curLe = ne; return true; }
+    let pos = ns;
+    for (const hd of heredocs) while (pos < text.length) {
+      let ss = pos, se = lineEndAt(text, ss), acc = '';
+      if (isDigestBoundaryLine(text, ss, se)) { stoppedEarly = true; heredocs = []; return false; }
+      if (!hd.quoted) while (se < text.length && endsWithUnescapedBackslash(text, ss, se)) {
+        acc += text.slice(ss, se - 1); const nss = nextLineStartAt(text, se), nse = lineEndAt(text, nss);
+        if (isDigestBoundaryLine(text, nss, nse)) { stoppedEarly = true; heredocs = []; return false; }
+        ss = nss; se = nse;
+      }
+      const raw = acc.length === 0 ? text.slice(ss, se) : acc + text.slice(ss, se);
+      pos = nextLineStartAt(text, se);
+      if ((hd.stripTabs ? raw.replace(/^\t+/, '') : raw) === hd.delim) break;
+    }
+    heredocs = []; i = curLs = pos; curLe = lineEndAt(text, i); return true;
+  };
+  while (i < text.length && stack.length > 0) {
+    if (i >= curLe) { if (!nextLine(true)) break; continue; }
+    const ch = text[i]!;
+    if (escQ !== null || quote !== null) {
+      if (ch === '\\' && (escQ !== null || quote === '"')) {
+        if (i + 1 < curLe) { if (escQ !== null && text[i + 1] === escQ) escQ = null; i += 2; continue; }
+        if ((escQ ?? quote) === '"' && !nextLine(false)) break;
+        if ((escQ ?? quote) === '"') continue;
+      }
+      if (quote === '"' && ch === '$' && i + 1 < curLe && text[i + 1] === '(') { stack.push({ openPos: i, isCmd: true, outerQ: '"' }); quote = null; i += 2; continue; }
+      if (quote !== null && ch === quote) { quote = null; i += 1; continue; }
+      if (isOuterQuoteTerminator(text, i, curLe, outerQ)) { stoppedEarly = true; break; }
+      i += 1; continue;
+    }
+    if (isOuterQuoteTerminator(text, i, curLe, outerQ)) { stoppedEarly = true; break; }
+    if (outerQ !== null && ch === '\\' && i + 1 < curLe && text[i + 1] === outerQ) { escQ = outerQ; i += 2; continue; }
+    if (ch === '\\') { if (i + 1 < curLe) { i += 2; continue; } if (!nextLine(false)) break; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
+    if (ch === '`') {
+      let bt = i + 1, ok = false;
+      while (bt < curLe) { if (text[bt] === '\\' && bt + 1 < curLe) bt += 2; else if (text[bt] === '`') { ok = true; bt += 1; break; } else if (isOuterQuoteTerminator(text, bt, curLe, outerQ)) break; else bt += 1; }
+      i = ok ? bt : i + 1; continue;
+    }
+    if (ch === '#' && (i === curLs || ' \t;'.includes(text[i - 1]!))) { i = curLe; continue; }
+    if (ch === '<' && i + 1 < curLe && text[i + 1] === '<' && text[i + 2] !== '<') {
+      const m = /^(-?)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\\([^\s;|&)<>#]+)|([^\s;|&)<>#"']+))/.exec(text.slice(i + 2, curLe));
+      if (m !== null) { heredocs.push({ delim: (m[2] ?? m[3] ?? m[4] ?? m[5])!, quoted: m[5] === undefined, stripTabs: m[1] === '-' }); i += 2 + m[0].length; continue; }
+    }
+    if (ch === '$' && i + 1 < curLe && text[i + 1] === '(') { stack.push({ openPos: i, isCmd: true, outerQ: null }); i += 2; continue; }
+    if (ch === '(') { stack.push({ openPos: i, isCmd: false, outerQ: null }); i += 1; continue; }
+    if (ch === ')') { const f = stack.pop()!; if (f.isCmd) cache.substEnd.set(f.openPos, i + 1); quote = f.outerQ; i += 1; continue; }
+    i += 1;
+  }
+  if (stack.length === 0) return cache.substEnd.get(start) ?? i;
+  for (const f of stack) if (f.isCmd) cache.substEnd.set(f.openPos, -1);
+  if (!stoppedEarly) cache.unclosedSubstFrom = Math.min(cache.unclosedSubstFrom, start);
+  return -1;
+}
+
+function scanBalancedBacktickSubst(text: string, start: number, le: number, outerQ: '"' | "'" | null, openTicks: number): { readonly end: number; readonly lineEnd: number } | null {
+  let r = start + 1; while (r < le && text[r] === '`') r += 1;
+  if (r - start !== 1 || openTicks === 1) return null;
+  for (let i = start + 1, curLe = le; i < curLe;) {
+    const ch = text[i]!;
+    if (ch === '\\') { if (i + 1 < curLe) { i += 2; continue; } if (curLe < text.length) { const ns = nextLineStartAt(text, curLe), ne = lineEndAt(text, ns); if (isDigestBoundaryLine(text, ns, ne)) return null; i = ns; curLe = ne; continue; } }
+    if (ch === '`') return { end: i + 1, lineEnd: curLe };
+    if (isOuterQuoteTerminator(text, i, curLe, outerQ)) return null;
+    i += 1;
+  }
+  return null;
+}
+
 function scanShellArgEnd(
-  text: string,
-  start: number,
-  lineEnd: number,
-  outerQuote: '"' | "'" | null,
-  quoteIndex: CurlQuoteIndex,
-): { readonly end: number; readonly lineEnd: number; readonly quoteIndex: CurlQuoteIndex } {
+  text: string, start: number, lineStart: number, lineEnd: number, outerQuote: '"' | "'" | null, quoteIndex: CurlQuoteIndex,
+  substCache: CommandSubstCache, openMarkdownTicks: number, scopeLimit: number, consumeUnquotedSubst: boolean,
+  getQuoteIndex: (pos: number, curLineEnd: number, outerQuote: '"' | "'" | null) => CurlQuoteIndex,
+): { readonly end: number; readonly lineStart: number; readonly lineEnd: number; readonly quoteIndex: CurlQuoteIndex; readonly sawSubst: boolean; readonly sawQuote: boolean } {
   let quote: '"' | "'" | null = null;
   let escapedQuote: '"' | "'" | null = null;
-  let curLineEnd = lineEnd;
-  let curQuoteIndex = quoteIndex;
-  let i = start;
+  let curLineStart = lineStart, curLineEnd = Math.min(lineEnd, scopeLimit), curQuoteIndex = quoteIndex, sawSubst = false, sawQuote = false, i = start;
+  const syncLineAt = (pos: number): void => {
+    if (pos <= curLineEnd) return;
+    if (pos >= substCache.lastLineStart && pos <= substCache.lastLineEnd) { curLineStart = substCache.lastLineStart; curLineEnd = Math.min(substCache.lastLineEnd, scopeLimit); }
+    else { curLineStart = lineStartAt(text, pos); const fe = lineEndAt(text, pos); substCache.lastLineStart = curLineStart; substCache.lastLineEnd = fe; curLineEnd = Math.min(fe, scopeLimit); }
+    curQuoteIndex = getQuoteIndex(pos, curLineEnd, outerQuote);
+  };
   const tryContinueLine = (): 'continued' | 'boundary' | 'none' => {
-    if (i + 1 !== curLineEnd || curLineEnd >= text.length) return 'none';
+    if (i + 1 !== curLineEnd || curLineEnd >= scopeLimit) return 'none';
     const nextStart = nextLineStartAt(text, curLineEnd);
-    const nextEnd = lineEndAt(text, nextStart);
+    if (nextStart >= scopeLimit) return 'none';
+    const nextEnd = Math.min(lineEndAt(text, nextStart), scopeLimit);
     if (isDigestBoundaryLine(text, nextStart, nextEnd)) return 'boundary';
-    curLineEnd = nextEnd;
-    curQuoteIndex = buildCurlQuoteIndex(text, nextStart, curLineEnd, outerQuote);
-    i = nextStart;
+    curLineStart = i = nextStart; curLineEnd = nextEnd; curQuoteIndex = getQuoteIndex(nextStart, curLineEnd, outerQuote);
     return 'continued';
   };
   for (;;) {
     while (i < curLineEnd) {
       const ch = text[i]!;
       if (escapedQuote !== null) {
+        if (escapedQuote === '"' && ch === '$' && i + 1 < curLineEnd && text[i + 1] === '(') {
+          sawSubst = true;
+          const substEnd = scanBalancedCommandSubst(text, i, outerQuote, substCache, curLineStart, curLineEnd);
+          if (substEnd !== -1) { i = substEnd; syncLineAt(i); continue; }
+        }
         if (ch === '\\') {
           if (i + 1 < curLineEnd) {
             const next = text[i + 1]!;
@@ -608,16 +978,23 @@ function scanShellArgEnd(
         continue;
       }
       if (quote !== null) {
-        if (quote === '"' && ch === '\\') {
-          if (i + 1 < curLineEnd) {
-            i += 2;
-            continue;
+        if (quote === '"') {
+          if (ch === '$' && i + 1 < curLineEnd && text[i + 1] === '(') {
+            sawSubst = true;
+            const substEnd = scanBalancedCommandSubst(text, i, outerQuote, substCache, curLineStart, curLineEnd);
+            if (substEnd !== -1) { i = substEnd; syncLineAt(i); continue; }
           }
-          const cont = tryContinueLine();
-          if (cont === 'continued') continue;
-          if (cont === 'boundary') {
-            i += 1;
-            break;
+          if (ch === '\\') {
+            if (i + 1 < curLineEnd) {
+              i += 2;
+              continue;
+            }
+            const cont = tryContinueLine();
+            if (cont === 'continued') continue;
+            if (cont === 'boundary') {
+              i += 1;
+              break;
+            }
           }
         }
         if (ch === quote) {
@@ -633,7 +1010,22 @@ function scanShellArgEnd(
       const escOpener = isEscapedQuoteOpener(text, i, curLineEnd, outerQuote, curQuoteIndex);
       if (escOpener !== null) {
         escapedQuote = escOpener;
+        sawQuote = true;
         i += 2;
+        continue;
+      }
+      if (ch === '$' && i + 1 < curLineEnd && text[i + 1] === '(') {
+        if (!consumeUnquotedSubst) break;
+        sawSubst = true;
+        const se = scanBalancedCommandSubst(text, i, outerQuote, substCache, curLineStart, curLineEnd);
+        if (se !== -1) { i = se; syncLineAt(i); continue; }
+        while (i < curLineEnd && !isOuterQuoteTerminator(text, i, curLineEnd, outerQuote)) i += 1;
+        break;
+      }
+      if (ch === '`') {
+        const bt = scanBalancedBacktickSubst(text, i, curLineEnd, outerQuote, openMarkdownTicks); if (bt === null) break;
+        sawSubst = true; i = bt.end;
+        if (bt.lineEnd !== curLineEnd) { curLineStart = lineStartAt(text, i); curLineEnd = Math.min(bt.lineEnd, scopeLimit); curQuoteIndex = getQuoteIndex(i, curLineEnd, outerQuote); }
         continue;
       }
       if (ch === '\\') {
@@ -651,26 +1043,28 @@ function scanShellArgEnd(
       if (ch === '"' || ch === "'") {
         if (isUncapturedEnclosingQuote(text, i, curLineEnd, ch, curQuoteIndex)) break;
         quote = ch;
+        sawQuote = true;
         i += 1;
         continue;
       }
-      if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') {
+      if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '&' || ch === ')') {
         break;
       }
       i += 1;
     }
-    if (quote === "'" && i === curLineEnd && curLineEnd < text.length) {
+    if (quote === "'" && i === curLineEnd && curLineEnd < scopeLimit) {
       const nextStart = nextLineStartAt(text, curLineEnd);
-      const nextEnd = lineEndAt(text, nextStart);
+      if (nextStart >= scopeLimit) break;
+      const nextEnd = Math.min(lineEndAt(text, nextStart), scopeLimit);
       if (isDigestBoundaryLine(text, nextStart, nextEnd)) break;
+      curLineStart = i = nextStart;
       curLineEnd = nextEnd;
-      curQuoteIndex = buildCurlQuoteIndex(text, nextStart, curLineEnd, outerQuote);
-      i = nextStart;
+      curQuoteIndex = getQuoteIndex(nextStart, curLineEnd, outerQuote);
       continue;
     }
     break;
   }
-  return { end: i, lineEnd: curLineEnd, quoteIndex: curQuoteIndex };
+  return { end: i, lineStart: curLineStart, lineEnd: curLineEnd, quoteIndex: curQuoteIndex, sawSubst, sawQuote };
 }
 
 function decodeShellWord(
@@ -679,15 +1073,29 @@ function decodeShellWord(
   end: number,
   outerQuote: '"' | "'" | null,
   quoteIndex: CurlQuoteIndex,
+  firstLineEnd?: number,
+  forCurlFlagOnly = false,
 ): { readonly decoded: string; readonly rawOffsets: readonly number[] } {
   let decoded = '';
   const rawOffsets: number[] = [];
   let quote: '"' | "'" | null = null;
   let escapedQuote: '"' | "'" | null = null;
   let pendingQuoteStart: number | null = null;
-  let curLineEnd = lineEndWithin(text, start, end);
+  let curLineEnd = firstLineEnd !== undefined ? Math.min(end, firstLineEnd) : lineEndWithin(text, start, end);
   let curQuoteIndex = quoteIndex;
   let i = start;
+  let shortScanIdx = 1, shortAuthFlagIdx = -1;
+  const shouldStopEarly = (): boolean => {
+    if (!forCurlFlagOnly || decoded.length === 0) return false;
+    if (decoded[0] !== '-') return true;
+    if (decoded[1] === '-') return (decoded.length > CURL_MAX_LONG_FLAG_PREFIX && !CURL_VALUE_LONG_FLAGS.some(f => decoded.startsWith(`${f}=`))) || decoded.length > 128;
+    while (shortAuthFlagIdx === -1 && shortScanIdx < decoded.length) {
+      const c = decoded[shortScanIdx++]!;
+      if (c === 'u' || c === 'U' || c === 'b') shortAuthFlagIdx = shortScanIdx - 1;
+      else if (!CURL_NOARG_SHORT_FLAG_CHAR.test(c)) return true;
+    }
+    return shortAuthFlagIdx !== -1 && decoded.length - (shortAuthFlagIdx + 1) > 128;
+  };
   const tryContinueLine = (): boolean => {
     if (i + 1 !== curLineEnd || curLineEnd >= end) return false;
     const nextStart = nextLineStartAt(text, curLineEnd);
@@ -701,6 +1109,7 @@ function decodeShellWord(
     return true;
   };
   while (i < end) {
+    if (shouldStopEarly()) break;
     if (quote === "'" && i === curLineEnd && curLineEnd < end) {
       const nextStart = Math.min(end, nextLineStartAt(text, curLineEnd));
       for (let k = curLineEnd; k < nextStart; k += 1) {
@@ -842,28 +1251,42 @@ function visitCurlBasicAuth(
   onSecret: (valueStart: number, valueEnd: number) => boolean | void,
 ): void {
   const curl = new RegExp(CURL_COMMAND_START.source, 'gi');
-  let lineEnd = -1;
-  let quoteLineStart = 0;
-  let quoteLineEnd = -1;
-  let quotePos = 0;
-  let activeQuote: '"' | "'" | null = null;
-  let quoteIndex: CurlQuoteIndex | null = null;
+  const substCache: CommandSubstCache = { substEnd: new Map<number, number>(), unclosedSubstFrom: Infinity, lastLineStart: -1, lastLineEnd: -1 };
+  const inlineCodeState: InlineCodeLineState = { backtickLineStart: -1, backtickPos: 0, openInlineCodeTicks: 0 };
+  const spans: Array<readonly [number, number]> = [], curlPositions: Array<readonly [number, number]> = [], substStack: Array<readonly [number, number, boolean]> = [];
+  let quoteLineStart = 0, quoteLineEnd = -1, quotePos = 0, activeQuote: '"' | "'" | null = null, outerEnd = 0;
+  let cachedLineEnd = -1, cachedNullIndex: CurlQuoteIndex | null = null, cachedDoubleIndex: CurlQuoteIndex | null = null, cachedSingleIndex: CurlQuoteIndex | null = null;
+  const getQuoteIndex = (pos: number, curLineEnd: number, outerQuote: '"' | "'" | null): CurlQuoteIndex => {
+    if (curLineEnd !== cachedLineEnd) { cachedLineEnd = curLineEnd; cachedNullIndex = cachedDoubleIndex = cachedSingleIndex = null; }
+    const existing = outerQuote === null ? cachedNullIndex : (outerQuote === '"' ? cachedDoubleIndex : cachedSingleIndex);
+    if (existing !== null && pos < existing.scopeEnd) return existing;
+    const built = buildCurlQuoteIndex(text, pos, curLineEnd, outerQuote);
+    if (outerQuote === null) cachedNullIndex = built; else if (outerQuote === '"') cachedDoubleIndex = built; else cachedSingleIndex = built;
+    return built;
+  };
   let match: RegExpExecArray | null;
-  while ((match = curl.exec(text)) !== null) {
-    let i = match.index + match[0].length;
-    if (i > lineEnd) {
-      lineEnd = lineEndAt(text, i);
-      quoteIndex = null;
-    }
-    if (match.index > quoteLineEnd) {
-      quoteLineStart = lineStartAt(text, match.index);
-      quoteLineEnd = lineEnd;
-      quotePos = quoteLineStart;
-      activeQuote = null;
-    }
-    while (quotePos < match.index) {
+  while ((match = curl.exec(text)) !== null) curlPositions.push([match.index, match[0].length]);
+  if (curlPositions.length === 0) return;
+  const recordNestedSpan = (foundSubsts: Array<readonly [number, number, boolean]>, s: number, e: number, sawSubst: boolean, sawQuote: boolean): void => {
+    if (!sawSubst && !sawQuote) return;
+    const f = text[s]!, l = text[e - 1]!;
+    let subS = s, subE = e;
+    if ((f === '"' || f === "'") && l === f && e - s >= 2) { subS = s + 1; subE = e - 1; }
+    else if (f === '\\' && (text[s + 1] === '"' || text[s + 1] === "'") && e - s >= 4 && text[e - 2] === '\\' && l === text[s + 1]) { subS = s + 2; subE = e - 2; }
+    else if (sawQuote && (l === '"' || l === "'")) subE = e - 1;
+    foundSubsts.push([subS, subE, !sawSubst]);
+  };
+  for (const [matchIndex, matchLen] of curlPositions) {
+    while (substStack.length > 0 && substStack[substStack.length - 1]![1] <= matchIndex) substStack.pop();
+    const topSubst = substStack.length > 0 && substStack[substStack.length - 1]![0] <= matchIndex ? substStack[substStack.length - 1]! : null;
+    if (topSubst === null && matchIndex < outerEnd) continue;
+    const scopeLimit = topSubst !== null && topSubst[2] ? topSubst[1] : text.length;
+    let i = matchIndex + matchLen;
+    if (matchIndex > quoteLineEnd || matchIndex < quoteLineStart) { quoteLineStart = lineStartAt(text, matchIndex); quoteLineEnd = lineEndAt(text, matchIndex); quotePos = quoteLineStart; activeQuote = null; }
+    let lineStart = quoteLineStart, lineEnd = Math.min(quoteLineEnd, scopeLimit);
+    while (quotePos < matchIndex) {
       const qch = text[quotePos]!;
-      if (qch === '\\' && quotePos + 1 < match.index && activeQuote !== "'") {
+      if (qch === '\\' && quotePos + 1 < matchIndex && activeQuote !== "'") {
         quotePos += 2;
         continue;
       }
@@ -876,73 +1299,123 @@ function visitCurlBasicAuth(
       }
       quotePos += 1;
     }
-    const outerQuote = activeQuote;
-    if (quoteIndex === null || i >= quoteIndex.scopeEnd || quoteIndex.outerQuote !== outerQuote) {
-      quoteIndex = buildCurlQuoteIndex(text, i, lineEnd, outerQuote);
-    }
-    while (i < lineEnd) {
-      while (i < lineEnd && (text[i] === ' ' || text[i] === '\t')) i += 1;
-      if (i >= lineEnd) break;
+    const outerQuote = activeQuote, openMarkdownTicks = openInlineCodeTicksAt(text, quoteLineStart, matchIndex, inlineCodeState);
+    let quoteIndex = getQuoteIndex(i, lineEnd, outerQuote), pendingAttachedPrefix = false;
+    const foundSubsts: Array<readonly [number, number, boolean]> = [], openSubsts: Array<{ readonly end: number; readonly attachedPrefix: boolean }> = [];
+    while (i < lineEnd || (openSubsts.length > 0 && lineEnd < openSubsts[openSubsts.length - 1]!.end)) {
+      while (openSubsts.length > 0 && i >= openSubsts[openSubsts.length - 1]!.end) openSubsts.pop();
+      if (i >= lineEnd) {
+        if (openSubsts.length === 0 || lineEnd >= scopeLimit) break;
+        const ns = nextLineStartAt(text, lineEnd);
+        if (ns >= scopeLimit || ns >= openSubsts[openSubsts.length - 1]!.end) { openSubsts.length = 0; break; }
+        const ne = Math.min(lineEndAt(text, ns), scopeLimit); if (isDigestBoundaryLine(text, ns, ne)) break;
+        i = lineStart = ns; lineEnd = ne; quoteIndex = getQuoteIndex(i, lineEnd, outerQuote); pendingAttachedPrefix = false; continue;
+      }
+      const wsStart = i; while (i < lineEnd && (text[i] === ' ' || text[i] === '\t')) i += 1;
+      if (i > wsStart) pendingAttachedPrefix = false;
+      if (i >= lineEnd) continue;
       const ch = text[i]!;
-      if (ch === '\\' && i + 1 === lineEnd && lineEnd < text.length) {
-        const nextStart = nextLineStartAt(text, lineEnd);
-        const nextEnd = lineEndAt(text, nextStart);
-        if (isDigestBoundaryLine(text, nextStart, nextEnd)) break;
-        i = nextStart;
-        lineEnd = nextEnd;
-        quoteIndex = buildCurlQuoteIndex(text, i, lineEnd, outerQuote);
+      if (ch === '\\' && i + 1 === lineEnd && lineEnd < scopeLimit) {
+        const ns = nextLineStartAt(text, lineEnd), ne = Math.min(lineEndAt(text, ns), scopeLimit);
+        if (ns >= scopeLimit || isDigestBoundaryLine(text, ns, ne)) break;
+        i = lineStart = ns; lineEnd = ne; quoteIndex = getQuoteIndex(i, lineEnd, outerQuote); continue;
+      }
+      if (ch === '$' && i + 1 < lineEnd && text[i + 1] === '(') {
+        const se = scanBalancedCommandSubst(text, i, outerQuote, substCache, lineStart, lineEnd);
+        if (se !== -1) openSubsts.push({ end: Math.min(se, scopeLimit), attachedPrefix: pendingAttachedPrefix });
+        pendingAttachedPrefix = false; i += 2; continue;
+      }
+      if (ch === ')' || ch === ';' || ch === '|' || ch === '&') {
+        if (openSubsts.length === 0) break;
+        const closedAttached = ch === ')' && i + 1 === openSubsts[openSubsts.length - 1]!.end ? openSubsts.pop()!.attachedPrefix : false;
+        i += 1;
+        if (closedAttached && i < lineEnd) {
+          if (text[i] === '$' && i + 1 < lineEnd && text[i + 1] === '(') { pendingAttachedPrefix = true; continue; }
+          if (!' \t;|&)`'.includes(text[i]!) && !isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) {
+            if (i >= quoteIndex.scopeEnd) quoteIndex = getQuoteIndex(i, lineEnd, outerQuote);
+            const sx = scanShellArgEnd(text, i, lineStart, lineEnd, outerQuote, quoteIndex, substCache, openMarkdownTicks, scopeLimit, false, getQuoteIndex);
+            lineStart = sx.lineStart; lineEnd = sx.lineEnd; quoteIndex = sx.quoteIndex;
+            recordNestedSpan(foundSubsts, i, sx.end, sx.sawSubst, sx.sawQuote);
+            pendingAttachedPrefix = sx.end + 1 < lineEnd && text[sx.end] === '$' && text[sx.end + 1] === '(';
+            i = Math.max(sx.end, i + 1);
+          }
+        }
         continue;
       }
-      if (ch === ';' || ch === '|' || ch === '`' || ch === '&' || ch === ')') break;
+      if (ch === '#' && openSubsts.length > 0) { i = lineEnd; continue; }
+      if (ch === '`') {
+        const bt = scanBalancedBacktickSubst(text, i, lineEnd, outerQuote, openMarkdownTicks); if (bt === null) break;
+        foundSubsts.push([i, bt.end, false]); i = bt.end;
+        if (bt.lineEnd !== lineEnd) { lineStart = lineStartAt(text, i); lineEnd = Math.min(bt.lineEnd, scopeLimit); quoteIndex = getQuoteIndex(i, lineEnd, outerQuote); }
+        continue;
+      }
       if (isOuterQuoteTerminator(text, i, lineEnd, outerQuote)) break;
       if (outerQuote === null && (ch === '"' || ch === "'") && isUncapturedEnclosingQuote(text, i, lineEnd, ch, quoteIndex)) {
         break;
       }
       if (i >= quoteIndex.scopeEnd) {
-        quoteIndex = buildCurlQuoteIndex(text, i, lineEnd, outerQuote);
+        quoteIndex = getQuoteIndex(i, lineEnd, outerQuote);
       }
       const tokenStartQuoteIndex = quoteIndex;
-      const token = scanShellArgEnd(text, i, lineEnd, outerQuote, tokenStartQuoteIndex);
+      const tokenStartLineEnd = lineEnd;
+      const token = scanShellArgEnd(text, i, lineStart, lineEnd, outerQuote, tokenStartQuoteIndex, substCache, openMarkdownTicks, scopeLimit, false, getQuoteIndex);
+      lineStart = token.lineStart;
       lineEnd = token.lineEnd;
       quoteIndex = token.quoteIndex;
       if (token.end <= i) {
         i += 1;
         continue;
       }
-      const word = decodeShellWord(text, i, token.end, outerQuote, tokenStartQuoteIndex);
+      const word = decodeShellWord(text, i, token.end, outerQuote, tokenStartQuoteIndex, tokenStartLineEnd, true);
       const matched = matchCurlAuthFlag(word.decoded, word.rawOffsets);
+      const atInlineSubst = token.end + 1 < lineEnd && text[token.end] === '$' && text[token.end + 1] === '(';
+      const inlineSubstStart = atInlineSubst ? (matched?.kind === 'inline' ? matched.valueStart : (matched === null && CURL_VALUE_LONG_FLAGS.some(f => word.decoded === `${f}=`) ? token.end : -1)) : -1;
+      if (inlineSubstStart !== -1) {
+        const ext = scanShellArgEnd(text, token.end, lineStart, lineEnd, outerQuote, quoteIndex, substCache, openMarkdownTicks, scopeLimit, true, getQuoteIndex);
+        lineStart = ext.lineStart; lineEnd = ext.lineEnd; quoteIndex = ext.quoteIndex; i = ext.end;
+        if (ext.end > inlineSubstStart) spans.push([inlineSubstStart, ext.end]);
+        continue;
+      }
       if (matched !== null) {
         if (matched.kind === 'inline') {
           i = token.end;
           if (matched.decodedValue.length > 0 && !ABSENT_ASSIGNMENT_VALUE.test(matched.decodedValue)) {
-            if (onSecret(matched.valueStart, token.end) === false) return;
+            spans.push([matched.valueStart, token.end]);
           }
           continue;
         }
         const nextVal = advanceCurlValueStart(text, token.end, lineEnd);
         if (nextVal.lineEnd !== lineEnd) {
-          lineEnd = nextVal.lineEnd;
-          quoteIndex = buildCurlQuoteIndex(text, nextVal.valueStart, lineEnd, outerQuote);
+          lineStart = lineStartAt(text, nextVal.valueStart);
+          lineEnd = Math.min(nextVal.lineEnd, scopeLimit);
+          quoteIndex = getQuoteIndex(nextVal.valueStart, lineEnd, outerQuote);
         }
         if (nextVal.valueStart < lineEnd) {
           const valCh = text[nextVal.valueStart]!;
-          if (valCh === ';' || valCh === '|' || valCh === '`' || valCh === '&' || valCh === ')'
-            || isOuterQuoteTerminator(text, nextVal.valueStart, lineEnd, outerQuote)) {
+          if (valCh === ';' || valCh === '|' || valCh === '&' || valCh === ')'
+            || isOuterQuoteTerminator(text, nextVal.valueStart, lineEnd, outerQuote)
+            || (valCh === '`' && scanBalancedBacktickSubst(text, nextVal.valueStart, lineEnd, outerQuote, openMarkdownTicks) === null)) {
             i = nextVal.valueStart;
             continue;
           }
           if (nextVal.valueStart >= quoteIndex.scopeEnd) {
-            quoteIndex = buildCurlQuoteIndex(text, nextVal.valueStart, lineEnd, outerQuote);
+            quoteIndex = getQuoteIndex(nextVal.valueStart, lineEnd, outerQuote);
           }
           const valStartQuoteIndex = quoteIndex;
-          const val = scanShellArgEnd(text, nextVal.valueStart, lineEnd, outerQuote, valStartQuoteIndex);
+          const valStartLineEnd = lineEnd;
+          const val = scanShellArgEnd(text, nextVal.valueStart, lineStart, lineEnd, outerQuote, valStartQuoteIndex, substCache, openMarkdownTicks, scopeLimit, true, getQuoteIndex);
+          lineStart = val.lineStart;
           lineEnd = val.lineEnd;
           quoteIndex = val.quoteIndex;
           i = val.end;
           if (val.end > nextVal.valueStart) {
-            const decodedVal = decodeShellWord(text, nextVal.valueStart, val.end, outerQuote, valStartQuoteIndex).decoded;
-            if (decodedVal.length > 0 && !ABSENT_ASSIGNMENT_VALUE.test(decodedVal)) {
-              if (onSecret(nextVal.valueStart, val.end) === false) return;
+            const isSubstVal = val.sawSubst && ((text[nextVal.valueStart] === '$' && text[nextVal.valueStart + 1] === '(') || text[nextVal.valueStart] === '`');
+            if (isSubstVal) spans.push([nextVal.valueStart, val.end]);
+            else {
+              const decodedVal = decodeShellWord(text, nextVal.valueStart, val.end, outerQuote, valStartQuoteIndex, valStartLineEnd).decoded;
+              if (decodedVal.length > 0 && !ABSENT_ASSIGNMENT_VALUE.test(decodedVal)) {
+                spans.push([nextVal.valueStart, val.end]);
+              }
             }
           }
           continue;
@@ -950,10 +1423,22 @@ function visitCurlBasicAuth(
         i = nextVal.valueStart;
         continue;
       }
+      recordNestedSpan(foundSubsts, i, token.end, token.sawSubst, token.sawQuote);
+      pendingAttachedPrefix = atInlineSubst && word.decoded.length > 0;
       i = token.end;
     }
-    curl.lastIndex = Math.max(i, match.index + match[0].length);
+    if (topSubst === null && i > outerEnd) outerEnd = i;
+    const parentEnd = topSubst !== null ? topSubst[1] : text.length;
+    for (let k = foundSubsts.length - 1; k >= 0; k -= 1) { const [s, e, b] = foundSubsts[k]!; const ce = Math.min(e, parentEnd); if (ce - s >= 5) substStack.push([s, ce, b]); }
   }
+  if (spans.length === 0) return;
+  if (spans.length > 1) spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let [curStart, curEnd] = spans[0]!;
+  for (let k = 1; k < spans.length; k += 1) {
+    const [ns, ne] = spans[k]!;
+    if (ns <= curEnd) { if (ne > curEnd) curEnd = ne; } else { if (onSecret(curStart, curEnd) === false) return; curStart = ns; curEnd = ne; }
+  }
+  onSecret(curStart, curEnd);
 }
 
 function redactCurlBasicAuth(text: string): string {
@@ -969,28 +1454,24 @@ function redactCurlBasicAuth(text: string): string {
 }
 
 function visitSecretAssignments(
-  text: string,
-  header: RegExp,
-  notificationProse: boolean,
+  text: string, header: RegExp,
+  options: { readonly caseInsensitiveKeys: boolean; readonly allowQuotedKeys: boolean; readonly notificationProse: boolean },
   onSecret: (valueStart: number, valueEnd: number) => boolean | void,
 ): void {
-  let lineStart = 0;
-  let lineEnd = -1;
-  const quoteState: QuoteScanState = {
-    unclosedDoubleFrom: Infinity,
-    unclosedSingleFrom: Infinity,
-    unclosedBacktickFrom: Infinity,
-  };
-  let match: RegExpExecArray | null;
-  while ((match = header.exec(text)) !== null) {
-    const valueStart = match.index + match[0].length;
-    if (valueStart > lineEnd) {
-      lineStart = lineStartAt(text, valueStart);
-      lineEnd = lineEndAt(text, valueStart);
-    }
-    const headerLineStart = match.index >= lineStart ? lineStart : lineStartAt(text, match.index);
-    const scanned = scanAssignmentValue(text, valueStart, headerLineStart, lineEnd, notificationProse, quoteState);
-    header.lastIndex = Math.max(scanned.end, valueStart);
+  const splitMatches = findSplitContinuationAssignments(text, options.caseInsensitiveKeys, options.allowQuotedKeys, options.notificationProse);
+  const state = createAssignmentScanState(text);
+  let splitIdx = 0, lineStart = 0, lineEnd = -1, cursor = 0, regexMatch: RegExpExecArray | null = header.exec(text);
+  while (regexMatch !== null || splitIdx < splitMatches.length) {
+    while (splitIdx < splitMatches.length && splitMatches[splitIdx]!.index < cursor) splitIdx += 1;
+    const split = splitIdx < splitMatches.length ? splitMatches[splitIdx]! : null;
+    let matchIndex: number, valueStart: number, pickedRegex = false;
+    if (split !== null && (regexMatch === null || split.index < regexMatch.index)) { matchIndex = split.index; valueStart = split.valueStart; splitIdx += 1; }
+    else if (regexMatch !== null) { matchIndex = regexMatch.index; valueStart = regexMatch.index + regexMatch[0].length; pickedRegex = true; }
+    else break;
+    if (valueStart > lineEnd) { lineStart = lineStartAt(text, valueStart); lineEnd = lineEndAt(text, valueStart); }
+    const scanned = scanAssignmentValue(text, valueStart, matchIndex >= lineStart ? lineStart : lineStartAt(text, matchIndex), lineEnd, options.notificationProse, state);
+    cursor = Math.max(scanned.end, valueStart);
+    if (pickedRegex || (regexMatch !== null && regexMatch.index < cursor)) { header.lastIndex = cursor; regexMatch = header.exec(text); }
     if (scanned.value.length === 0 || ABSENT_ASSIGNMENT_VALUE.test(scanned.value)) continue;
     if (onSecret(scanned.start, scanned.end) === false) return;
   }
@@ -1006,7 +1487,7 @@ function visitSecretAssignments(
 export function redactSecretAssignments(text: string, options: RedactSecretAssignmentsOptions = {}): string {
   let out = '';
   let cursor = 0;
-  visitSecretAssignments(text, buildAssignmentHeaderRegex(options), options.notificationProse === true, (valueStart, valueEnd) => {
+  visitSecretAssignments(text, buildAssignmentHeaderRegex(options), { caseInsensitiveKeys: options.caseInsensitiveKeys === true, allowQuotedKeys: options.allowQuotedKeys === true, notificationProse: options.notificationProse === true }, (valueStart, valueEnd) => {
     out += text.slice(cursor, valueStart);
     out += '[REDACTED]';
     cursor = valueEnd;
@@ -1031,7 +1512,7 @@ export function containsSecret(text: string): boolean {
     return false;
   });
   if (found) return true;
-  visitSecretAssignments(text, new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g'), false, () => {
+  visitSecretAssignments(text, new RegExp(SECRET_ASSIGNMENT_HEADER.source, 'g'), { caseInsensitiveKeys: false, allowQuotedKeys: false, notificationProse: false }, () => {
     found = true;
     return false;
   });

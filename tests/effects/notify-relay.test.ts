@@ -1059,6 +1059,197 @@ describe('notify relay', () => {
     } finally { f.cleanup(); }
   });
 
+  test('hardens secret-patterns against inline-code empty assignments, odd-backslash continuations, non-colliding structured assignments, and nested/quoted curl (#4213)', () => {
+    const prose = { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true } as const;
+    const bareProse = { notificationProse: true } as const;
+
+    // 1. Inline-code empty and quoted boundaries preserve later Markdown while redacting directly attached credentials.
+    for (const preserved of [
+      'Set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`',
+      'Set ``PASSWORD=`` locally before testing.\n## Acceptance\n`bun run check:type`',
+      'Set `PASSWORD= ` locally before testing.\n## Acceptance\n`bun run check:type`',
+      'Set `PASSWORD=""` locally before testing.\n## Acceptance\n`bun run check:type`',
+      'Set `PASSWORD=`. Locally before testing.\n## Acceptance\n`bun run check:type`',
+      'Set `PASSWORD=`**',
+      'Run `bun run check:type` and check `NODE_ENV=test`',
+    ]) {
+      expect(redactSecretAssignments(preserved, bareProse)).toBe(preserved);
+      const proseOut = redactSecretAssignments(preserved, prose);
+      if (preserved.includes('## Acceptance')) {
+        expect(proseOut).toContain('## Acceptance\n`bun run check:type`');
+      } else {
+        expect(proseOut).toBe(preserved);
+      }
+      if (!preserved.includes('`PASSWORD=` ')) expect(proseOut).toBe(preserved);
+      expect(containsSecret(preserved)).toBe(false);
+    }
+    for (const attached of [
+      'Use `PASSWORD=`demo_sec_4213',
+      'Use `PASSWORD=`-demo_sec_4213',
+      'Use `PASSWORD=`**demo_sec_4213**',
+      'Use ``PASSWORD=``**demo_sec_4213**',
+      'Use `PASSWORD="a"`demo_sec_4213',
+      'Use ``PASSWORD="a"``demo_sec_4213',
+      '- Test: `API_TOKEN=` `demo_sec_4213 ./verify.sh`',
+      '- Test: `API_TOKEN=`; `demo_sec_4213`; `./verify.sh`',
+      '- Test: `API_TOKEN=`<!-- split -->`demo_sec_4213`',
+      '- Test: `API_TOKEN=`<!--\nsplit\n-->`demo_sec_4213`',
+    ]) {
+      expect(containsSecret(attached)).toBe(true);
+      expect(redactSecretAssignments(attached, prose)).not.toContain('demo_sec_4213');
+    }
+
+    // 2. Odd-backslash shell line continuations redact split keys, values, and curl options; even `\\`, blank lines, and digest boundaries do not continue.
+    for (const cont of [
+      'PASSWORD=prefix\\\r\ndemo_sec_4213',
+      'PASSWORD=prefix\\\ndemo_sec_4213',
+      'PASSWORD="prefix\\\r\ndemo_sec_4213"',
+      'PASS\\\nWORD=demo_sec_4213',
+      'PASS\\\r\nWORD=demo_sec_4213',
+      'PASS\\\\\\\nWORD=demo_sec_4213',
+      'PASSWORD\\\n=demo_sec_4213',
+    ]) {
+      expect(containsSecret(cont)).toBe(true);
+      expect(redactSecretAssignments(cont)).not.toContain('demo_sec_4213');
+      expect(redactSecretAssignments(cont, prose)).not.toContain('demo_sec_4213');
+    }
+    for (const noCont of [
+      'PASS\\\\\nWORD=not_secret',
+      'PASS\\\n\nWORD=not_secret',
+      'PASS\\\n   Recommendation: ok\nWORD=not_secret',
+    ]) {
+      expect(containsSecret(noCont)).toBe(false);
+      expect(redactSecretAssignments(noCont, prose)).toBe(noCont);
+    }
+    const evenBackslashVal = 'PASSWORD=demo_sec_4213\\\\\n## Acceptance\nVerify startup.';
+    expect(redactSecretAssignments(evenBackslashVal, prose)).toBe('PASSWORD=[REDACTED]\n## Acceptance\nVerify startup.');
+    expect(replaceSecrets('curl --proxy-\\\nuser $(printf %s u:demo_sec_4213) https://svc.example/')).toBe('curl --proxy-\\\nuser [REDACTED] https://svc.example/');
+    expect(replaceSecrets('curl --proxy-\\\r\nuser $(printf %s u:demo_sec_4213) https://svc.example/')).toBe('curl --proxy-\\\r\nuser [REDACTED] https://svc.example/');
+    expect(replaceSecrets('curl \\\n--user u:demo_sec_4213 https://svc.example/')).toBe('curl \\\n--user [REDACTED] https://svc.example/');
+
+    // 3. Non-colliding structured Python/JS assignments: strict `=` subscripts, balanced `(...)`, template main-parity, trailing/indented `+`, and zero Markdown tail collisions.
+    for (const [label, sample, preserveAccept] of [
+      ['os.environ double', 'os.environ["PASSWORD"] = "demo_sec_4213"', true],
+      ['os.environ single', "os.environ['PASSWORD'] = 'demo_sec_4213'", true],
+      ['process.env double', 'process.env["PASSWORD"] = "demo_sec_4213"', true],
+      ['process.env single', "process.env['PASSWORD'] = 'demo_sec_4213'", true],
+      ['process.env backtick', 'process.env[`API_KEY`] = `demo_sec_4213`', true],
+      ['python paren adjacent', "PASSWORD = (\n  'prefix'\n  'demo_sec_4213'\n)\n## Acceptance\nVerify startup.", true],
+      ['python paren block comment', 'const PASSWORD = (\n  /* ); */\n  "prefix" + "demo_sec_4213"\n);\n## Acceptance\nVerify startup.', true],
+      ['python triple quote', 'PASSWORD = """\nline1\ndemo_sec_4213\n"""\n## Acceptance\nVerify startup.', true],
+      ['same-line adjacent', "PASSWORD = 'prefix' 'demo_sec_4213'\n## Acceptance\nVerify startup.", true],
+      ['same-line ??', 'const PASSWORD = "prefix" ?? "demo_sec_4213";\n## Acceptance\nVerify startup.', true],
+      ['trailing + with comment', "const PASSWORD = 'prefix' +\n  // split\n  'demo_sec_4213';\n## Acceptance\nVerify startup.", true],
+      ['trailing + identifier', 'const PASSWORD = "a"\n  + "b" +\n  demo_sec_4213;', false],
+      ['indented + quoted', 'PASSWORD = ""\n  + "ghp_abcdef1234567890demo_sec_4213"', true],
+      ['indented + quoted non-empty', 'API_TOKEN = "ghp_"\n  + "abcdef1234567890demo_sec_4213"', true],
+      ['indented + paren', 'PASSWORD = ""\n  + ("demo_sec_4213")', true],
+      ['const leading +', 'const PASSWORD = ""\n  + "demo_sec_4213";\n## Acceptance\nVerify startup.', true],
+      ['fenced indented +', '```js\nPASSWORD = ""\n  + "demo_sec_4213"\n```\n## Acceptance\nVerify startup.', true],
+      ['template Unicode/shell main parity', 'const PASSWORD = `${π / 2}/\ndemo_sec_4213`;', false],
+      ['template of/2 main parity', 'const PASSWORD = `${of / 2}/\ndemo_sec_4213`;', false],
+      ['template shell param main parity', 'PASSWORD=`echo ${part//old/new}\ndemo_sec_4213`', false],
+      ['+ part ?.concat main parity', 'const PASSWORD = "prefix" + part\n  ?.concat("demo_sec_4213");', false],
+      ['chained + part ?.concat', 'const PASSWORD = "a"\n  + "b" + part\n?.concat("demo_sec_4213");', false],
+    ] as const) {
+      expect(containsSecret(sample), label).toBe(true);
+      const out = redactSecretAssignments(sample, prose);
+      expect(out, label).not.toContain('demo_sec_4213');
+      if (preserveAccept && sample.includes('## Acceptance')) expect(out, label).toContain('Verify startup.');
+    }
+    expect(redactSecretAssignments('const PASSWORD = "a" +\n  demo_sec_4213;')).not.toContain('demo_sec_4213');
+    for (const benignRead of [
+      'const value = useEnv ? process.env["PASSWORD"] : "" // Leave empty\n## Acceptance\nVerify startup.',
+      'if (process.env["PASSWORD"] === undefined) return;\n## Acceptance\nVerify startup.',
+      'if os.environ["PASSWORD"] == "":\n    pass\n## Acceptance\nVerify startup.',
+    ]) {
+      expect(containsSecret(benignRead)).toBe(false);
+      expect(redactSecretAssignments(benignRead, prose)).toBe(benignRead);
+    }
+    for (const tail of [
+      '- item', '- Restart', '> Note: keep defaults', '<details><summary>more</summary></details>',
+      '*emphasis*', '| a | b |', '(parenthetical)', '`inline code`', '=== heading',
+      '+ Enable logging', '+ Enable logging; keep defaults', '+ "quoted text"', '+ `bun run check:type`',
+      '+ (parenthesized phrase)', 'in this case', 'instanceof check', '[docs](https://example.com)',
+    ]) {
+      const afterEmpty = `PASSWORD=""\n${tail}\n\n## Acceptance\nVerify startup.`;
+      expect(redactSecretAssignments(afterEmpty, prose), tail).toBe(afterEmpty);
+      const afterIndentedCode = `Setup:\n\n    const PASSWORD = ""\n      + ""\n\n${tail}\n\n## Acceptance\nVerify startup.`;
+      const indentedOut = redactSecretAssignments(afterIndentedCode, prose);
+      expect(indentedOut, tail).toContain(tail);
+      expect(indentedOut, tail).toContain('Verify startup.');
+      const afterEstablished = `const PASSWORD = "a"\n  + "b"\n${tail}\n\n## Acceptance\nVerify startup.`;
+      const estOut = redactSecretAssignments(afterEstablished, prose);
+      expect(estOut, tail).not.toContain('"a"');
+      expect(estOut, tail).toContain('Verify startup.');
+    }
+    for (const proseTail of [
+      'PASSWORD=""\n  + Enable logging\n## Acceptance\nVerify startup.',
+      'PASSWORD=""\n  + "foo" enables logging\n## Acceptance\nVerify startup.',
+      'PASSWORD=""\n  + (optional) enable logging\n## Acceptance\nVerify startup.',
+      'PASSWORD=""\n  + `bun run check:type`\n  + Enable logging; keep defaults\n## Acceptance\nVerify startup.',
+    ]) {
+      expect(redactSecretAssignments(proseTail, prose)).toBe(proseTail);
+    }
+    expect(redactSecretAssignments('PASSWORD = "demo_sec_4213" +\n## Acceptance\nVerify startup.', prose)).toContain('Verify startup.');
+    expect(redactSecretAssignments('PASSWORD = (\n  demo_val\n## Acceptance\nVerify startup.', prose)).toContain('Verify startup.');
+
+    // 4. Nested & quoted curl auth redaction, >128 short clusters, and attached URL-suffix preservation.
+    for (const [raw, expected] of [
+      ['curl $(echo --user admin:s3cret) https://x', 'curl $(echo --user [REDACTED]) https://x'],
+      ['curl $( --user admin:s3cret https://x', 'curl $( --user [REDACTED] https://x'],
+      ['curl $(curl $(echo --user admin:s3cret) https://y)', 'curl $(curl $(echo --user [REDACTED]) https://y)'],
+      ['curl $(echo --proxy-user p:s) https://x', 'curl $(echo --proxy-user [REDACTED]) https://x'],
+      ['curl $(echo --oauth2-bearer tok123) https://x', 'curl $(echo --oauth2-bearer [REDACTED]) https://x'],
+      ['curl $(echo -b sid=abc) https://x', 'curl $(echo -b [REDACTED]) https://x'],
+      ['curl $(curl --user $(printf %s user:secret) ...) https://b.example/', 'curl $(curl --user [REDACTED] ...) https://b.example/'],
+      ['curl $(\n  curl --user $(printf %s user:secret) https://a.example/\n) https://b.example/', 'curl $(\n  curl --user [REDACTED] https://a.example/\n) https://b.example/'],
+      ['curl $((1 + 2)) --user admin:s3cret https://x', 'curl $((1 + 2)) --user [REDACTED] https://x'],
+      ["curl '--user'=$(printf %s user:secret) https://svc.example/", "curl '--user'=[REDACTED] https://svc.example/"],
+      ['curl "--proxy-user"=user:secret https://svc.example/', 'curl "--proxy-user"=[REDACTED] https://svc.example/'],
+      ['curl --user=alice:$(printf %s secret) https://svc.example/', 'curl --user=[REDACTED] https://svc.example/'],
+      ['curl -u$(printf %s user:secret) https://svc.example/', 'curl -u[REDACTED] https://svc.example/'],
+      ['curl --user $(cat <<EOF\nstart\\\nEOF start)\nuser:secret\nEOF\n) https://svc.example/', 'curl --user [REDACTED] https://svc.example/'],
+      [`curl -${'v'.repeat(128)}u user:secret https://svc.example/`, `curl -${'v'.repeat(128)}u [REDACTED] https://svc.example/`],
+      [`curl -${'v'.repeat(127)}uuser:secret https://svc.example/`, `curl -${'v'.repeat(127)}u[REDACTED] https://svc.example/`],
+      [`curl $(echo x) -d 'curl --user user:secret https://a' https://b`, `curl $(echo x) -d 'curl --user [REDACTED] https://a' https://b`],
+      [`curl $(curl -d 'curl --user user:secret https://c' https://b) https://a`, `curl $(curl -d 'curl --user [REDACTED] https://c' https://b) https://a`],
+      ["curl $(echo x) -d 'curl \\\n  --user user:secret \\\n  https://a' https://b", "curl $(echo x) -d 'curl \\\n  --user [REDACTED] \\\n  https://a' https://b"],
+      ['curl `curl --user user:secret https://a.example/` https://b.example/', 'curl `curl --user [REDACTED] https://a.example/` https://b.example/'],
+      ["curl ''$(true)--user admin:s3cret https://x", "curl ''$(true)--user [REDACTED] https://x"],
+      ['curl https://example.test/$(echo --user admin:s3cret)--user https://example.test/status', 'curl https://example.test/$(echo --user [REDACTED])--user https://example.test/status'],
+    ] as const) {
+      expect(replaceSecrets(raw)).toBe(expected);
+      expect(containsSecret(raw)).toBe(true);
+    }
+    for (const benignCurl of [
+      'curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status',
+      'curl https://example.test/$((1 + 2))--user https://example.test/status',
+    ]) {
+      expect(replaceSecrets(benignCurl)).toBe(benignCurl);
+      expect(containsSecret(benignCurl)).toBe(false);
+    }
+
+    // 5. Linear O(N) timing guards on 64 KiB adversarial payloads.
+    for (const stress of [
+      'curl $(' .repeat(4000),
+      'curl -s $(\n'.repeat(4000),
+      'curl $(\n'.repeat(8000) + ')'.repeat(8000),
+      'PASSWORD=(\n'.repeat(4000),
+      'PASSWORD="""\n'.repeat(4000),
+      'A\\\n'.repeat(16000) + 'B=1',
+      'API_TOKEN=`<!-- x '.repeat(4000) + '\n   Recommendation: ok\n-->',
+      `${'a.'.repeat(2000)}x\n${'PASSWORD=""\n'.repeat(4000)}`,
+      `PASSWORD=${' '.repeat(60000)}`,
+      `curl $(echo x) -d 'curl --user u:p https://a'\n`.repeat(2000),
+    ]) {
+      const t0 = performance.now();
+      redactSecretAssignments(stress, prose);
+      replaceSecrets(stress);
+      expect(performance.now() - t0).toBeLessThan(300);
+    }
+  });
+
   test('postNotifyEventDetailed records confirmed chunk counts on mid-stream Discord failure and resumes via skip_chunks without replaying prefix chunks', async () => {
     const f = relayFixture();
     let discordCalls = 0;

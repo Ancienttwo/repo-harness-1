@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, renderReviewInputDocument, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
+import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, redactReviewInputText, renderReviewInputDocument, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
 import { ensureReviewInputExclude, ensureWorktreeReviewInputFile, executeReview, matchingWorkerTerminals, OPEN_REVIEW_THREADS_PAGE_CAP, planReviewSeatPool, readGhIssueBody, readGhPullRequestBody, readOpenReviewThreads, runReview, withReviewLock, type ReviewPorts } from '../src/effects/board/review';
 import { recordPluginSelection } from './helpers/install-ownership';
 import { shellQuote } from '../src/core/shell-quote';
@@ -2944,4 +2944,72 @@ test('readGhPullRequestBody and readGhIssueBody normalize null REST bodies to em
   expect(readGhIssueBody(withPayload({ title: 'Filled', body: 'Details' }), 10)).toEqual({ status: 'observed', issue: 10, title: 'Filled', body: 'Details' });
   expect(readGhIssueBody(withPayload({ title: 'Missing' }), 10)).toMatchObject({ status: 'unavailable', issue: 10 });
   expect(readGhIssueBody(withPayload({ title: 'Bad', body: ['nope'] }), 10)).toMatchObject({ status: 'unavailable', issue: 10 });
+});
+
+test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213 secret-patterns hardening without truncating Markdown Acceptance sections', () => {
+  const proseDoc = [
+    'Set `PASSWORD=` locally before testing.',
+    'Set ``PASSWORD=`` and `PASSWORD= ` locally too.',
+    'Run `bun run check:type` and check `NODE_ENV=test`.',
+    'const value = useEnv ? process.env["PASSWORD"] : "" // Leave empty',
+    'if (process.env["PASSWORD"] === undefined) return;',
+    'if os.environ["PASSWORD"] == "": pass',
+    '',
+    '    const PASSWORD = ""',
+    '      + ""',
+    '',
+    '- Restart',
+    '+ Enable logging; keep defaults',
+    '+ "quoted text"',
+    '+ `bun run check:type`',
+    'curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status',
+    '',
+    '## Acceptance',
+    '`bun run check:type`',
+  ].join('\n');
+  const redactedProse = redactReviewInputText(proseDoc);
+  expect(redactedProse).toContain('Set ``PASSWORD=`` and `PASSWORD= ` locally too.');
+  expect(redactedProse).toContain('Run `bun run check:type` and check `NODE_ENV=test`.');
+  expect(redactedProse).toContain('process.env["PASSWORD"] : ""');
+  expect(redactedProse).toContain('- Restart');
+  expect(redactedProse).toContain('+ Enable logging; keep defaults');
+  expect(redactedProse).toContain('+ "quoted text"');
+  expect(redactedProse).toContain('curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status');
+  expect(redactedProse).toContain('## Acceptance\n`bun run check:type`');
+
+  const secretBody = [
+    'Use `PASSWORD=`**demo_sec_review** and `PASSWORD="a"`demo_sec_review',
+    'PASSWORD=prefix\\\r\ndemo_sec_review',
+    'PASS\\\nWORD=demo_sec_review',
+    'os.environ["PASSWORD"] = "demo_sec_review"',
+    "process.env['PASSWORD'] = 'demo_sec_review'",
+    "PASSWORD = (\n  'prefix'\n  'demo_sec_review'\n)",
+    'PASSWORD = ""\n  + "ghp_abcdef1234567890demo_sec_review"',
+    'API_TOKEN = "ghp_"\n  + "abcdef1234567890demo_sec_review"',
+    'curl --proxy-\\\nuser $(printf %s u:demo_sec_review) https://svc.example/',
+    'curl $(curl --user $(printf %s user:demo_sec_review) ...) https://b.example/',
+    'curl $(echo --user admin:demo_sec_review) https://x',
+    'curl $( --user admin:demo_sec_review https://x',
+    "curl '--user'=$(printf %s user:demo_sec_review) https://svc.example/",
+    `curl $(echo x) -d 'curl --user user:demo_sec_review https://a' https://b`,
+    `curl -${'v'.repeat(128)}u user:demo_sec_review https://svc.example/`,
+    '',
+    '## Acceptance',
+    '`bun run check:type`',
+  ].join('\n');
+  expect(redactReviewInputText(secretBody)).not.toContain('demo_sec_review');
+  expect(redactReviewInputText(secretBody)).toContain('## Acceptance\n`bun run check:type`');
+
+  const rendered = renderReviewInputDocument({
+    pr: 4227,
+    round: 1,
+    head_sha: SHA,
+    closed_issues: [4213],
+    issue_reads: [{ status: 'observed', issue: 4213, title: 'Harden secret-patterns', body: `${proseDoc}\n\n${secretBody}` }],
+    pr_body: { status: 'observed', text: `${proseDoc}\n\n${secretBody}` },
+    required_check: { status: 'success', completed_at: '', contexts: [] },
+  });
+  expect(rendered).not.toContain('demo_sec_review');
+  expect(rendered).toContain('## Acceptance\n`bun run check:type`');
+  expect(rendered).toContain('curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status');
 });
