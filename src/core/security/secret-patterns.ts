@@ -348,6 +348,13 @@ const createAssignmentScanState = (text: string): AssignmentScanState => ({
   substEnd: new Map<number, number>(), unclosedSubstFrom: Infinity, lastLineStart: -1, lastLineEnd: -1, backtickLineStart: -1, backtickPos: 0, openInlineCodeTicks: 0,
 });
 const CODE_ASSIGNMENT_HEADER_PATTERN = /^[ \t]*(?:(?:export[ \t]+)?(?:const|let|var|local|readonly|final|static|public|private|protected|return)[ \t]|[A-Za-z_$][A-Za-z0-9_$.]*(?:\[[^\r\n\]]+\]|\.[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=(?!=))/;
+function isShellExportLine(text: string, ls: number, le: number): boolean {
+  let i = skipHorizontalSpaces(text, ls, le);
+  if (!text.startsWith('export', i) || (text[i + 6] !== ' ' && text[i + 6] !== '\t')) return false;
+  i = skipHorizontalSpaces(text, i + 6, le);
+  const kStart = i; while (i < le && isWordCharCode(text.charCodeAt(i))) i += 1;
+  return i > kStart && text[skipHorizontalSpaces(text, i, le)] === '=';
+}
 const skipHorizontalSpaces = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && (text[i] === ' ' || text[i] === '\t')) i += 1; return i; };
 const isMarkdownHeadingLine = (text: string, ls: number, le: number): boolean => { let i = skipHorizontalSpaces(text, ls, le), h = 0; while (i < le && text[i] === '#' && h < 7) { i += 1; h += 1; } return h >= 1 && h <= 6 && (i >= le || text[i] === ' ' || text[i] === '\t'); };
 const pyPrefixLen = (text: string, p: number, le: number): number => /^(?:[rbuf]|r[bf]|[bf]r)(?=["'])/i.exec(text.slice(p, Math.min(le, p + 3)))?.[0].length ?? 0;
@@ -615,7 +622,7 @@ function advanceSameLineOperands(text: string, startEnd: number, startLs: number
       const rhsSp = skipHorizontalSpaces(text, next + opLen, nextLe);
       const rhsBc = rhsSp + 1 < nextLe && text[rhsSp] === '/' && text[rhsSp + 1] === '*' ? skipInlineBlockComments(text, rhsSp, nextLs, nextLe, prose, inFence, state) : null;
       const rhs = rhsBc !== null ? rhsBc.pos : rhsSp, rhsLs = rhsBc !== null ? rhsBc.ls : nextLs, rhsLe = rhsBc !== null ? rhsBc.le : nextLe;
-      if (rhs >= rhsLe || isTrailingCodeComment(text, rhsBc !== null && rhsBc.skipped ? -1 : next + opLen, rhs, rhsLe, prose) || (rhs + 1 === rhsLe && text[rhs] === '\\')) return { end, ls: rhsLs, le: rhsLe, advanced, trailingOp: true, trailingBs: false };
+      if (rhs >= rhsLe || isTrailingCodeComment(text, -1, rhs, rhsLe, prose) || (rhs + 1 === rhsLe && text[rhs] === '\\')) return { end, ls: rhsLs, le: rhsLe, advanced, trailingOp: true, trailingBs: false };
       const op = scanStructuredOperand(text, rhs, rhsLs, rhsLe, prose, true, state);
       if (op !== null) { end = op.end; if (op.closeLineEnd !== rhsLe) { le = op.closeLineEnd; ls = lineStartAt(text, end); } else { ls = rhsLs; le = rhsLe; } advanced = true; continue; }
     }
@@ -626,7 +633,7 @@ function advanceSameLineOperands(text: string, startEnd: number, startLs: number
 
 function scanJsRhsExpression(text: string, startPos: number, startLs: number, startLe: number, prose: boolean, inFence: boolean, state?: AssignmentScanState): { readonly end: number; readonly ls: number; readonly le: number; readonly hitSemicolon: boolean } {
   let i = startPos, curLs = startLs, curLe = startLe, lastEnd = startPos, lastLs = startLs, lastLe = startLe;
-  let pDepth = 0, bDepth = 0, cDepth = 0, qDepth = 0;
+  let pDepth = 0, bDepth = 0, cDepth = 0, qDepth = 0, viaBackslash = false;
   const isLineStopped = (ns: number, ne: number): boolean => (prose && isDigestBoundaryLine(text, ns, ne)) || isClosingFenceLine(text, ns, ne, state) || (!inFence && isMarkdownHeadingLine(text, ns, ne));
   for (;;) {
     let lineExprEnd = curLs;
@@ -639,7 +646,7 @@ function scanJsRhsExpression(text: string, startPos: number, startLs: number, st
         if (lit.closeLineEnd !== curLe) { curLe = lit.closed ? lit.closeLineEnd : lineEndAt(text, i); curLs = lineStartAt(text, i); }
         lineExprEnd = i; continue;
       }
-      if (ch === '/' && i + 1 < curLe && text[i + 1] === '/' && (i === curLs || text[i - 1] !== ':')) break;
+      if (ch === '/' && i + 1 < curLe && text[i + 1] === '/' && !viaBackslash && (i === curLs || ' \t;,)]}+'.includes(text[i - 1]!))) break;
       if (ch === '/' && i + 1 < curLe && text[i + 1] === '*') {
         const bc = skipInlineBlockComments(text, i, curLs, curLe, prose, inFence, state);
         if (bc === null) return { end: Math.max(lastEnd, lineExprEnd), ls: curLs, le: curLe, hitSemicolon: false };
@@ -653,7 +660,8 @@ function scanJsRhsExpression(text: string, startPos: number, startLs: number, st
       else if (ch === '}' && cDepth > 0) cDepth -= 1;
       else if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
         if (ch === ';') return { end: lineExprEnd > startPos ? lineExprEnd : i, ls: curLs, le: curLe, hitSemicolon: true };
-        if (ch === '?' && text[i + 1] !== '.' && text[i + 1] !== '?') qDepth += 1;
+        if (ch === '?' && (text[i + 1] === '?' || text[i + 1] === '.')) { lineExprEnd = i + 2; i += 2; continue; }
+        if (ch === '?') qDepth += 1;
         else if (ch === ':' && qDepth > 0) qDepth -= 1;
       }
       if (ch !== ' ' && ch !== '\t') lineExprEnd = i + 1;
@@ -661,8 +669,9 @@ function scanJsRhsExpression(text: string, startPos: number, startLs: number, st
     }
     if (lineExprEnd > curLs) { lastEnd = lineExprEnd; lastLs = curLs; lastLe = curLe; }
     const lastCh = lastEnd > curLs ? text[lastEnd - 1]! : '';
+    const oddBs = lastEnd > curLs && lastCh === '\\' && endsWithUnescapedBackslash(text, curLs, lastEnd);
     const trailingCont = lastEnd > curLs && (
-      lastCh === '\\' || lastCh === ',' || lastCh === '.' || lastCh === '?' || lastCh === ':'
+      oddBs || lastCh === ',' || lastCh === '.' || lastCh === '?' || lastCh === ':'
       || (lastCh === '+' && text[lastEnd - 2] !== '+')
       || (lastEnd - curLs >= 2 && ((lastCh === '|' && text[lastEnd - 2] === '|') || (lastCh === '&' && text[lastEnd - 2] === '&')))
     );
@@ -671,7 +680,7 @@ function scanJsRhsExpression(text: string, startPos: number, startLs: number, st
     if (ns >= text.length) return { end: lastEnd, ls: lastLs, le: lastLe, hitSemicolon: false };
     let ne = lineEndAt(text, ns);
     if (isLineStopped(ns, ne)) return { end: lastEnd, ls: lastLs, le: lastLe, hitSemicolon: false };
-    curLs = i = ns; curLe = ne;
+    viaBackslash = oddBs; curLs = i = ns; curLe = ne;
   }
 }
 
@@ -679,6 +688,7 @@ function scanJsRhsExpression(text: string, startPos: number, startLs: number, st
 function extendStructuredConcat(text: string, initialEnd: number, hLs: number, hLe: number, initialLe: number, prose: boolean, state?: AssignmentScanState) {
   let end = initialEnd, curLe = initialLe, curLs = initialLe === hLe ? hLs : lineStartAt(text, initialEnd), extended = false, cachedIndent = -1;
   const inFence = isInsideCodeFenceAt(text, hLs, state), codeEv = inFence || hasHeaderCodeEvidence(text, hLs, hLe, state);
+  const isShellExport = isShellExportLine(text, hLs, hLe);
   const getHeaderIndent = () => cachedIndent >= 0 ? cachedIndent : (cachedIndent = headerIndentWidth(text, hLs, hLe, prose));
   const isStopLine = (ns: number, ne: number): boolean => (prose && isDigestBoundaryLine(text, ns, ne)) || isClosingFenceLine(text, ns, ne, state) || (!inFence && isMarkdownHeadingLine(text, ns, ne));
   for (;;) {
@@ -686,7 +696,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
     if (same.advanced) { end = same.end; curLs = same.ls; curLe = same.le; extended = true; }
     if ((extended || codeEv) && !same.trailingOp && !same.trailingBs) {
       const ap = skipHorizontalSpaces(text, end, curLe);
-      if (ap === end && ap < curLe && ((text[ap] === '.' && ap + 1 < curLe && isJsIdentStart(text.charCodeAt(ap + 1))) || (text[ap] === '?' && text[ap + 1] === '.') || (text[ap] === '[' && !MD_LINK_OR_CHECKBOX_PATTERN.test(text.slice(ap, curLe))))) {
+      if (!isShellExport && !endsWithUnescapedBackslash(text, curLs, curLe) && ap === end && ap < curLe && ((text[ap] === '.' && ap + 1 < curLe && isJsIdentStart(text.charCodeAt(ap + 1))) || (text[ap] === '?' && text[ap + 1] === '.') || (text[ap] === '[' && !MD_LINK_OR_CHECKBOX_PATTERN.test(text.slice(ap, curLe))))) {
         const rhs = scanJsRhsExpression(text, ap, curLs, curLe, prose, inFence, state);
         end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
         if (rhs.hitSemicolon) break;
@@ -767,7 +777,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
           const apSp = skipHorizontalSpaces(text, leadPos + 1, ne);
           const apBc = skipInlineBlockComments(text, apSp, ns, ne, prose, inFence, state);
           const ap = apBc !== null ? apBc.pos : apSp, apLs = apBc !== null ? apBc.ls : ns, apLe = apBc !== null ? apBc.le : ne;
-          if ((extended || codeEv) && (ap >= apLe || isTrailingCodeComment(text, apBc !== null && apBc.skipped ? -1 : leadPos + 1, ap, apLe, prose))) {
+          if ((extended || codeEv) && (ap >= apLe || isTrailingCodeComment(text, -1, ap, apLe, prose))) {
             const rhs = scanJsRhsExpression(text, leadPos, ns, ne, prose, inFence, state);
             end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
             if (rhs.hitSemicolon) break;
@@ -777,7 +787,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
           if (firstOp !== null) {
             const tail = advanceSameLineOperands(text, firstOp.end, firstOp.closeLineEnd === apLe ? apLs : lineStartAt(text, firstOp.end), firstOp.closeLineEnd, prose, inFence, state);
             const tp = skipHorizontalSpaces(text, tail.end, tail.le);
-            if (tp === tail.end && tp < tail.le && ((text[tp] === '.' && tp + 1 < tail.le && isJsIdentStart(text.charCodeAt(tp + 1))) || (text[tp] === '?' && text[tp + 1] === '.') || text[tp] === '[' || text[tp] === '(')) {
+            if (!isShellExport && !endsWithUnescapedBackslash(text, tail.ls, tail.le) && tp === tail.end && tp < tail.le && ((text[tp] === '.' && tp + 1 < tail.le && isJsIdentStart(text.charCodeAt(tp + 1))) || (text[tp] === '?' && text[tp + 1] === '.') || text[tp] === '[' || text[tp] === '(')) {
               const rhs = scanJsRhsExpression(text, tp, tail.ls, tail.le, prose, inFence, state);
               end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
               if (rhs.hitSemicolon) break;

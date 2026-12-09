@@ -3023,6 +3023,9 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
     ['inline-backtick-boundary whole value', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
     ['inline-backtick-boundary quoted prefix', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=\"a\"` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
     ['shell-slash-suffix', '```sh\nexport SAMPLE_PASSWORD="prefix""part"//demo_sec_r2\n```', false],
+    ['shell-continuation-comment', '```sh\nexport SAMPLE_CREDENTIALS="prefix""part".path\\\n//demo_sec_r2\n```', false],
+    ['operator-adjacent-comment-continuation paren', '```js\nconst PASSWORD = ("a")+//\n  "demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
+    ['operator-adjacent-comment-continuation string', '```js\nconst PASSWORD = "a"+//\n  "demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
     ['structured-rhs-continuation .concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
     ['structured-rhs-continuation + array/call/comment/logical/ternary', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n\n  // join\n  + getSecret("demo_sec_r2")\n  || ["demo_sec_r2"].join("");\n```\n\n## Acceptance\nVerify startup.', true],
   ] as const) {
@@ -3043,4 +3046,9 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
       expect(rDoc, label).toContain('Verify startup.');
     }
   }
+  const nullishBody = '```js\nconst SAMPLE_PASSWORD = "prefix"\n  ?? "demo_sec_r2"\ninitApp()\nrunChecks()\n```\n\n## Acceptance\nVerify startup.';
+  const nullishText = redactReviewInputText(nullishBody);
+  expect(nullishText).not.toContain('demo_sec_r2');
+  expect(nullishText).toContain('initApp()\nrunChecks()\n```');
+  expect(nullishText).toContain('Verify startup.');
 });

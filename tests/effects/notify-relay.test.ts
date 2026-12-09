@@ -1252,6 +1252,11 @@ describe('notify relay', () => {
       ['fenced js + literal.concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + "c".concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
       ['fenced js + multiline paren.concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + (\n    "demo_sec_r2"\n  ).concat("tail");\n```\n\n## Acceptance\nVerify startup.', true],
       ['fenced js + // comment + lit', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + // note\n  "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js operator-adjacent +// paren', '```js\nconst SAMPLE_PASSWORD = ("a")+//\n  "demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js operator-adjacent +// string', '```js\nconst SAMPLE_PASSWORD = "a"+//\n  "demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js leading +// comment', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  +//note\n  "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js operator-adjacent ||// and ??//', '```js\nconst SAMPLE_PASSWORD = "a"??//\n  "demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced sh export .path backslash //demo_sec_r2', '```sh\nexport SAMPLE_CREDENTIALS="prefix""part".path\\\n//demo_sec_r2\n```', false],
       ['fenced js + /* note */ lit', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + /* note */ "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
       ['fenced js blank + comment before +', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n\n  // join\n  + "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
       ['fenced js || / && / ?? / ternary', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  ? "a"\n  : "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
@@ -1263,6 +1268,13 @@ describe('notify relay', () => {
       if (preserveAccept) expect(out, label).toContain('Verify startup.');
     }
     expect(redactSecretAssignments('export SAMPLE_PASSWORD="prefix""part"//demo_sec_r2')).not.toContain('demo_sec_r2');
+    expect(redactSecretAssignments('const PASSWORD = "a"+#\n  "demo_sec_r2"')).not.toContain('demo_sec_r2');
+    expect(redactSecretAssignments('const PASSWORD = "a"+//\n  "demo_sec_r2"')).not.toContain('demo_sec_r2');
+    const nullishSemicolonless = '```js\nconst SAMPLE_PASSWORD = "prefix"\n  ?? "demo_sec_r2"\ninitApp()\nrunChecks()\n```\n\n## Acceptance\nVerify startup.';
+    const nullishOut = redactSecretAssignments(nullishSemicolonless, prose);
+    expect(nullishOut).not.toContain('demo_sec_r2');
+    expect(nullishOut).toContain('initApp()\nrunChecks()\n```');
+    expect(nullishOut).toContain('Verify startup.');
     for (const proseKeep of [
       "Don't set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`",
       'He said "set `PASSWORD=` locally" before testing.\n## Acceptance\n`bun run check:type`',
@@ -1287,7 +1299,7 @@ describe('notify relay', () => {
       `${'a.'.repeat(2000)}x\n${'PASSWORD=""\n'.repeat(4000)}`,
       `PASSWORD=${' '.repeat(60000)}`,
       `curl $(echo x) -d 'curl --user u:p https://a'\n`.repeat(2000),
-      `PASSWORD = (\n  "a"\n) ${'+ "b" '.repeat(10900).trimEnd()}`,
+      `PASSWORD = "x" + (\n  "a"\n) ${'+ "b" '.repeat(10900).trimEnd()}`,
     ]) {
       const t0 = performance.now();
       redactSecretAssignments(stress, prose);

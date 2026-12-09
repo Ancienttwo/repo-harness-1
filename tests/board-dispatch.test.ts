@@ -3415,7 +3415,7 @@ test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns harden
     "curl '--user'=$(printf %s user:demo_sec_dispatch) https://svc.example/",
     `curl $(echo x) -d 'curl --user user:demo_sec_dispatch https://a' https://b`,
     "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=` printf %s demo_sec_dispatch`\nprintf '%s' '`'; SAMPLE_PASSWORD=\"a\"` printf %s demo_sec_dispatch`\n```",
-    '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_dispatch");\nconst API_TOKEN = "prefix" + "part"\n\n  // join\n  + getSecret("demo_sec_dispatch")\n  || ["demo_sec_dispatch"].join("");\n```',
+    '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_dispatch");\nconst API_TOKEN = "prefix" + "part"\n\n  // join\n  + getSecret("demo_sec_dispatch")\n  || ["demo_sec_dispatch"].join("");\nconst DB_PASSWORD = ("a")+//\n  "demo_sec_dispatch"\nconst FALLBACK_API_KEY = "prefix"\n  ?? "demo_sec_dispatch"\ninitApp()\nrunChecks()\n```',
     '',
     '## Acceptance',
     '- Verify: `bun run check:type`',
@@ -3440,21 +3440,27 @@ test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns harden
   expect(doc).toContain('process.env["PASSWORD"] : ""');
   expect(doc).toContain('- Restart');
   expect(doc).toContain('+ Enable logging; keep defaults');
+  expect(doc).toContain('initApp()\nrunChecks()');
   expect(doc).toContain('curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status');
 
-  // Attached `//` suffix fails closed across both same-quote and mixed-quote/plus shell assignments.
-  const slashDoc = renderDispatchInputDocument({
-    parent: 4219,
-    lead_issue: 4213,
-    bundle_issues: [4213],
-    route_class: 'important_deep',
-    tier: 'high',
-    branch: 'feat/4213-harden-secret-patterns-v3',
-    claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
-    plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
-    issues: [{ status: 'observed', issue: 4213, title: 'Slash suffix', body: '```sh\nexport SAMPLE_PASSWORD="prefix""part"//demo_sec_dispatch\n```', comments: { truncated: false, comments: [] } }],
-    adr_paths: [],
-  });
-  expect(isHarnessOwnedDispatchInput(slashDoc, 4213)).toBe(true);
-  expect(slashDoc).not.toContain('demo_sec_dispatch');
+  // Attached `//` suffix and shell backslash-continuation `//` lines fail closed.
+  for (const shBody of [
+    '```sh\nexport SAMPLE_PASSWORD="prefix""part"//demo_sec_dispatch\n```',
+    '```sh\nexport SAMPLE_CREDENTIALS="prefix""part".path\\\n//demo_sec_dispatch\n```',
+  ]) {
+    const slashDoc = renderDispatchInputDocument({
+      parent: 4219,
+      lead_issue: 4213,
+      bundle_issues: [4213],
+      route_class: 'important_deep',
+      tier: 'high',
+      branch: 'feat/4213-harden-secret-patterns-v4',
+      claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
+      plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
+      issues: [{ status: 'observed', issue: 4213, title: 'Slash suffix', body: shBody, comments: { truncated: false, comments: [] } }],
+      adr_paths: [],
+    });
+    expect(isHarnessOwnedDispatchInput(slashDoc, 4213)).toBe(true);
+    expect(slashDoc).not.toContain('demo_sec_dispatch');
+  }
 });
