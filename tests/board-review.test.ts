@@ -3081,4 +3081,22 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
     expect(pkt, label).toContain('## 2. PR Body');
     expect(pkt, label).toContain('Verification completed locally.');
   }
+  // Tab-indented / 4-space inner `~~~` does not close a 0-indent fence; 4-space list-nested fences stay tracked.
+  for (const [label, body, expectedKeep] of [
+    ['tab-indented ~~~ inside curl password', "~~~sh\ncurl --user 'user:prefix\n\t~~~\nfixture_value' https://example.invalid\n~~~", 'https://example.invalid'],
+    ['4-space ~~~ inside 0-indent curl password', "~~~sh\ncurl --user 'user:prefix\n    ~~~\nfixture_value' https://example.invalid\n~~~", 'https://example.invalid'],
+    ['4-space list-nested js fence fallback', '## Do\n- Config example:\n\n    ```js\n    PASSWORD = "base"\n      || "fixture_value"\n    ```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+  ] as const) {
+    const pkt = renderReviewInputDocument({
+      pr: 4229,
+      round: 1,
+      head_sha: SHA,
+      closed_issues: [4213],
+      issue_reads: [{ status: 'observed', issue: 4213, title: label, body }],
+      pr_body: { status: 'observed', text: body },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(pkt, label).not.toContain('fixture_value');
+    expect(pkt, label).toContain(expectedKeep);
+  }
 });

@@ -3488,4 +3488,28 @@ test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns harden
     expect(fencedDoc).toContain('## Acceptance');
     expect(fencedDoc).toContain('- #4213: `bun run check:type`');
   }
+
+  // Tab-indented / 4-space inner `~~~` and 4-space list-nested fences redact completely while preserving Acceptance.
+  for (const [label, body] of [
+    ['tab-indented ~~~ curl password', "## Do\n~~~sh\ncurl --user 'user:prefix\n\t~~~\ndemo_indent_dispatch' https://example.invalid\n~~~\n\n## Acceptance\n- Verify: `bun run check:type`"],
+    ['4-space ~~~ curl password', "## Do\n~~~sh\ncurl --user 'user:prefix\n    ~~~\ndemo_indent_dispatch' https://example.invalid\n~~~\n\n## Acceptance\n- Verify: `bun run check:type`"],
+    ['4-space list-nested js fence', '## Do\n- Config example:\n\n    ```js\n    PASSWORD = "base"\n      || "demo_indent_dispatch"\n    ```\n\n## Acceptance\n- Verify: `bun run check:type`'],
+  ] as const) {
+    const indentDoc = renderDispatchInputDocument({
+      parent: 4219,
+      lead_issue: 4213,
+      bundle_issues: [4213],
+      route_class: 'important_deep',
+      tier: 'high',
+      branch: 'feat/4213-harden-secret-patterns-v5',
+      claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
+      plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
+      issues: [{ status: 'observed', issue: 4213, title: label, body, comments: { truncated: false, comments: [] } }],
+      adr_paths: [],
+    });
+    expect(isHarnessOwnedDispatchInput(indentDoc, 4213), label).toBe(true);
+    expect(indentDoc, label).not.toContain('demo_indent_dispatch');
+    expect(indentDoc, label).toContain('## Acceptance');
+    expect(indentDoc, label).toContain('- #4213: `bun run check:type`');
+  }
 });

@@ -1311,6 +1311,20 @@ describe('notify relay', () => {
     const twoFenceResume = replaceSecrets(redactSecretAssignments('```python\nPASSWORD = (\n```\n```python\nAPI_KEY = (\n  "second_fence_sec"\n)\n```\n```sh\ncurl --user $(\n```\n```sh\ncurl --user $(printf %s u:second_curl_sec) https://x\n```', prose));
     expect(twoFenceResume).not.toContain('second_fence_sec');
     expect(twoFenceResume).not.toContain('second_curl_sec');
+    // Tab-indented and over-indented inner fence markers do not close an outer 0-indent fence, while 4-space list-nested fences remain tracked.
+    for (const innerCurl of [
+      "~~~sh\ncurl --user 'user:prefix\n\t~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
+      "~~~sh\ncurl --user 'user:prefix\n    ~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
+      "~~~sh\ncurl --user 'user:prefix\n \t~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
+    ]) {
+      const out = replaceSecrets(innerCurl);
+      expect(out).not.toContain('demo_fence_tab_sec');
+      expect(out).toContain('https://example.invalid');
+    }
+    const listNestedFence = '## Do\n- Config example:\n\n    ```js\n    PASSWORD = "base"\n      || "demo_fallback_secret"\n    ```\n\n## Acceptance\nRun the smoke test.';
+    const listNestedOut = redactSecretAssignments(listNestedFence, prose);
+    expect(listNestedOut).not.toContain('demo_fallback_secret');
+    expect(listNestedOut).toContain('    ```\n\n## Acceptance\nRun the smoke test.');
 
     // 7. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after an in-loop multiline paren and fenced unclosed constructs).
     for (const stress of [

@@ -340,6 +340,7 @@ interface FenceTrackState {
   fenceScanPos: number;
   fenceChar: '' | '`' | '~';
   fenceLen: number;
+  fenceIndent: number;
   fenceCloseLineStart: number;
 }
 interface CommandSubstCache { readonly substEnd: Map<number, number>; unclosedSubstFrom: number; lastLineStart: number; lastLineEnd: number; }
@@ -351,7 +352,7 @@ interface AssignmentScanState extends CommandSubstCache, InlineCodeLineState, Fe
   codeHeaderLineStart: number; codeHeaderResult: boolean;
 }
 const createFenceTrackState = (text: string): FenceTrackState => ({
-  hasFences: text.includes('```') || text.includes('~~~'), fenceScanPos: 0, fenceChar: '', fenceLen: 0, fenceCloseLineStart: -1,
+  hasFences: text.includes('```') || text.includes('~~~'), fenceScanPos: 0, fenceChar: '', fenceLen: 0, fenceIndent: 0, fenceCloseLineStart: -1,
 });
 const createAssignmentScanState = (text: string): AssignmentScanState => ({
   ...createFenceTrackState(text),
@@ -370,6 +371,7 @@ function isShellExportLine(text: string, ls: number, le: number): boolean {
   return i > kStart && text[skipHorizontalSpaces(text, i, le)] === '=';
 }
 const skipHorizontalSpaces = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && (text[i] === ' ' || text[i] === '\t')) i += 1; return i; };
+const skipSpacesOnly = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && text[i] === ' ') i += 1; return i; };
 const isMarkdownHeadingLine = (text: string, ls: number, le: number): boolean => { let i = skipHorizontalSpaces(text, ls, le), h = 0; while (i < le && text[i] === '#' && h < 7) { i += 1; h += 1; } return h >= 1 && h <= 6 && (i >= le || text[i] === ' ' || text[i] === '\t'); };
 const pyPrefixLen = (text: string, p: number, le: number): number => /^(?:[rbuf]|r[bf]|[bf]r)(?=["'])/i.exec(text.slice(p, Math.min(le, p + 3)))?.[0].length ?? 0;
 
@@ -381,13 +383,15 @@ function isInsideCodeFenceAt(text: string, ls: number, state?: FenceTrackState):
   if (state === undefined || !state.hasFences) return false;
   let pos = state.fenceScanPos;
   while (pos < ls) {
-    const lEnd = lineEndAt(text, pos), i = skipHorizontalSpaces(text, pos, lEnd), ch = i < lEnd && i - pos <= 3 ? text[i]! : '';
-    if (ch === '`' || ch === '~') {
-      let r = i + 1; while (r < lEnd && text[r] === ch) r += 1;
-      if (r - i >= 3) {
-        if (state.fenceChar === '' && (ch === '~' || !text.slice(r, lEnd).includes('`'))) { state.fenceChar = ch; state.fenceLen = r - i; state.fenceCloseLineStart = -1; }
-        else if (ch === state.fenceChar && r - i >= state.fenceLen && skipHorizontalSpaces(text, r, lEnd) === lEnd) { state.fenceChar = ''; state.fenceLen = 0; state.fenceCloseLineStart = -1; }
+    const lEnd = lineEndAt(text, pos);
+    if (state.fenceChar === '') {
+      const i = skipSpacesOnly(text, pos, lEnd), ch = i < lEnd ? text[i]! : '';
+      if (ch === '`' || ch === '~') {
+        let r = i + 1; while (r < lEnd && text[r] === ch) r += 1;
+        if (r - i >= 3 && (ch === '~' || !text.slice(r, lEnd).includes('`'))) { state.fenceChar = ch; state.fenceLen = r - i; state.fenceIndent = i - pos; state.fenceCloseLineStart = -1; }
       }
+    } else if (isClosingFenceLine(text, pos, lEnd, state)) {
+      state.fenceChar = ''; state.fenceLen = 0; state.fenceIndent = 0; state.fenceCloseLineStart = -1;
     }
     pos = nextLineStartAt(text, lEnd);
   }
@@ -397,8 +401,8 @@ function isInsideCodeFenceAt(text: string, ls: number, state?: FenceTrackState):
 
 function isClosingFenceLine(text: string, ls: number, le: number, state?: FenceTrackState): boolean {
   if (state === undefined || state.fenceChar === '') return false;
-  const i = skipHorizontalSpaces(text, ls, le);
-  if (i >= le || i - ls > 3 || text[i] !== state.fenceChar) return false;
+  const i = skipSpacesOnly(text, ls, le);
+  if (i >= le || i - ls > state.fenceIndent + 3 || text[i] !== state.fenceChar) return false;
   let r = i + 1; while (r < le && text[r] === state.fenceChar) r += 1;
   return r - i >= state.fenceLen && skipHorizontalSpaces(text, r, le) === le;
 }
