@@ -3012,4 +3012,9 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
   expect(rendered).not.toContain('demo_sec_review');
   expect(rendered).toContain('## Acceptance\n`bun run check:type`');
   expect(rendered).toContain('curl https://example.test/$(git rev-parse HEAD)--user https://example.test/status');
+
+  // Unterminated triple-quoted values fail closed through EOF (or the next digest boundary).
+  expect(redactReviewInputText('PASSWORD = """\ndemo_sec_eof')).toBe('PASSWORD = [REDACTED]');
+  expect(redactReviewInputText("PASSWORD = '''\ndemo_sec_eof")).toBe('PASSWORD = [REDACTED]');
+  expect(redactReviewInputText('PASSWORD = """\ndemo_sec_eof\n   Recommendation: ok')).toBe('PASSWORD = [REDACTED]\n   Recommendation: ok');
 });

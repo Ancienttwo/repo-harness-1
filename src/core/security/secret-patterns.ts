@@ -488,6 +488,7 @@ function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`',
   }
   const uf = state === undefined ? Infinity : isTriple ? (quote === '"' ? state.unclosedTripleDoubleFrom : state.unclosedTripleSingleFrom) : getUnclosedQuoteFrom(state, quote);
   const lim = qs >= uf ? le : text.length, ol = isTriple ? 3 : 1;
+  let lastLineEnd = le;
   for (let i = qs + ol; i < lim; i += 1) {
     const ch = text[i]!;
     if (ch === '\\' && i + 1 < lim && text[i + 1] !== '\n' && text[i + 1] !== '\r') { i += 1; continue; }
@@ -495,14 +496,16 @@ function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`',
     if (ch === '\n' || ch === '\r') {
       const ns = ch === '\r' && text[i + 1] === '\n' ? i + 2 : i + 1, ne = lineEndAt(text, ns);
       if (prose && isDigestBoundaryLine(text, ns, ne)) { stop = i; break; }
-      cle = ne; if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      cle = ne; if (ns < text.length) lastLineEnd = ne; if (ch === '\r' && text[i + 1] === '\n') i += 1;
     }
   }
   if (stop === -1 && lim === text.length && state !== undefined) {
     if (isTriple) { if (quote === '"') state.unclosedTripleDoubleFrom = Math.min(state.unclosedTripleDoubleFrom, qs + 3); else state.unclosedTripleSingleFrom = Math.min(state.unclosedTripleSingleFrom, qs + 3); }
     else setUnclosedQuoteFrom(state, quote, qs + 1);
   }
-  return { closed: false, end: stop !== -1 ? stop : le, closeLineEnd: stop !== -1 ? cle : le, stoppedAtDigestBoundary: stop };
+  const eofEnd = text.endsWith('\r\n') ? text.length - 2 : (text.endsWith('\n') || text.endsWith('\r') ? text.length - 1 : text.length);
+  const fallbackEnd = stop !== -1 ? stop : isTriple ? (lim < text.length ? eofEnd : lastLineEnd) : (quote !== "'" && endsWithUnescapedBackslash(text, qs, le) ? scanUnquotedAssignmentEnd(text, qs, le, prose) : le);
+  return { closed: false, end: fallbackEnd, closeLineEnd: stop !== -1 ? cle : isTriple ? fallbackEnd : (fallbackEnd <= le ? le : lineEndAt(text, fallbackEnd)), stoppedAtDigestBoundary: stop };
 }
 
 function scanBalancedParenSpan(text: string, start: number, ls: number, le: number, prose: boolean, state?: AssignmentScanState): RawLiteralScan {

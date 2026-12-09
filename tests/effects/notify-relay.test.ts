@@ -1104,6 +1104,7 @@ describe('notify relay', () => {
       'PASSWORD=prefix\\\r\ndemo_sec_4213',
       'PASSWORD=prefix\\\ndemo_sec_4213',
       'PASSWORD="prefix\\\r\ndemo_sec_4213"',
+      'PASSWORD="prefix\\\r\ndemo_sec_4213',
       'PASS\\\nWORD=demo_sec_4213',
       'PASS\\\r\nWORD=demo_sec_4213',
       'PASS\\\\\\\nWORD=demo_sec_4213',
@@ -1137,6 +1138,9 @@ describe('notify relay', () => {
       ['python paren adjacent', "PASSWORD = (\n  'prefix'\n  'demo_sec_4213'\n)\n## Acceptance\nVerify startup.", true],
       ['python paren block comment', 'const PASSWORD = (\n  /* ); */\n  "prefix" + "demo_sec_4213"\n);\n## Acceptance\nVerify startup.', true],
       ['python triple quote', 'PASSWORD = """\nline1\ndemo_sec_4213\n"""\n## Acceptance\nVerify startup.', true],
+      ['unterminated triple double quote', 'PASSWORD = """\ndemo_sec_4213', false],
+      ['unterminated triple single quote', "PASSWORD = '''\ndemo_sec_4213", false],
+      ['unterminated raw triple double quote', 'PASSWORD = r"""\ndemo_sec_4213', false],
       ['same-line adjacent', "PASSWORD = 'prefix' 'demo_sec_4213'\n## Acceptance\nVerify startup.", true],
       ['same-line ??', 'const PASSWORD = "prefix" ?? "demo_sec_4213";\n## Acceptance\nVerify startup.', true],
       ['trailing + with comment', "const PASSWORD = 'prefix' +\n  // split\n  'demo_sec_4213';\n## Acceptance\nVerify startup.", true],
@@ -1158,6 +1162,8 @@ describe('notify relay', () => {
       if (preserveAccept && sample.includes('## Acceptance')) expect(out, label).toContain('Verify startup.');
     }
     expect(redactSecretAssignments('const PASSWORD = "a" +\n  demo_sec_4213;')).not.toContain('demo_sec_4213');
+    expect(redactSecretAssignments('PASSWORD = """\ndemo_sec_4213\n', prose)).toBe('PASSWORD = [REDACTED]\n');
+    expect(redactSecretAssignments("PASSWORD = '''\ndemo_sec_4213\n   Recommendation: ok\n", prose)).toBe('PASSWORD = [REDACTED]\n   Recommendation: ok\n');
     for (const benignRead of [
       'const value = useEnv ? process.env["PASSWORD"] : "" // Leave empty\n## Acceptance\nVerify startup.',
       'if (process.env["PASSWORD"] === undefined) return;\n## Acceptance\nVerify startup.',
