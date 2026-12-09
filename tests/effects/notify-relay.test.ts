@@ -1053,10 +1053,129 @@ describe('notify relay', () => {
         const tCurlCont = performance.now();
         expect(replaceSecrets(curlBackslashStress)).toBe('curl --user [REDACTED] https://svc.example/');
         expect(performance.now() - tCurlCont).toBeLessThan(300);
+
+        // #4213 linear-time guards for nested curl, unclosed parens/substitutions/triple quotes, split keys, subscripts, and inline backticks.
+        for (const hardenedStress of [
+          'curl $('.repeat(4000) + 'x' + ')'.repeat(4000),
+          'curl -s $(\n'.repeat(4000),
+          'PASSWORD = (\n'.repeat(4000),
+          'PASSWORD = """\n'.repeat(4000),
+          'A\\\n'.repeat(16384),
+          '[ '.repeat(16384),
+          '`PASSWORD=` '.repeat(4000),
+          'PASSWORD = "a" +\n'.repeat(4000),
+        ]) {
+          const tStress = performance.now();
+          containsSecret(hardenedStress);
+          redactSecretAssignments(hardenedStress, { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true });
+          replaceSecrets(hardenedStress);
+          expect(performance.now() - tStress).toBeLessThan(300);
+        }
       } finally {
         rmSync(webhookOnlyHome, { recursive: true, force: true });
       }
     } finally { f.cleanup(); }
+  });
+
+  test('shared secret-patterns hardens inline-code empty assignments, shell continuations, structured Python/JS assignments, and nested/quoted curl (#4213)', () => {
+    const proseOpts = { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true } as const;
+
+    // 1. Inline-code empty assignments preserve following headings and code spans under notificationProse.
+    for (const [label, input] of [
+      ['single-backtick inline empty assignment', 'Set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`'],
+      ['double-backtick inline empty assignment', 'Set ``PASSWORD=`` locally before testing.\n## Acceptance\n`bun run check:type`'],
+      ['nested-backtick inline empty assignment', 'Set `` `PASSWORD=` `` locally before testing.\n## Acceptance\n`bun run check:type`'],
+      ['punctuated inline empty assignment', 'Set `PASSWORD=`. Locally before testing.\n## Acceptance\n`bun run check:type`'],
+      ['spaced inline empty assignment', 'Set `PASSWORD =` locally before testing.\n## Acceptance\n`bun run check:type`'],
+      ['inline quoted empty assignment', 'Set `PASSWORD=""` locally before testing.\n## Acceptance\n`bun run check:type`'],
+    ] as const) {
+      const bareProse = redactSecretAssignments(input, { notificationProse: true });
+      expect(bareProse, `${label} (bare prose)`).toContain('## Acceptance');
+      expect(bareProse, `${label} (bare prose)`).toContain('`bun run check:type`');
+      const fullProse = redactSecretAssignments(input, proseOpts);
+      expect(fullProse, `${label} (full prose)`).toContain('## Acceptance');
+      expect(fullProse, `${label} (full prose)`).toContain('`bun run check:type`');
+    }
+    expect(redactSecretAssignments('Set `PASSWORD="demo_inline_sec"` locally.\n## Acceptance\n`bun run check:type`', proseOpts))
+      .toBe('Set `PASSWORD=[REDACTED]` locally.\n## Acceptance\n`bun run check:type`');
+
+    // 2. Shell continuations: backslash-CRLF values, split keys, and split curl auth options.
+    for (const [raw, expectedDef, expectedProse] of [
+      ['PASSWORD=prefix\\\r\ndemo_crlf_val bun test', 'PASSWORD=[REDACTED]', 'PASSWORD=[REDACTED]'],
+      ['PASSWORD="prefix\\\r\ndemo_crlf_qval"', 'PASSWORD=[REDACTED]', 'PASSWORD=[REDACTED]'],
+      ['PASS\\\nWORD=demo_split_lf_val', 'PASS\\\nWORD=[REDACTED]', 'PASS\\\nWORD=[REDACTED]'],
+      ['PASS\\\r\nWORD=demo_split_crlf_val', 'PASS\\\r\nWORD=[REDACTED]', 'PASS\\\r\nWORD=[REDACTED]'],
+      ['PASS\\\nWORD=prefix\\\r\ndemo_combo_val', 'PASS\\\nWORD=[REDACTED]', 'PASS\\\nWORD=[REDACTED]'],
+    ] as const) {
+      expect(containsSecret(raw), raw).toBe(true);
+      expect(redactSecretAssignments(raw), `${raw} (def)`).toBe(expectedDef);
+      expect(redactSecretAssignments(raw, proseOpts), `${raw} (prose)`).toBe(expectedProse);
+      expect(hasUnredactedSecret(expectedDef), `${raw} (unredacted)`).toBe(false);
+    }
+    for (const [curlRaw, curlExpected] of [
+      ['curl --proxy-\\\nuser $(printf %s u:p) https://svc.example/', 'curl --proxy-\\\nuser [REDACTED] https://svc.example/'],
+      ['curl --proxy-\\\r\nuser $(printf %s u:p) https://svc.example/', 'curl --proxy-\\\r\nuser [REDACTED] https://svc.example/'],
+      ['curl --proxy-\\\nuser=$(printf %s u:p) https://svc.example/', 'curl --proxy-\\\nuser=[REDACTED] https://svc.example/'],
+      ['curl\\\n --user $(printf %s u:p) https://svc.example/', 'curl\\\n --user [REDACTED] https://svc.example/'],
+    ] as const) {
+      expect(containsSecret(curlRaw), curlRaw).toBe(true);
+      expect(replaceSecrets(curlRaw), curlRaw).toBe(curlExpected);
+      expect(hasUnredactedSecret(curlExpected), curlRaw).toBe(false);
+    }
+
+    // 3. Structured Python/JS assignments: parenthesized multiline, adjacent/concatenated literals, template literals, and env subscripts.
+    for (const [label, raw, expected] of [
+      ['python parenthesized adjacent', "PASSWORD = (\n  'prefix'\n  'demo_py_adj'\n)\nnext = 1", 'PASSWORD = [REDACTED]\nnext = 1'],
+      ['python parenthesized plus', "PASSWORD = (\n  'prefix' +\n  'demo_py_plus'\n)\nnext = 1", 'PASSWORD = [REDACTED]\nnext = 1'],
+      ['js parenthesized concat', "const PASSWORD = (\n  'prefix' +\n  'demo_js_plus'\n);\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js parenthesized template', "const PASSWORD = (\n  `prefix` +\n  'demo_js_tpl'\n);\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline trailing plus', "const PASSWORD = 'prefix' +\n  'demo_js_ml';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline trailing plus comment', "const PASSWORD = 'prefix' + // split\n  'demo_js_cmt';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus', "const PASSWORD = 'prefix'\n  + 'demo_js_lead';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js template trailing plus', "const PASSWORD = `prefix` +\n  'demo_tpl_ml';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['python triple quoted', 'PASSWORD = """\nline1\ndemo_triple_sec\n"""\nnext = 1', 'PASSWORD = [REDACTED]\nnext = 1'],
+      ['python os.environ double-quoted', 'os.environ["PASSWORD"] = "demo_env_py"', 'os.environ["PASSWORD"] = [REDACTED]'],
+      ['python os.environ single-quoted', "os.environ['PASSWORD'] = 'demo_env_py2'", "os.environ['PASSWORD'] = [REDACTED]"],
+      ['js process.env double-quoted', 'process.env["PASSWORD"] = "demo_env_js"', 'process.env["PASSWORD"] = [REDACTED]'],
+      ['js process.env backtick', 'process.env[`API_KEY`] = `demo_env_bt`', 'process.env[`API_KEY`] = [REDACTED]'],
+      ['python os.environ parenthesized', 'os.environ["PASSWORD"] = (\n  "prefix"\n  "demo_env_ml"\n)\nnext = 1', 'os.environ["PASSWORD"] = [REDACTED]\nnext = 1'],
+    ] as const) {
+      expect(containsSecret(raw), `${label} containsSecret`).toBe(true);
+      expect(redactSecretAssignments(raw), `${label} default`).toBe(expected);
+      expect(redactSecretAssignments(raw, proseOpts), `${label} prose`).toBe(expected);
+      expect(hasUnredactedSecret(expected), `${label} residual`).toBe(false);
+    }
+
+    // 4. Nested curl command substitutions and shell-quoted curl auth flags.
+    for (const [raw, expected] of [
+      ['curl $(curl --user $(printf %s user:secret) ...) https://b.example/', 'curl $(curl --user [REDACTED] ...) https://b.example/'],
+      ['curl $(\n  curl --user $(printf %s user:secret) https://a.example/\n) https://b.example/', 'curl $(\n  curl --user [REDACTED] https://a.example/\n) https://b.example/'],
+      ['curl -H "X: $(curl --user $(printf %s user:secret) https://a.example/)" --user outer:sec https://b.example/', 'curl -H "X: $(curl --user [REDACTED] https://a.example/)" --user [REDACTED] https://b.example/'],
+      ['curl --user $(curl --user inner:secret https://a.example/) https://b.example/', 'curl --user [REDACTED] https://b.example/'],
+      ["curl '--user'=$(printf %s user:secret) https://svc.example/", "curl '--user'=[REDACTED] https://svc.example/"],
+      ['curl "--proxy-user"=$(printf %s user:secret) https://svc.example/', 'curl "--proxy-user"=[REDACTED] https://svc.example/'],
+      ['curl "--proxy-user"=user:secret https://svc.example/', 'curl "--proxy-user"=[REDACTED] https://svc.example/'],
+      ['curl --user `printf %s user:secret` https://svc.example/', 'curl --user [REDACTED] https://svc.example/'],
+      ['curl `curl --user user:secret https://a.example/` https://b.example/', 'curl `curl --user [REDACTED] https://a.example/` https://b.example/'],
+      ['curl --user $(cat <<EOF\nstart\\\nEOF start)\nuser:secret\nEOF\n) https://svc.example/', 'curl --user [REDACTED] https://svc.example/'],
+    ] as const) {
+      expect(containsSecret(raw), raw).toBe(true);
+      expect(replaceSecrets(raw), raw).toBe(expected);
+      expect(hasUnredactedSecret(expected), raw).toBe(false);
+    }
+
+    // 5. Negative: benign prose, non-secret env subscripts, and non-secret inline code spans stay intact.
+    for (const benign of [
+      'Run `bun run check:type` and check `NODE_ENV=test`',
+      'os.environ["NODE_ENV"] = "test"\nprocess.env["NODE_ENV"] = "test"',
+      'os.environ["PASSWORD"] = ""\nprocess.env["API_KEY"] = \'\'\nprocess.env["TOKEN"] = null',
+      'NODE_\\\nENV=test',
+    ]) {
+      expect(containsSecret(benign), benign).toBe(false);
+      expect(redactSecretAssignments(benign), `${benign} def`).toBe(benign);
+      expect(redactSecretAssignments(benign, proseOpts), `${benign} prose`).toBe(benign);
+      expect(replaceSecrets(benign), `${benign} replace`).toBe(benign);
+    }
   });
 
   test('postNotifyEventDetailed records confirmed chunk counts on mid-stream Discord failure and resumes via skip_chunks without replaying prefix chunks', async () => {

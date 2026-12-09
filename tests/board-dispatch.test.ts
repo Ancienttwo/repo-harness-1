@@ -3252,3 +3252,69 @@ test('dispatch-input preserves canonical multiline secret context across Markdow
     for (const expected of mustContain) expect(doc, `${label} missing ${expected}`).toContain(expected);
   }
 });
+
+test('dispatch-input inherits shared secret-patterns hardening for inline empty assignments, continuations, structured assignments, and nested/quoted curl (#4213)', () => {
+  const issueBody = [
+    '## Notes',
+    'Set `PASSWORD=` locally before testing.',
+    'Set ``PASSWORD=`` locally before testing.',
+    'Run `bun run check:type` and check `NODE_ENV=test`',
+    '',
+    '```sh',
+    'PASSWORD=prefix\\\r\ndemo_crlf_dispatch',
+    'PASS\\\nWORD=demo_split_dispatch',
+    'curl --proxy-\\\nuser $(printf %s demo_proxy_u:demo_proxy_p) https://svc.example/',
+    'curl $(curl --user $(printf %s demo_nest_u:demo_nest_p) https://a.example/) https://b.example/',
+    "curl '--user'=$(printf %s demo_qflag_u:demo_qflag_p) https://svc.example/",
+    '```',
+    '',
+    '```python',
+    'PASSWORD = (',
+    "  'prefix'",
+    "  'demo_py_paren_dispatch'",
+    ')',
+    'os.environ["PASSWORD"] = "demo_py_env_dispatch"',
+    '```',
+    '',
+    '```ts',
+    'process.env["PASSWORD"] = `prefix` +',
+    "  'demo_js_env_dispatch';",
+    '```',
+    '',
+    '## Acceptance',
+    '- Do not change the storage layout.',
+    '- Verify: `bun run check:type`',
+  ].join('\n');
+  const doc = renderDispatchInputDocument({
+    parent: 4219,
+    lead_issue: 4213,
+    bundle_issues: [4213],
+    route_class: 'important_deep',
+    tier: 'high',
+    branch: 'feat/4213-test',
+    claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
+    plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
+    issues: [{ status: 'observed', issue: 4213, title: 'Hardening #4213', body: issueBody, comments: { truncated: false, comments: [] } }],
+    adr_paths: [],
+  });
+  expect(isHarnessOwnedDispatchInput(doc, 4213)).toBe(true);
+  for (const leaked of [
+    'demo_crlf_dispatch',
+    'demo_split_dispatch',
+    'demo_proxy_u',
+    'demo_proxy_p',
+    'demo_nest_u',
+    'demo_nest_p',
+    'demo_qflag_u',
+    'demo_qflag_p',
+    'demo_py_paren_dispatch',
+    'demo_py_env_dispatch',
+    'demo_js_env_dispatch',
+  ]) {
+    expect(doc, `dispatch-input leaked ${leaked}`).not.toContain(leaked);
+  }
+  expect(doc).toContain('## Acceptance');
+  expect(doc).toContain('- Do not change the storage layout.');
+  expect(doc).toContain('- #4213: `bun run check:type`');
+  expect(doc).toContain('Run `bun run check:type` and check `NODE_ENV=test`');
+});
