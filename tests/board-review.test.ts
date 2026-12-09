@@ -3099,4 +3099,25 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
     expect(pkt, label).not.toContain('fixture_value');
     expect(pkt, label).toContain(expectedKeep);
   }
+  // Empty inline-code assignment followed by an HTML comment never skips scanning credentials inside the comment.
+  for (const [label, body] of [
+    ['inline empty assignment + secret in HTML comment', '## Do\nSet `PASSWORD=`<!-- API_KEY=fixture_value -->\n\n## Acceptance\nRun the smoke test.'],
+    ['inline empty assignment + secret in HTML comment with tail', '## Do\nSet `PASSWORD=`<!-- API_KEY=fixture_value --> tail\n\n## Acceptance\nRun the smoke test.'],
+    ['inline empty assignment + multiline secret in HTML comment', '## Do\nSet `PASSWORD=`<!--\nAPI_KEY=fixture_value\n-->\n\n## Acceptance\nRun the smoke test.'],
+  ] as const) {
+    expect(redactReviewInputText(body), label).not.toContain('fixture_value');
+    const pkt = renderReviewInputDocument({
+      pr: 4229,
+      round: 1,
+      head_sha: SHA,
+      closed_issues: [4213],
+      issue_reads: [{ status: 'observed', issue: 4213, title: label, body }],
+      pr_body: { status: 'observed', text: body },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(pkt, label).not.toContain('fixture_value');
+    expect(pkt, label).toContain('Run the smoke test.');
+  }
+  expect(redactReviewInputText('Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`'))
+    .toBe('Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`');
 });

@@ -1094,10 +1094,16 @@ describe('notify relay', () => {
       '- Test: `API_TOKEN=`; `demo_sec_4213`; `./verify.sh`',
       '- Test: `API_TOKEN=`<!-- split -->`demo_sec_4213`',
       '- Test: `API_TOKEN=`<!--\nsplit\n-->`demo_sec_4213`',
+      'Set `PASSWORD=`<!-- API_KEY=demo_sec_4213 -->',
+      'Set `PASSWORD=`<!-- API_KEY=demo_sec_4213 --> tail',
+      'Set `PASSWORD=`<!--\nAPI_KEY=demo_sec_4213\n-->',
     ]) {
       expect(containsSecret(attached)).toBe(true);
       expect(redactSecretAssignments(attached, prose)).not.toContain('demo_sec_4213');
     }
+    const benignHtmlComment = 'Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`';
+    expect(containsSecret(benignHtmlComment)).toBe(false);
+    expect(redactSecretAssignments(benignHtmlComment, prose)).toBe(benignHtmlComment);
 
     // 2. Odd-backslash shell line continuations redact split keys, values, and curl options; even `\\`, blank lines, and digest boundaries do not continue.
     for (const cont of [
@@ -1335,6 +1341,7 @@ describe('notify relay', () => {
       'PASSWORD="""\n'.repeat(4000),
       'A\\\n'.repeat(16000) + 'B=1',
       'API_TOKEN=`<!-- x '.repeat(4000) + '\n   Recommendation: ok\n-->',
+      '`PASSWORD=`<!-- \n'.repeat(4000) + '-->',
       `${'a.'.repeat(2000)}x\n${'PASSWORD=""\n'.repeat(4000)}`,
       `PASSWORD=${' '.repeat(60000)}`,
       `curl $(echo x) -d 'curl --user u:p https://a'\n`.repeat(2000),
