@@ -2962,8 +2962,28 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
   expect(redactReviewInputText('PASSWORD=""\n+ item;\n## Acceptance')).toBe('PASSWORD=""\n+ item;\n## Acceptance');
   expect(redactReviewInputText('PASSWORD="demo_list_sec"\n  + Enable logging\n## Acceptance\n- Verify output'))
     .toBe('PASSWORD=[REDACTED]\n  + Enable logging\n## Acceptance\n- Verify output');
-  expect(redactReviewInputText('PASSWORD="demo_chain_sec"\n  + "y"\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`'))
-    .toBe('PASSWORD=[REDACTED]\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`');
+  expect(redactReviewInputText('const PASSWORD = "demo_chain_sec"\n  + "y"\n+ Enable logging; keep defaults\n## Acceptance\n- Verify: `bun run check:type`'))
+    .toBe('const PASSWORD = [REDACTED]\n+ Enable logging; keep defaults\n## Acceptance\n- Verify: `bun run check:type`');
+  const pr4226PreservedDocs = [
+    '```js\nconst value = useEnv ? process.env["PASSWORD"] : "" // Leave empty in development\n```\n\n## Acceptance\nVerify that startup succeeds.',
+    '```js\nif (process.env["PASSWORD"] === undefined || os.environ["PASSWORD"] == "") return;\n```\n\n## Acceptance\nVerify that startup succeeds.',
+    'PASSWORD=""\n+ `bun run check:type`\n+ Enable logging; keep defaults\n## Acceptance\nVerify that startup succeeds.',
+    'PASSWORD=""\n+ "quoted text"\n+ Enable logging; keep defaults\n## Acceptance\nVerify that startup succeeds.',
+    'PASSWORD=""\n[docs](https://example.com)\n+ `bun run check:type`\n## Acceptance\nVerify that startup succeeds.',
+  ];
+  for (const preservedDoc of pr4226PreservedDocs) {
+    expect(redactReviewInputText(preservedDoc), preservedDoc).toBe(preservedDoc);
+    const preservedPacket = renderReviewInputDocument({
+      pr: 4226,
+      round: 2,
+      head_sha: SHA,
+      closed_issues: [],
+      issue_reads: [],
+      pr_body: { status: 'observed', text: preservedDoc },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(preservedPacket, preservedDoc).toContain('Verify that startup succeeds.');
+  }
 
   const combined = [
     'PASSWORD=prefix\\\r\ndemo_crlf_secret',
@@ -2983,10 +3003,17 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
     "const PASSWORD = `${\n  // Use the vendor's prefix\n  'prefix'\n}demo_tpl_cmt_sec`;",
     "const PASSWORD = `${\n  s.replace(/['\"`}]/g, '')\n}demo_tpl_re_sec`;",
     'const PASSWORD = `${metrics.return / 2}/\ndemo_tpl_div_sec`;',
+    'const PASSWORD = `${π / 2}/\ndemo_tpl_unicode_sec`;',
+    'const PASSWORD = `${of / 2}/\ndemo_tpl_of_sec`;',
+    'PASSWORD=`echo ${part//old/new}\ndemo_sh_bt_sec`',
+    'const PASSWORD = "prefix" + part\n  ?.concat("demo_opt_chain_sec");',
     'const PASSWORD = (\n  /* ); */\n  "prefix" + "demo_paren_bc_sec"\n);',
     `curl -${'v'.repeat(128)}u user:demo_curl_128v_sec https://svc.example/`,
     `curl -${'v'.repeat(127)}uuser:demo_curl_127v_sec https://keep.example/`,
     `sh -c "curl $(get-url) -d 'curl --user user:demo_quoted_nested_curl_sec https://a'"`,
+    'curl $(echo --user admin:demo_curl_subst_sec) https://x',
+    'curl $( --user admin:demo_curl_unclosed_sec https://x',
+    'curl $(curl $(echo --user admin:demo_curl_nested_echo_sec) https://y)',
     'Run `bun run check:type` and check `NODE_ENV=test`',
   ].join('\n');
   const out = redactReviewInputText(combined);
@@ -3022,10 +3049,17 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
     'demo_tpl_cmt_sec',
     'demo_tpl_re_sec',
     'demo_tpl_div_sec',
+    'demo_tpl_unicode_sec',
+    'demo_tpl_of_sec',
+    'demo_sh_bt_sec',
+    'demo_opt_chain_sec',
     'demo_paren_bc_sec',
     'demo_curl_128v_sec',
     'demo_curl_127v_sec',
     'demo_quoted_nested_curl_sec',
+    'demo_curl_subst_sec',
+    'demo_curl_unclosed_sec',
+    'demo_curl_nested_echo_sec',
   ]) {
     expect(out, `redactReviewInputText leaked ${leaked}`).not.toContain(leaked);
     expect(packet, `renderReviewInputDocument leaked ${leaked}`).not.toContain(leaked);

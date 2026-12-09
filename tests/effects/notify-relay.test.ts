@@ -1073,6 +1073,8 @@ describe('notify relay', () => {
           'const PASSWORD = `${' + '/[('.repeat(4000) + '}`;',
           'PASSWORD=prefix' + ' '.repeat(60000) + 'suffix\n',
           'sh -c "curl ' + "-d 'curl x' ".repeat(4000) + '"',
+          '`PASSWORD=`<!-- \n'.repeat(2000) + '   Recommendation: ok\n-->\n',
+          'curl ' + '$(\n'.repeat(4000) + 'x' + ')'.repeat(4000),
         ]) {
           const tStress = performance.now();
           containsSecret(hardenedStress);
@@ -1241,6 +1243,18 @@ describe('notify relay', () => {
       ['R2 P1-1 template optional-chain member division ?.return', 'const PASSWORD = `${metrics?.return / 2}/\ndemo_r1_sec`;'],
       ['R2 P1-1 template multiline member division .return', 'const PASSWORD = `${metrics\n  .return / 2}/\ndemo_r1_sec`;'],
       ['R2 P1-1 paren member division .return', 'const PASSWORD = (metrics.return / 2) + "demo_r1_sec";'],
+      ['PR4226 P1-2 Unicode ident template division', 'const PASSWORD = `${π / 2}/\ndemo_r1_sec`;'],
+      ['PR4226 P1-2 non-ASCII whitespace template division', 'const PASSWORD = `${a\u00A0/ 2}/\ndemo_r1_sec`;'],
+      ['PR4226 P1-2 private field template division', 'const PASSWORD = `${this.#return / 2}/\ndemo_r1_sec`;'],
+      ['PR4226 P1-2 contextual of template division', 'const PASSWORD = `${of / 2}/\ndemo_r1_sec`;'],
+      ['PR4226 P1-2 ternary colon line comment template', "const PASSWORD = `${x ? a :// don't\n  b}\ndemo_r1_sec`;"],
+      ['PR4226 P1-2 shell backtick ${part//old/new}', 'PASSWORD=`echo ${part//old/new}\ndemo_r1_sec`'],
+      ['PR4226 P1-2 shell backtick ${name%/*}', 'PASSWORD=`echo ${name%/*}\ndemo_r1_sec`'],
+      ['PR4226 P1-3 next-line optional chain ?.concat', 'const PASSWORD = "prefix" + part\n  ?.concat("demo_r1_sec");'],
+      ['PR4226 P1-3 next-line call expression', 'const PASSWORD = "prefix" + fn\n  ("demo_r1_sec");'],
+      ['PR4226 P1-3 next-line tagged template', 'const PASSWORD = "prefix" + tag\n  `demo_r1_sec`;'],
+      ['PR4226 P1-3 next-line ternary', 'const PASSWORD = "prefix" + cond\n  ? "a" : "demo_r1_sec";'],
+      ['PR4226 P1-3 next-line comparison ternary', 'const PASSWORD = "prefix" + n\n  === "x" ? "a" : "demo_r1_sec";'],
     ] as const) {
       expect(containsSecret(raw), `${label} containsSecret`).toBe(true);
       const defOut = redactSecretAssignments(raw);
@@ -1259,6 +1273,10 @@ describe('notify relay', () => {
       ['R2 P1-2 curl $(echo x) quoted nested curl', `curl $(echo x) -d 'curl --user user:demo_r1_sec https://a' https://b`, `curl $(echo x) -d 'curl --user [REDACTED] https://a' https://b`],
       ['R2 P1-2 curl quoted nested curl at quote boundary', `sh -c "curl $(get-url) -d 'curl --user user:demo_r1_sec'"`, `sh -c "curl $(get-url) -d 'curl --user [REDACTED]'"`],
       ['R2 P1-2 curl quoted nested curl without subst', `curl -d 'curl --user user:demo_r1_sec https://a' https://b`, `curl -d 'curl --user [REDACTED] https://a' https://b`],
+      ['PR4226 P1-5 curl $(echo --user)', 'curl $(echo --user admin:demo_r1_sec) https://x', 'curl $(echo --user [REDACTED]) https://x'],
+      ['PR4226 P1-5 curl unclosed $( --user', 'curl $( --user admin:demo_r1_sec https://x', 'curl $( --user [REDACTED] https://x'],
+      ['PR4226 P1-5 nested curl $(curl $(echo --user))', 'curl $(curl $(echo --user admin:demo_r1_sec) https://y)', 'curl $(curl $(echo --user [REDACTED]) https://y)'],
+      ['PR4226 P1-5 curl $(echo -v) --user after subst', 'curl $(echo -v) --user admin:demo_r1_sec https://x', 'curl $(echo -v) --user [REDACTED] https://x'],
     ] as const) {
       expect(containsSecret(curlRaw), `${label} containsSecret`).toBe(true);
       expect(replaceSecrets(curlRaw), label).toBe(expected);
@@ -1268,8 +1286,21 @@ describe('notify relay', () => {
     expect(redactSecretAssignments('Set `PASSWORD=`**', proseOpts)).toBe('Set `PASSWORD=`**');
     expect(redactSecretAssignments('PASSWORD=""\n+ item;\n## Acceptance', proseOpts)).toBe('PASSWORD=""\n+ item;\n## Acceptance');
     expect(redactSecretAssignments('PASSWORD=""\n  // note\n+ `code`\n## Acceptance', proseOpts)).toBe('PASSWORD=""\n  // note\n+ `code`\n## Acceptance');
-    expect(redactSecretAssignments('PASSWORD="demo_sec"\n  + "y"\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`\n\n## Next section\nkeep me', proseOpts))
-      .toBe('PASSWORD=[REDACTED]\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`\n\n## Next section\nkeep me');
+    expect(redactSecretAssignments('const PASSWORD = "demo_sec"\n  + "y"\n+ Enable logging; keep defaults\n## Acceptance\n- Verify: `bun run check:type`\n\n## Next section\nkeep me', proseOpts))
+      .toBe('const PASSWORD = [REDACTED]\n+ Enable logging; keep defaults\n## Acceptance\n- Verify: `bun run check:type`\n\n## Next section\nkeep me');
+    expect(redactSecretAssignments('```js\nconst PASSWORD = `${(() => { if (x) /`/; return \'a\'; })()}\ndemo_r1_sec`;\n```', proseOpts))
+      .not.toContain('demo_r1_sec');
+    for (const exactPreserved of [
+      '```js\nconst value = useEnv ? process.env["PASSWORD"] : "" // Leave empty in development\n```\n## Acceptance\nVerify that startup succeeds.',
+      'if (process.env["PASSWORD"] === undefined || os.environ["PASSWORD"] == "") {}',
+      'PASSWORD=""\n+ `bun run check:type`\n+ Enable logging; keep defaults\n## Acceptance\nVerify that startup succeeds.',
+      'PASSWORD=""\n+ "quoted text"\n+ Enable logging; keep defaults\n## Acceptance\nVerify that startup succeeds.',
+      'PASSWORD=""\n+ (parenthesized phrase)\n+ Enable logging; keep defaults\n## Acceptance\nVerify that startup succeeds.',
+      'PASSWORD=""\n[docs](https://example.com)\n+ `bun run check:type`\n## Acceptance\nVerify that startup succeeds.',
+    ]) {
+      expect(containsSecret(exactPreserved), exactPreserved).toBe(false);
+      expect(redactSecretAssignments(exactPreserved, proseOpts), exactPreserved).toBe(exactPreserved);
+    }
     for (const preservedDoc of [
       'Set `PASSWORD=`. Locally before testing.\n## Acceptance\n`bun run check:type`',
       'Set `PASSWORD=""`. Locally before testing.\n## Acceptance\n`bun run check:type`',

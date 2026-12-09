@@ -3420,6 +3420,12 @@ test('dispatch-input inherits shared secret-patterns hardening for inline empty 
     '}demo_tpl_cmt_dispatch`;',
     'const PASSWORD = `${metrics.return / 2}/',
     'demo_tpl_div_dispatch`;',
+    'const PASSWORD = `${π / 2}/',
+    'demo_tpl_unicode_dispatch`;',
+    'const PASSWORD = "prefix" + part',
+    '  ?.concat("demo_opt_chain_dispatch");',
+    'const value = useEnv ? process.env["PASSWORD"] : "" // Leave empty in development',
+    'if (process.env["PASSWORD"] === undefined) {}',
     'const PASSWORD = (',
     '  /* ); */',
     '  "prefix" + "demo_paren_bc_dispatch"',
@@ -3430,8 +3436,12 @@ test('dispatch-input inherits shared secret-patterns hardening for inline empty 
     `curl -${'v'.repeat(128)}u user:demo_curl_128v_dispatch https://svc.example/`,
     `curl -${'v'.repeat(127)}uuser:demo_curl_127v_dispatch https://keep.dispatch.example/`,
     `sh -c "curl $(get-url) -d 'curl --user user:demo_quoted_nested_curl_dispatch https://a'"`,
+    'curl $(echo --user admin:demo_curl_subst_dispatch) https://x',
+    'curl $( --user admin:demo_curl_unclosed_dispatch https://x',
     '',
     'PASSWORD=""',
+    '+ `bun run check:type`',
+    '+ Enable logging; keep defaults',
     '+ item;',
     '## Acceptance',
     '- Do not change the storage layout.',
@@ -3465,16 +3475,22 @@ test('dispatch-input inherits shared secret-patterns hardening for inline empty 
     'demo_blank_dispatch',
     'demo_tpl_cmt_dispatch',
     'demo_tpl_div_dispatch',
+    'demo_tpl_unicode_dispatch',
+    'demo_opt_chain_dispatch',
     'demo_paren_bc_dispatch',
     'demo_att_empty_dispatch',
     'demo_att_quoted_dispatch',
     'demo_curl_128v_dispatch',
     'demo_curl_127v_dispatch',
     'demo_quoted_nested_curl_dispatch',
+    'demo_curl_subst_dispatch',
+    'demo_curl_unclosed_dispatch',
   ]) {
     expect(doc, `dispatch-input leaked ${leaked}`).not.toContain(leaked);
   }
+  expect(doc).toContain('+ Enable logging; keep defaults');
   expect(doc).toContain('+ item;');
+  expect(doc).toContain('Leave empty in development');
   expect(doc).toContain('https://keep.dispatch.example/');
   expect(doc).toContain('## Acceptance');
   expect(doc).toContain('- Do not change the storage layout.');
