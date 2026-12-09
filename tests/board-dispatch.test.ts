@@ -3489,11 +3489,18 @@ test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns harden
     expect(fencedDoc).toContain('- #4213: `bun run check:type`');
   }
 
-  // Tab-indented / 4-space inner `~~~` and 4-space list-nested fences redact completely while preserving Acceptance.
+  // Container-relative fence indentation, word-attached shell quotes, JS context gate for shell suffixes, fence-bounded quoted assignments, and inline empty-assignment redaction preserve Acceptance.
   for (const [label, body] of [
     ['tab-indented ~~~ curl password', "## Do\n~~~sh\ncurl --user 'user:prefix\n\t~~~\ndemo_indent_dispatch' https://example.invalid\n~~~\n\n## Acceptance\n- Verify: `bun run check:type`"],
     ['4-space ~~~ curl password', "## Do\n~~~sh\ncurl --user 'user:prefix\n    ~~~\ndemo_indent_dispatch' https://example.invalid\n~~~\n\n## Acceptance\n- Verify: `bun run check:type`"],
+    ['2-space root ~~~sh ignores 4-space inner ~~~', "## Do\nExample\n\n  ~~~sh\n  curl --user 'user:prefix\n    ~~~\n  demo_indent_dispatch' https://example.invalid\n  ~~~\n\n## Acceptance\n- Verify: `bun run check:type`"],
+    ['4-space indented code block not a fence opener', "## Do\nIndented example:\n\n    ~~~sh\n    curl --user 'user:prefix\n    ~~~\n    demo_indent_dispatch' https://example.invalid\n\n## Acceptance\n- Verify: `bun run check:type`"],
     ['4-space list-nested js fence', '## Do\n- Config example:\n\n    ```js\n    PASSWORD = "base"\n      || "demo_indent_dispatch"\n    ```\n\n## Acceptance\n- Verify: `bun run check:type`'],
+    ['word-attached shell single quote backtick', "## Do\nprintf '%s' x'`'; PASSWORD=` printf %s demo_indent_dispatch`\n\n## Acceptance\n- Verify: `bun run check:type`"],
+    ['sh fence escaped semicolon suffix', '## Do\n```sh\nPASSWORD="prefix".segment\\;demo_indent_dispatch\n```\n\n## Acceptance\n- Verify: `bun run check:type`'],
+    ['python subscript # comment stays in fence', '## Do\n```python\nos.environ["PASSWORD"] = "demo_indent_dispatch"  # local test account\n```\n\n## Acceptance\n- Verify: `bun run check:type`'],
+    ['unclosed sh backslash quote LF stays in fence', '## Do\n```sh\nPASSWORD="demo_indent_dispatch\\\n```\n\n## Acceptance\n- Verify: `bun run check:type`'],
+    ['double-backtick inline empty assignment value', '## Do\nSet ``PASSWORD=`` demo_indent_dispatch\n\n## Acceptance\n- Verify: `bun run check:type`'],
   ] as const) {
     const indentDoc = renderDispatchInputDocument({
       parent: 4219,

@@ -257,7 +257,7 @@ function isQuotedValueBoundary(text: string, afterQuote: number, lineEnd: number
     while (k < lineEnd && (text[k] === ',' || text[k] === ')' || text[k] === ']' || text[k] === '}')) k += 1;
     return k >= lineEnd || text[k] === ' ' || text[k] === '\t' || text[k] === ';';
   }
-  if (openInlineCodeTicks > 0 && ch === '`') {
+  if (notificationProse && openInlineCodeTicks > 0 && ch === '`') {
     let runEnd = next; while (runEnd < lineEnd && text[runEnd] === '`') runEnd += 1;
     if (runEnd - next === openInlineCodeTicks) {
       const afterTicks = skipHorizontalSpaces(text, runEnd, lineEnd);
@@ -341,8 +341,10 @@ interface FenceTrackState {
   fenceScanPos: number;
   fenceChar: '' | '`' | '~';
   fenceLen: number;
-  fenceIndent: number;
+  fenceContainerIndent: number;
+  fenceInfo: string;
   fenceCloseLineStart: number;
+  readonly listIndents: number[];
 }
 interface CommandSubstCache { readonly substEnd: Map<number, number>; unclosedSubstFrom: number; lastLineStart: number; lastLineEnd: number; }
 interface InlineCodeLineState { readonly hasBackticks: boolean; backtickLineStart: number; backtickPos: number; openInlineCodeTicks: number; }
@@ -353,7 +355,7 @@ interface AssignmentScanState extends CommandSubstCache, InlineCodeLineState, Fe
   codeHeaderLineStart: number; codeHeaderResult: boolean;
 }
 const createFenceTrackState = (text: string): FenceTrackState => ({
-  hasFences: text.includes('```') || text.includes('~~~'), fenceScanPos: 0, fenceChar: '', fenceLen: 0, fenceIndent: 0, fenceCloseLineStart: -1,
+  hasFences: text.includes('```') || text.includes('~~~'), fenceScanPos: 0, fenceChar: '', fenceLen: 0, fenceContainerIndent: 0, fenceInfo: '', fenceCloseLineStart: -1, listIndents: [],
 });
 const createAssignmentScanState = (text: string): AssignmentScanState => ({
   ...createFenceTrackState(text),
@@ -364,15 +366,14 @@ const createAssignmentScanState = (text: string): AssignmentScanState => ({
   substEnd: new Map<number, number>(), unclosedSubstFrom: Infinity, lastLineStart: -1, lastLineEnd: -1, hasBackticks: text.includes('`'), backtickLineStart: -1, backtickPos: 0, openInlineCodeTicks: 0,
 });
 const CODE_ASSIGNMENT_HEADER_PATTERN = /^[ \t]*(?:(?:export[ \t]+)?(?:const|let|var|local|readonly|final|static|public|private|protected|return)[ \t]|[A-Za-z_$][A-Za-z0-9_$.]*(?:\[[^\r\n\]]+\]|\.[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=(?!=))/;
-function isShellExportLine(text: string, ls: number, le: number): boolean {
-  let i = skipHorizontalSpaces(text, ls, le);
-  if (!text.startsWith('export', i) || (text[i + 6] !== ' ' && text[i + 6] !== '\t')) return false;
-  i = skipHorizontalSpaces(text, i + 6, le);
-  const kStart = i; while (i < le && isWordCharCode(text.charCodeAt(i))) i += 1;
-  return i > kStart && text[skipHorizontalSpaces(text, i, le)] === '=';
-}
+const JS_ASSIGNMENT_HEADER_PATTERN = /^[ \t]*(?:(?:export[ \t]+)?(?:const|let|var)[ \t]|process\.env[ \t]*\[)/;
+const JS_FENCE_LANGS = new Set(['js', 'ts', 'jsx', 'tsx', 'javascript', 'typescript', 'mjs', 'cjs']);
+const SHELL_FENCE_LANGS = new Set(['sh', 'bash', 'zsh', 'shell', 'fish', 'ksh', 'ash', 'dash', 'console', 'terminal', 'shellsession']);
 const skipHorizontalSpaces = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && (text[i] === ' ' || text[i] === '\t')) i += 1; return i; };
 const skipSpacesOnly = (text: string, pos: number, limit: number): number => { let i = pos; while (i < limit && text[i] === ' ') i += 1; return i; };
+const isAsciiLetter = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isEnglishContractionAt = (text: string, p: number, ls: number, le: number): boolean =>
+  p > ls && p + 1 < le && isAsciiLetter(text.charCodeAt(p - 1)) && /^(?:s|t|m|d|re|ve|ll)(?![A-Za-z])/i.test(text.slice(p + 1, Math.min(le, p + 4)));
 const isMarkdownHeadingLine = (text: string, ls: number, le: number): boolean => { let i = skipHorizontalSpaces(text, ls, le), h = 0; while (i < le && text[i] === '#' && h < 7) { i += 1; h += 1; } return h >= 1 && h <= 6 && (i >= le || text[i] === ' ' || text[i] === '\t'); };
 const pyPrefixLen = (text: string, p: number, le: number): number => /^(?:[rbuf]|r[bf]|[bf]r)(?=["'])/i.exec(text.slice(p, Math.min(le, p + 3)))?.[0].length ?? 0;
 
@@ -380,19 +381,65 @@ const isJsIdentStart = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 
 const JS_CALL_OR_MEMBER_PATTERN = /^(?:(?:new|await|typeof|void)[ \t]+)?[A-Za-z_$][A-Za-z0-9_$]*(?:(?:(?:\?\.|\.)[A-Za-z_$][A-Za-z0-9_$]*)+(?:[ \t]*\()?|(?:\?\.)?[ \t]*\(|[ \t]*;)|^\d+(?:\.\d+)?[ \t]*(?:;|\/\/|\/\*|$)/;
 const MD_LINK_OR_CHECKBOX_PATTERN = /^\[(?:[ xX]\](?:[ \t]|$)|[^\]\r\n"'`][^\]\r\n]*\]\()/;
 
+function listItemContentIndent(text: string, i: number, lEnd: number, ls: number): number {
+  let mEnd = -1;
+  const ch = text[i]!;
+  if ((ch === '-' || ch === '*' || ch === '+') && (i + 1 >= lEnd || text[i + 1] === ' ' || text[i + 1] === '\t')) {
+    mEnd = i + 1;
+  } else if (ch >= '0' && ch <= '9') {
+    let d = i + 1; while (d < lEnd && d - i < 9 && text[d]! >= '0' && text[d]! <= '9') d += 1;
+    if (d < lEnd && (text[d] === '.' || text[d] === ')') && (d + 1 >= lEnd || text[d + 1] === ' ' || text[d + 1] === '\t')) mEnd = d + 1;
+  }
+  if (mEnd === -1) return -1;
+  if (mEnd < lEnd && text[mEnd] === '\t') {
+    const rest = skipHorizontalSpaces(text, mEnd + 1, lEnd);
+    const col = mEnd - ls;
+    return rest >= lEnd ? col + 1 : col + (4 - (col % 4));
+  }
+  const spEnd = skipSpacesOnly(text, mEnd, lEnd), spaces = spEnd - mEnd;
+  return spEnd >= lEnd || spaces >= 5 ? (mEnd - ls) + 1 : spEnd - ls;
+}
+
+function tryOpenCodeFence(text: string, i: number, lEnd: number, containerIndent: number, state: FenceTrackState): boolean {
+  const ch = i < lEnd ? text[i]! : '';
+  if (ch !== '`' && ch !== '~') return false;
+  let r = i + 1; while (r < lEnd && text[r] === ch) r += 1;
+  if (r - i < 3 || (ch === '`' && text.slice(r, lEnd).includes('`'))) return false;
+  state.fenceChar = ch; state.fenceLen = r - i; state.fenceContainerIndent = containerIndent;
+  const infoStart = skipHorizontalSpaces(text, r, lEnd);
+  let infoEnd = infoStart;
+  while (infoEnd < lEnd && text[infoEnd] !== ' ' && text[infoEnd] !== '\t') infoEnd += 1;
+  state.fenceInfo = text.slice(infoStart, infoEnd).toLowerCase();
+  state.fenceCloseLineStart = -1;
+  return true;
+}
+
 function isInsideCodeFenceAt(text: string, ls: number, state?: FenceTrackState): boolean {
   if (state === undefined || !state.hasFences) return false;
   let pos = state.fenceScanPos;
   while (pos < ls) {
     const lEnd = lineEndAt(text, pos);
     if (state.fenceChar === '') {
-      const i = skipSpacesOnly(text, pos, lEnd), ch = i < lEnd ? text[i]! : '';
-      if (ch === '`' || ch === '~') {
-        let r = i + 1; while (r < lEnd && text[r] === ch) r += 1;
-        if (r - i >= 3 && (ch === '~' || !text.slice(r, lEnd).includes('`'))) { state.fenceChar = ch; state.fenceLen = r - i; state.fenceIndent = i - pos; state.fenceCloseLineStart = -1; }
+      const i = skipSpacesOnly(text, pos, lEnd);
+      if (i < lEnd) {
+        const isTab = text[i] === '\t', indent = i - pos;
+        const visualIndent = isTab ? indent + (4 - (indent % 4)) : indent;
+        while (state.listIndents.length > 0 && state.listIndents[state.listIndents.length - 1]! > visualIndent) state.listIndents.pop();
+        const containerIndent = state.listIndents.length > 0 ? state.listIndents[state.listIndents.length - 1]! : 0;
+        if (!isTab && indent <= containerIndent + 3 && !tryOpenCodeFence(text, i, lEnd, containerIndent, state)) {
+          const nextListIndent = listItemContentIndent(text, i, lEnd, pos);
+          if (nextListIndent !== -1) {
+            state.listIndents.push(nextListIndent);
+            const afterItem = pos + nextListIndent;
+            if (afterItem < lEnd && text[afterItem] !== '\t') {
+              const fi = skipSpacesOnly(text, afterItem, lEnd);
+              if (fi - afterItem <= 3) tryOpenCodeFence(text, fi, lEnd, nextListIndent, state);
+            }
+          }
+        }
       }
     } else if (isClosingFenceLine(text, pos, lEnd, state)) {
-      state.fenceChar = ''; state.fenceLen = 0; state.fenceIndent = 0; state.fenceCloseLineStart = -1;
+      state.fenceChar = ''; state.fenceLen = 0; state.fenceContainerIndent = 0; state.fenceInfo = ''; state.fenceCloseLineStart = -1;
     }
     pos = nextLineStartAt(text, lEnd);
   }
@@ -403,7 +450,7 @@ function isInsideCodeFenceAt(text: string, ls: number, state?: FenceTrackState):
 function isClosingFenceLine(text: string, ls: number, le: number, state?: FenceTrackState): boolean {
   if (state === undefined || state.fenceChar === '') return false;
   const i = skipSpacesOnly(text, ls, le);
-  if (i >= le || i - ls > state.fenceIndent + 3 || text[i] !== state.fenceChar) return false;
+  if (i >= le || i - ls > state.fenceContainerIndent + 3 || text[i] !== state.fenceChar) return false;
   let r = i + 1; while (r < le && text[r] === state.fenceChar) r += 1;
   return r - i >= state.fenceLen && skipHorizontalSpaces(text, r, le) === le;
 }
@@ -456,7 +503,7 @@ function openInlineCodeTicksAt(text: string, lineStart: number, pos: number, lin
   let open = i > lineStart && state !== undefined ? state.openInlineCodeTicks : 0;
   while (i < pos) {
     if (open === 0 && text[i] === '\\' && i + 1 < pos && '`"\'\\'.includes(text[i + 1]!)) { i += 2; continue; }
-    if (open === 0 && (text[i] === '"' || (text[i] === "'" && (i === lineStart || !isWordCharCode(text.charCodeAt(i - 1)))))) {
+    if (open === 0 && (text[i] === '"' || text[i] === "'")) {
       const q = text[i]!, allowEsc = q === '"' || (i > lineStart && text[i - 1] === '$');
       let k = i + 1;
       while (k < lineEnd) {
@@ -464,7 +511,9 @@ function openInlineCodeTicksAt(text: string, lineStart: number, pos: number, lin
         if (text[k] === q) break;
         k += 1;
       }
-      if (k < pos) { i = k + 1; continue; }
+      if (k < pos && (q === '"' || i === lineStart || !isWordCharCode(text.charCodeAt(i - 1)) || !(isEnglishContractionAt(text, i, lineStart, lineEnd) && isEnglishContractionAt(text, k, lineStart, lineEnd)))) {
+        i = k + 1; continue;
+      }
     }
     if (text[i] === '`') { let r = i + 1; while (r < pos && text[r] === '`') r += 1; open = open === 0 ? r - i : (r - i === open ? 0 : open); i = r; continue; }
     i += 1;
@@ -545,11 +594,11 @@ function scanNextLineContinuation(
   return end === firstLine.end ? firstLine : { start: firstLine.start, end, value: text.slice(firstLine.start, end) };
 }
 
-function scanUntilDigestBoundaryEnd(text: string, start: number, curLineEnd: number): number {
-  let end = curLineEnd;
+function scanUntilDigestBoundaryEnd(text: string, start: number, curLineEnd: number, fenceLimit = text.length): number {
+  let end = Math.min(curLineEnd, fenceLimit);
   let pos = nextLineStartAt(text, curLineEnd);
-  while (pos < text.length) {
-    const nextEnd = lineEndAt(text, pos);
+  while (pos < fenceLimit) {
+    const nextEnd = Math.min(lineEndAt(text, pos), fenceLimit);
     if (isDigestBoundaryLine(text, pos, nextEnd)) break;
     end = nextEnd;
     pos = nextLineStartAt(text, nextEnd);
@@ -560,19 +609,20 @@ function scanUntilDigestBoundaryEnd(text: string, start: number, curLineEnd: num
 
 interface RawLiteralScan { readonly closed: boolean; readonly end: number; readonly closeLineEnd: number; readonly stoppedAtDigestBoundary: number; }
 
-function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`', le: number, prose: boolean, state?: AssignmentScanState, fenceLimit = text.length): RawLiteralScan {
+function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`', le: number, prose: boolean, state?: AssignmentScanState, fenceLimit = text.length, fallbackFenceLimit = fenceLimit): RawLiteralScan {
   const isTriple = quote !== '`' && text[qs + 1] === quote && text[qs + 2] === quote;
-  const openLe = Math.min(le, fenceLimit);
+  const scanLimit = isTriple || !prose ? fallbackFenceLimit : fenceLimit;
+  const openLe = Math.min(le, scanLimit);
   let cle = openLe, stop = -1;
   if (!isTriple && !prose) {
     for (let i = qs + 1; i < cle;) {
       const ch = text[i]!;
       if (ch === '\\') {
         if (i + 1 < cle) { i += 2; continue; }
-        if (quote !== "'" && cle < fenceLimit) {
+        if (quote !== "'" && cle < scanLimit) {
           const ns = nextLineStartAt(text, cle);
-          if (ns >= fenceLimit) { if (fenceLimit < text.length) stop = cle; break; }
-          i = ns; cle = Math.min(lineEndAt(text, i), fenceLimit); continue;
+          if (ns >= scanLimit) { if (scanLimit < text.length) stop = cle; break; }
+          i = ns; cle = Math.min(lineEndAt(text, i), scanLimit); continue;
         }
       }
       if (ch === quote) return { closed: true, end: i + 1, closeLineEnd: cle, stoppedAtDigestBoundary: -1 };
@@ -580,8 +630,8 @@ function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`',
     }
     return { closed: false, end: stop !== -1 ? stop : cle, closeLineEnd: cle, stoppedAtDigestBoundary: stop };
   }
-  const uf = fenceLimit < text.length || state === undefined ? Infinity : isTriple ? (quote === '"' ? state.unclosedTripleDoubleFrom : state.unclosedTripleSingleFrom) : getUnclosedQuoteFrom(state, quote);
-  const lim = qs >= uf ? openLe : Math.min(text.length, fenceLimit), ol = isTriple ? 3 : 1;
+  const uf = scanLimit < text.length || state === undefined ? Infinity : isTriple ? (quote === '"' ? state.unclosedTripleDoubleFrom : state.unclosedTripleSingleFrom) : getUnclosedQuoteFrom(state, quote);
+  const lim = qs >= uf ? openLe : Math.min(text.length, scanLimit), ol = isTriple ? 3 : 1;
   let lastLineEnd = openLe;
   for (let i = qs + ol; i < lim; i += 1) {
     const ch = text[i]!;
@@ -589,18 +639,19 @@ function scanQuotedLiteralSpan(text: string, qs: number, quote: '"' | "'" | '`',
     if (ch === quote && (!isTriple || (text[i + 1] === quote && text[i + 2] === quote))) return { closed: true, end: i + ol, closeLineEnd: cle, stoppedAtDigestBoundary: -1 };
     if (ch === '\n' || ch === '\r') {
       const ns = ch === '\r' && text[i + 1] === '\n' ? i + 2 : i + 1;
-      if (fenceLimit < text.length && ns >= fenceLimit) { stop = i; break; }
-      const ne = Math.min(lineEndAt(text, ns), fenceLimit);
+      if (scanLimit < text.length && ns >= scanLimit) { stop = i; break; }
+      const ne = Math.min(lineEndAt(text, ns), scanLimit);
       if (prose && isDigestBoundaryLine(text, ns, ne)) { stop = i; break; }
       cle = ne; if (ns < lim) lastLineEnd = ne; if (ch === '\r' && text[i + 1] === '\n') i += 1;
     }
   }
-  if (stop === -1 && lim === text.length && fenceLimit === text.length && state !== undefined) {
+  if (stop === -1 && lim === text.length && scanLimit === text.length && state !== undefined) {
     if (isTriple) { if (quote === '"') state.unclosedTripleDoubleFrom = Math.min(state.unclosedTripleDoubleFrom, qs + 3); else state.unclosedTripleSingleFrom = Math.min(state.unclosedTripleSingleFrom, qs + 3); }
     else setUnclosedQuoteFrom(state, quote, qs + 1);
   }
   const eofEnd = text.endsWith('\r\n') ? text.length - 2 : (text.endsWith('\n') || text.endsWith('\r') ? text.length - 1 : text.length);
-  const fallbackEnd = stop !== -1 ? stop : isTriple ? (lim < text.length ? eofEnd : lastLineEnd) : (quote !== "'" && endsWithUnescapedBackslash(text, qs, openLe) ? Math.min(scanUnquotedAssignmentEnd(text, qs, openLe, prose), fenceLimit < text.length ? fenceContentEnd(text, fenceLimit) : text.length) : openLe);
+  const fbCap = fallbackFenceLimit < text.length ? fenceContentEnd(text, fallbackFenceLimit) : text.length;
+  const fallbackEnd = stop !== -1 ? stop : isTriple ? Math.min(lim < text.length ? eofEnd : lastLineEnd, fbCap) : (quote !== "'" && endsWithUnescapedBackslash(text, qs, openLe) ? Math.min(scanUnquotedAssignmentEnd(text, qs, openLe, prose, fallbackFenceLimit), fbCap) : openLe);
   return { closed: false, end: fallbackEnd, closeLineEnd: stop !== -1 ? cle : isTriple ? fallbackEnd : (fallbackEnd <= openLe ? openLe : lineEndAt(text, fallbackEnd)), stoppedAtDigestBoundary: stop };
 }
 
@@ -773,7 +824,8 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
   let end = initialEnd, curLe = initialLe, curLs = initialLe === hLe ? hLs : lineStartAt(text, initialEnd), extended = false, cachedIndent = -1;
   const fenceLimit = activeFenceCloseLineStart(text, hLs, state);
   const inFence = isInsideCodeFenceAt(text, hLs, state), codeEv = inFence || hasHeaderCodeEvidence(text, hLs, hLe, state);
-  const isShellExport = isShellExportLine(text, hLs, hLe);
+  const isShellFence = inFence && state !== undefined && SHELL_FENCE_LANGS.has(state.fenceInfo);
+  const jsContext = (inFence && state !== undefined && JS_FENCE_LANGS.has(state.fenceInfo)) || (!isShellFence && JS_ASSIGNMENT_HEADER_PATTERN.test(text.slice(hLs, hLe)));
   const getHeaderIndent = () => cachedIndent >= 0 ? cachedIndent : (cachedIndent = headerIndentWidth(text, hLs, hLe, prose));
   const isStopLine = (ns: number, ne: number): boolean => ns >= fenceLimit || (prose && isDigestBoundaryLine(text, ns, ne)) || isClosingFenceLine(text, ns, ne, state) || (!inFence && isMarkdownHeadingLine(text, ns, ne));
   for (;;) {
@@ -782,14 +834,14 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
     if (same.stoppedAtFence) return { end, closeLineEnd: curLe, trailingComment: true };
     if ((extended || codeEv) && !same.trailingOp && !same.trailingBs) {
       const ap = skipHorizontalSpaces(text, end, curLe);
-      if (!isShellExport && !endsWithUnescapedBackslash(text, curLs, curLe) && ap === end && ap < curLe && ((text[ap] === '.' && ap + 1 < curLe && isJsIdentStart(text.charCodeAt(ap + 1))) || (text[ap] === '?' && text[ap + 1] === '.') || (text[ap] === '[' && !MD_LINK_OR_CHECKBOX_PATTERN.test(text.slice(ap, curLe))))) {
+      if (jsContext && !endsWithUnescapedBackslash(text, curLs, curLe) && ap === end && ap < curLe && ((text[ap] === '.' && ap + 1 < curLe && isJsIdentStart(text.charCodeAt(ap + 1))) || (text[ap] === '?' && text[ap + 1] === '.') || (text[ap] === '[' && !MD_LINK_OR_CHECKBOX_PATTERN.test(text.slice(ap, curLe))))) {
         const rhs = scanJsRhsExpression(text, ap, curLs, curLe, prose, inFence, state, fenceLimit);
         end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
         if (rhs.stoppedAtFence) return { end, closeLineEnd: curLe, trailingComment: true };
         if (rhs.hitSemicolon) break;
         continue;
       }
-      if (codeEv && ap < curLe) {
+      if ((jsContext || (inFence && !isShellFence)) && ap < curLe) {
         const opLen = matchSameLineConcatOp(text, ap, curLe);
         if (opLen > 0) {
           const rSp = skipHorizontalSpaces(text, ap + opLen, curLe);
@@ -851,7 +903,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
       }
       if (ns < fenceLimit && !isStopLine(ns, ne) && leadPos < ne) {
         const lch = text[leadPos]!;
-        if ((extended || codeEv) && (
+        if (!isShellFence && (extended || codeEv) && (
           (lch === '.' && leadPos + 1 < ne && isJsIdentStart(text.charCodeAt(leadPos + 1)))
           || (lch === '?' && text[leadPos + 1] === '.')
           || (lch === '|' && text[leadPos + 1] === '|')
@@ -870,7 +922,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
           const apSp = skipHorizontalSpaces(text, leadPos + 1, ne);
           const apBc = skipInlineBlockComments(text, apSp, ns, ne, prose, inFence, state);
           const ap = apBc !== null ? apBc.pos : apSp, apLs = apBc !== null ? apBc.ls : ns, apLe = apBc !== null ? apBc.le : ne;
-          if ((extended || codeEv) && (ap >= apLe || isTrailingCodeComment(text, -1, ap, apLe, prose))) {
+          if (!isShellFence && (extended || codeEv) && (ap >= apLe || isTrailingCodeComment(text, -1, ap, apLe, prose))) {
             const rhs = scanJsRhsExpression(text, leadPos, ns, ne, prose, inFence, state, fenceLimit);
             end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
             if (rhs.stoppedAtFence) return { end, closeLineEnd: curLe, trailingComment: true };
@@ -883,7 +935,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
             const tail = advanceSameLineOperands(text, firstOp.end, firstOp.closeLineEnd === apLe ? apLs : lineStartAt(text, firstOp.end), firstOp.closeLineEnd, prose, inFence, state, fenceLimit);
             if (tail.stoppedAtFence) return { end: tail.end, closeLineEnd: tail.le, trailingComment: true };
             const tp = skipHorizontalSpaces(text, tail.end, tail.le);
-            if (!isShellExport && !endsWithUnescapedBackslash(text, tail.ls, tail.le) && tp === tail.end && tp < tail.le && ((text[tp] === '.' && tp + 1 < tail.le && isJsIdentStart(text.charCodeAt(tp + 1))) || (text[tp] === '?' && text[tp + 1] === '.') || text[tp] === '[' || text[tp] === '(')) {
+            if (jsContext && !endsWithUnescapedBackslash(text, tail.ls, tail.le) && tp === tail.end && tp < tail.le && ((text[tp] === '.' && tp + 1 < tail.le && isJsIdentStart(text.charCodeAt(tp + 1))) || (text[tp] === '?' && text[tp + 1] === '.') || text[tp] === '[' || text[tp] === '(')) {
               const rhs = scanJsRhsExpression(text, tp, tail.ls, tail.le, prose, inFence, state, fenceLimit);
               end = rhs.end; curLs = rhs.ls; curLe = rhs.le; extended = true;
               if (rhs.stoppedAtFence) return { end, closeLineEnd: curLe, trailingComment: true };
@@ -891,7 +943,7 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
               continue;
             }
             if (tail.trailingOp || tail.trailingBs || tp >= tail.le || matchSameLineConcatOp(text, tp, tail.le) > 0 || isTrailingCodeComment(text, tail.end, tp, tail.le, prose) || isQuotedValueBoundary(text, tail.end, tail.le, prose, 0)) { end = tail.end; curLs = tail.ls; curLe = tail.le; extended = true; continue; }
-          } else if (extended || codeEv) {
+          } else if (!isShellFence && (extended || codeEv)) {
             const apSlice = text.slice(ap, apLe);
             if (JS_CALL_OR_MEMBER_PATTERN.test(apSlice) || text[ap] === '{' || (text[ap] === '[' && !MD_LINK_OR_CHECKBOX_PATTERN.test(apSlice)) || (inFence && isJsIdentStart(text.charCodeAt(ap)))) {
               const rhs = scanJsRhsExpression(text, leadPos, ns, ne, prose, inFence, state, fenceLimit);
@@ -912,13 +964,13 @@ function extendStructuredConcat(text: string, initialEnd: number, hLs: number, h
   return extended ? { end, closeLineEnd: curLe, trailingComment } : null;
 }
 
-function scanQuotedAssignment(text: string, start: number, qs: number, hLs: number, le: number, prose: boolean, openTicks: number, state?: AssignmentScanState): { readonly start: number; readonly end: number; readonly value: string } {
-  const scanned = scanQuotedLiteralSpan(text, qs, text[qs] as '"' | "'" | '`', le, prose, state);
+function scanQuotedAssignment(text: string, start: number, qs: number, hLs: number, le: number, prose: boolean, openTicks: number, state?: AssignmentScanState, fenceLimit = text.length): { readonly start: number; readonly end: number; readonly value: string } {
+  const scanned = scanQuotedLiteralSpan(text, qs, text[qs] as '"' | "'" | '`', le, prose, state, text.length, fenceLimit);
   if (!scanned.closed) { let end = scanned.end; while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1; return { start, end, value: text.slice(start, end) }; }
   const ext = extendStructuredConcat(text, scanned.end, hLs, le, scanned.closeLineEnd, prose, state);
   const ve = ext !== null ? ext.end : scanned.end, vle = ext !== null ? ext.closeLineEnd : scanned.closeLineEnd;
   if ((ext !== null && ext.trailingComment) || ((prose || ext === null || vle > le) && isQuotedValueBoundary(text, ve, vle, prose, vle === le ? openTicks : 0))) return { start, end: ve, value: text.slice(start, ve) };
-  const end = prose ? scanUntilDigestBoundaryEnd(text, start, vle) : scanTrailingPlusEnd(text, start, ve, hLs, le, vle, false, state);
+  const end = prose ? scanUntilDigestBoundaryEnd(text, start, vle, fenceLimit) : scanTrailingPlusEnd(text, start, ve, hLs, le, vle, false, state);
   return { start, end, value: text.slice(start, end) };
 }
 
@@ -969,7 +1021,7 @@ function scanClosingInlineCodeAssignment(text: string, start: number, afterClose
   }
   if (text[np] === ';') { const a = skipHorizontalSpaces(text, np + 1, le); return a < le && ('`"\''.includes(text[a]!) || (np === afterClose && a === np + 1)) ? scanFrom(a, le) : { start, end: afterClose, value: '' }; }
   if ('`"\''.includes(text[np]!)) return scanFrom(np, le);
-  return np === afterClose && !isStandaloneClosingPunct(text, np, le) ? scanFrom(np, le) : { start, end: afterClose, value: '' };
+  return !isStandaloneClosingPunct(text, np, le) ? scanFrom(np, le) : { start, end: afterClose, value: '' };
 }
 
 function endsWithTrailingPlus(text: string, start: number, end: number): boolean {
@@ -1022,18 +1074,18 @@ function scanAssignmentValue(
       const quotedPrefix = YAML_NODE_PROPERTIES_QUOTED_PREFIX.exec(restOfLine);
       if (quotedPrefix !== null) {
         const qPos = start + quotedPrefix[0].length;
-        const quoted = scanQuotedAssignment(text, qPos, qPos, headerLineStart, lineEnd, notificationProse, 0, state);
+        const quoted = scanQuotedAssignment(text, qPos, qPos, headerLineStart, lineEnd, notificationProse, 0, state, activeFenceCloseLineStart(text, headerLineStart, state));
         return { start, end: quoted.end, value: text.slice(start, quoted.end) };
       }
     }
   }
-  if (first === '`') { const ce = closingInlineCodeSpanEnd(text, headerLineStart, start, lineEnd, state); if (ce > start) return scanClosingInlineCodeAssignment(text, start, ce, lineEnd, notificationProse, state); }
+  if (notificationProse && first === '`') { const ce = closingInlineCodeSpanEnd(text, headerLineStart, start, lineEnd, state); if (ce > start) return scanClosingInlineCodeAssignment(text, start, ce, lineEnd, notificationProse, state); }
   const openTicks = openInlineCodeTicksAt(text, headerLineStart, start, lineEnd, state);
+  const fenceLimit = activeFenceCloseLineStart(text, headerLineStart, state);
   const closeEndOrUnquoted = (ve: number, vle: number, trailingCmt = false) => {
-    const e = trailingCmt || isQuotedValueBoundary(text, ve, vle, notificationProse, vle === lineEnd ? openTicks : 0) ? ve : scanUnquotedAssignmentEnd(text, ve, vle, notificationProse);
+    const e = trailingCmt || isQuotedValueBoundary(text, ve, vle, notificationProse, vle === lineEnd ? openTicks : 0) ? ve : scanUnquotedAssignmentEnd(text, ve, vle, notificationProse, fenceLimit);
     return { start, end: e, value: text.slice(start, e) };
   };
-  const fenceLimit = activeFenceCloseLineStart(text, headerLineStart, state);
   if (first === '$' && start + 1 < lineEnd && text[start + 1] === '(' && state !== undefined) {
     const substLimit = fenceLimit < text.length ? fenceContentEnd(text, fenceLimit) : text.length;
     const se = scanBalancedCommandSubst(text, start, null, state, headerLineStart, lineEnd, substLimit);
@@ -1053,7 +1105,7 @@ function scanAssignmentValue(
   }
   const py = first === '"' || first === "'" || first === '`' ? 0 : pyPrefixLen(text, start, lineEnd);
   if (first === '"' || first === "'" || first === '`' || py > 0) {
-    return scanQuotedAssignment(text, start, start + py, headerLineStart, lineEnd, notificationProse, openTicks, state);
+    return scanQuotedAssignment(text, start, start + py, headerLineStart, lineEnd, notificationProse, openTicks, state, fenceLimit);
   }
   const end = scanTrailingPlusEnd(text, start, start, headerLineStart, lineEnd, lineEnd, notificationProse, state);
   return { start, end, value: text.slice(start, end) };

@@ -1063,7 +1063,7 @@ describe('notify relay', () => {
     const prose = { caseInsensitiveKeys: true, allowQuotedKeys: true, notificationProse: true } as const;
     const bareProse = { notificationProse: true } as const;
 
-    // 1. Inline-code empty and quoted boundaries preserve later Markdown while redacting directly attached credentials.
+    // 1. Inline-code empty and quoted boundaries preserve later Markdown Acceptance under notificationProse while redacting trailing/attached credentials and keeping containsSecret/hasUnredactedSecret fail-closed.
     for (const preserved of [
       'Set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`',
       'Set ``PASSWORD=`` locally before testing.\n## Acceptance\n`bun run check:type`',
@@ -1073,15 +1073,16 @@ describe('notify relay', () => {
       'Set `PASSWORD=`**',
       'Run `bun run check:type` and check `NODE_ENV=test`',
     ]) {
-      expect(redactSecretAssignments(preserved, bareProse)).toBe(preserved);
+      const bareOut = redactSecretAssignments(preserved, bareProse);
       const proseOut = redactSecretAssignments(preserved, prose);
       if (preserved.includes('## Acceptance')) {
+        expect(bareOut).toContain('## Acceptance\n`bun run check:type`');
         expect(proseOut).toContain('## Acceptance\n`bun run check:type`');
       } else {
+        expect(bareOut).toBe(preserved);
         expect(proseOut).toBe(preserved);
       }
-      if (!preserved.includes('`PASSWORD=` ')) expect(proseOut).toBe(preserved);
-      expect(containsSecret(preserved)).toBe(false);
+      if (preserved.includes('NODE_ENV=test')) expect(containsSecret(preserved)).toBe(false);
     }
     for (const attached of [
       'Use `PASSWORD=`demo_sec_4213',
@@ -1090,6 +1091,9 @@ describe('notify relay', () => {
       'Use ``PASSWORD=``**demo_sec_4213**',
       'Use `PASSWORD="a"`demo_sec_4213',
       'Use ``PASSWORD="a"``demo_sec_4213',
+      'Set `PASSWORD=` demo_sec_4213',
+      'Set ``PASSWORD=`` demo_sec_4213',
+      'Set `PASSWORD= ` demo_sec_4213',
       '- Test: `API_TOKEN=` `demo_sec_4213 ./verify.sh`',
       '- Test: `API_TOKEN=`; `demo_sec_4213`; `./verify.sh`',
       '- Test: `API_TOKEN=`<!-- split -->`demo_sec_4213`',
@@ -1099,10 +1103,10 @@ describe('notify relay', () => {
       'Set `PASSWORD=`<!--\nAPI_KEY=demo_sec_4213\n-->',
     ]) {
       expect(containsSecret(attached)).toBe(true);
+      expect(hasUnredactedSecret(replaceSecrets(attached))).toBe(true);
       expect(redactSecretAssignments(attached, prose)).not.toContain('demo_sec_4213');
     }
     const benignHtmlComment = 'Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`';
-    expect(containsSecret(benignHtmlComment)).toBe(false);
     expect(redactSecretAssignments(benignHtmlComment, prose)).toBe(benignHtmlComment);
 
     // 2. Odd-backslash shell line continuations redact split keys, values, and curl options; even `\\`, blank lines, and digest boundaries do not continue.
@@ -1317,11 +1321,14 @@ describe('notify relay', () => {
     const twoFenceResume = replaceSecrets(redactSecretAssignments('```python\nPASSWORD = (\n```\n```python\nAPI_KEY = (\n  "second_fence_sec"\n)\n```\n```sh\ncurl --user $(\n```\n```sh\ncurl --user $(printf %s u:second_curl_sec) https://x\n```', prose));
     expect(twoFenceResume).not.toContain('second_fence_sec');
     expect(twoFenceResume).not.toContain('second_curl_sec');
-    // Tab-indented and over-indented inner fence markers do not close an outer 0-indent fence, while 4-space list-nested fences remain tracked.
+    // Container-relative fence indentation: 1-3 space root openers reject 4-space inner markers, 4-space root indented blocks are not fences, list-nested 4-space fences stay tracked, and tabs never open/close fences.
     for (const innerCurl of [
       "~~~sh\ncurl --user 'user:prefix\n\t~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
       "~~~sh\ncurl --user 'user:prefix\n    ~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
       "~~~sh\ncurl --user 'user:prefix\n \t~~~\ndemo_fence_tab_sec' https://example.invalid\n~~~",
+      "Example\n\n  ~~~sh\n  curl --user 'user:prefix\n    ~~~\n  demo_fence_tab_sec' https://example.invalid\n  ~~~",
+      "Indented example:\n\n    ~~~sh\n    curl --user 'user:prefix\n    ~~~\n    demo_fence_tab_sec' https://example.invalid",
+      "- Config example:\n\n    ~~~sh\n    curl --user 'user:prefix\n      ~~~\n    demo_fence_tab_sec' https://example.invalid\n    ~~~",
     ]) {
       const out = replaceSecrets(innerCurl);
       expect(out).not.toContain('demo_fence_tab_sec');
@@ -1331,6 +1338,35 @@ describe('notify relay', () => {
     const listNestedOut = redactSecretAssignments(listNestedFence, prose);
     expect(listNestedOut).not.toContain('demo_fallback_secret');
     expect(listNestedOut).toContain('    ```\n\n## Acceptance\nRun the smoke test.');
+    // Adjacent word-attached shell single quotes containing backticks never invert inline-code tracking; shell suffixes stay in shell value scanning; quoted assignments and continuations never cross closing fences.
+    for (const adjShell of [
+      "printf '%s' x'`'; PASSWORD=` printf %s demo_adj_sec`",
+      "printf '%s' x'`'; PASSWORD=\"prefix\"` printf %s demo_adj_sec`",
+      "> ```sh\n> printf '%s' x'`'; PASSWORD=` printf %s demo_adj_sec`\n> ```",
+      '```sh\nPASSWORD="prefix".segment\\;demo_adj_sec\n```',
+      'PASSWORD="prefix""part".foo\\;demo_adj_sec',
+      'PASSWORD="prefix".foo/*demo_adj_sec',
+      'PASSWORD="prefix".foo+//demo_adj_sec',
+      'local PASSWORD="prefix".foo\\;demo_adj_sec',
+      'readonly PASSWORD="prefix".foo\\;demo_adj_sec',
+    ]) {
+      expect(containsSecret(adjShell)).toBe(true);
+      expect(redactSecretAssignments(adjShell, prose)).not.toContain('demo_adj_sec');
+    }
+    for (const fencedQuoted of [
+      '```python\nos.environ["PASSWORD"] = "demo_fenced_q"  # local test account\n```\n\n## Acceptance\nVerify.',
+      '```python\nPASSWORD = r"demo_fenced_q"  # local test account\n```\n\n## Acceptance\nVerify.',
+      '```js\nprocess.env["PASSWORD"] = "demo_fenced_q" // local test account\n```\n\n## Acceptance\nVerify.',
+      '```js\nprocess.env["PASSWORD"] = "demo_fenced_q" /* local test account */\n```\n\n## Acceptance\nVerify.',
+      '```sh\nPASS\\\nWORD="demo_fenced_q"  # local test account\n```\n\n## Acceptance\nVerify.',
+      '```sh\nPASSWORD="demo_fenced_q\\\n```\n\n## Acceptance\nVerify.',
+      '```sh\r\nPASSWORD="demo_fenced_q\\\r\n```\r\n\r\n## Acceptance\r\nVerify.',
+    ]) {
+      const fqOut = redactSecretAssignments(fencedQuoted, prose);
+      expect(fqOut).not.toContain('demo_fenced_q');
+      expect(fqOut).toContain('## Acceptance');
+      expect(fqOut).toMatch(/\r?\n```/);
+    }
 
     // 7. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after an in-loop multiline paren and fenced unclosed constructs).
     for (const stress of [

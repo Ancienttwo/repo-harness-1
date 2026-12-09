@@ -22,6 +22,8 @@ import type { SeatRouteV1 } from '../src/core/board/seat-routing';
 import { DEFAULT_SEATS_CONFIG, type SeatConfigV1, type SeatId } from '../src/core/board/seats-settings';
 import { acceptance, carriedPassContext, confinedCarriedPasses, draftFastCheck, effectiveTier, gatekeeperReview, isRound3FixCheckConfined, mediumCarriedPasses, resolveCarriedPassesForRule, reviewRule, round3FixCheckContext, secondReview, type FixDeltaInputV1 } from '../src/core/board/review-rules';
 import { renderAcceptanceClaim, renderAcceptanceRecord, type ReviewPublishReceipt } from '../src/core/review/review-publish';
+import { redactAdvisorLine } from '../src/core/board/advisor-seat-redaction';
+import { projectReviewText } from '../src/core/operator/slack-review';
 
 const SHA = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
@@ -2968,7 +2970,7 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
     '`bun run check:type`',
   ].join('\n');
   const redactedProse = redactReviewInputText(proseDoc);
-  expect(redactedProse).toContain('Set ``PASSWORD=`` and `PASSWORD= ` locally too.');
+  expect(redactedProse).toContain('Set ``PASSWORD=`` [REDACTED]');
   expect(redactedProse).toContain('Run `bun run check:type` and check `NODE_ENV=test`.');
   expect(redactedProse).toContain('process.env["PASSWORD"] : ""');
   expect(redactedProse).toContain('- Restart');
@@ -3120,4 +3122,41 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
   }
   expect(redactReviewInputText('Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`'))
     .toBe('Set `PASSWORD=`<!-- note -->\n## Acceptance\n`bun run check:type`');
+
+  // PR #4229 Round-1 P1 regressions: container-relative fence indent, word-attached shell single quotes, JS context gate for shell suffixes, fence-bounded quoted assignments/continuations, and fail-closed inline empty-value detection.
+  for (const [label, body, keep] of [
+    ['2-space root ~~~sh ignores 4-space inner ~~~', "## Do\nExample\n\n  ~~~sh\n  curl --user 'u:prefix\n    ~~~\n  fixture_value' https://example.invalid\n  ~~~\n\n## Acceptance\nRun the smoke test.", 'https://example.invalid'],
+    ['4-space indented code block not a fence opener', "## Do\nIndented example:\n\n    ~~~sh\n    curl --user 'u:prefix\n    ~~~\n    fixture_value' https://example.invalid\n\n## Acceptance\nRun the smoke test.", 'https://example.invalid'],
+    ['word-attached shell single-quoted backtick', "## Do\nprintf '%s' x'`'; PASSWORD=` printf %s fixture_value`\n\n## Acceptance\nRun the smoke test.", 'Run the smoke test.'],
+    ['word-attached shell quote + quoted prefix', "## Do\nprintf '%s' x'`'; PASSWORD=\"prefix\"` printf %s fixture_value`\n\n## Acceptance\nRun the smoke test.", 'Run the smoke test.'],
+    ['blockquoted fence word-attached shell quote', "## Do\n> ```sh\n> printf '%s' x'`'; PASSWORD=` printf %s fixture_value`\n> ```\n\n## Acceptance\nRun the smoke test.", 'Run the smoke test.'],
+    ['sh fence escaped semicolon suffix', '## Do\n```sh\nPASSWORD="prefix".segment\\;fixture_value\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['python subscript # comment stays in fence', '## Do\n```python\nos.environ["PASSWORD"] = "fixture_value"  # local test account\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['python prefixed r literal # comment stays in fence', '## Do\n```python\nPASSWORD = r"fixture_value"  # local test account\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['js subscript // comment stays in fence', '## Do\n```js\nprocess.env["PASSWORD"] = "fixture_value" // local test account\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['js subscript /* */ comment stays in fence', '## Do\n```js\nprocess.env["PASSWORD"] = "fixture_value" /* local test account */\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['split shell key # comment stays in fence', '## Do\n```sh\nPASS\\\nWORD="fixture_value"  # local test account\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['unclosed sh backslash quote LF stays in fence', '## Do\n```sh\nPASSWORD="fixture_value\\\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['unclosed sh backslash quote CRLF stays in fence', '## Do\r\n```sh\r\nPASSWORD="fixture_value\\\r\n```\r\n\r\n## Acceptance\r\nRun the smoke test.', 'Run the smoke test.'],
+    ['double-backtick inline empty assignment value', '## Do\nSet ``PASSWORD=`` fixture_value\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+  ] as const) {
+    const pkt = renderReviewInputDocument({
+      pr: 4229,
+      round: 2,
+      head_sha: SHA,
+      closed_issues: [4213],
+      issue_reads: [{ status: 'observed', issue: 4213, title: label, body }],
+      pr_body: { status: 'observed', text: 'Verification completed locally.' },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(pkt, label).not.toContain('fixture_value');
+    expect(pkt, label).toContain(keep);
+    expect(pkt, label).toContain('## 2. PR Body');
+    expect(pkt, label).toContain('Verification completed locally.');
+  }
+  for (const inlineLine of ['Set `PASSWORD=` hunter2', 'Set ``PASSWORD=`` hunter2']) {
+    expect(redactReviewInputText(inlineLine)).not.toContain('hunter2');
+    expect(redactAdvisorLine(inlineLine, 4000, '[WITHHELD]')).toBe('[WITHHELD]');
+    expect(projectReviewText(inlineLine).state).not.toBe('shown');
+  }
 });
