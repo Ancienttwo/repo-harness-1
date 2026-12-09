@@ -1236,7 +1236,46 @@ describe('notify relay', () => {
       expect(containsSecret(benignCurl)).toBe(false);
     }
 
-    // 5. Linear O(N) timing guards on 64 KiB adversarial payloads.
+    // 5. Round-1 gatekeeper P1/P2 regressions: shell-quoted/fenced backticks, attached `//` suffix, structured JS RHS continuations, and operand-line-rescan linearity.
+    for (const [label, sample, preserveAccept] of [
+      ['fenced shell-quoted backtick whole value', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
+      ['fenced shell-quoted backtick quoted prefix', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=\"a\"` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
+      ['unfenced double-quoted backtick', 'printf "%s" "`"; SAMPLE_PASSWORD=` printf %s demo_sec_r2`', false],
+      ['shell-slash-suffix same-quote', 'export SAMPLE_PASSWORD="prefix""part"//demo_sec_r2', false],
+      ['shell-slash-suffix mixed-quote', "export SAMPLE_PASSWORD=\"prefix\"'part'//demo_sec_r2", false],
+      ['shell-slash-suffix plus-joined', 'export SAMPLE_PASSWORD="prefix"+"part"//demo_sec_r2', false],
+      ['fenced js .concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js ?.concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  ?.concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js computed member', "```js\nconst SAMPLE_PASSWORD = \"prefix\" + \"part\"\n  ['concat']('demo_sec_r2');\n```\n\n## Acceptance\nVerify startup.", true],
+      ['fenced js + call', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + getSecret("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js + array.join', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + ["demo", "sec_r2"].join("_");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js + literal.concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + "c".concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js + multiline paren.concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + (\n    "demo_sec_r2"\n  ).concat("tail");\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js + // comment + lit', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + // note\n  "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js + /* note */ lit', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  + /* note */ "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js blank + comment before +', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n\n  // join\n  + "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js || / && / ?? / ternary', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  ? "a"\n  : "demo_sec_r2";\n```\n\n## Acceptance\nVerify startup.', true],
+      ['fenced js unclosed call stops before fence', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_r2"\n```\n\n## Acceptance\nVerify startup.', true],
+    ] as const) {
+      const out = redactSecretAssignments(sample, prose);
+      expect(out, label).not.toContain('demo_sec_r2');
+      expect(out, label).not.toContain('sec_r2');
+      if (preserveAccept) expect(out, label).toContain('Verify startup.');
+    }
+    expect(redactSecretAssignments('export SAMPLE_PASSWORD="prefix""part"//demo_sec_r2')).not.toContain('demo_sec_r2');
+    for (const proseKeep of [
+      "Don't set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`",
+      'He said "set `PASSWORD=` locally" before testing.\n## Acceptance\n`bun run check:type`',
+      'Setup:\n\n    const PASSWORD = ""\n      + ""\n\n+ Restart\n\n## Acceptance\nVerify startup.',
+      'Setup:\n\n    const PASSWORD = ""\n      + ""\n\n+ [ ] Run tests\n\n## Acceptance\nVerify startup.',
+    ]) {
+      const out = redactSecretAssignments(proseKeep, proseKeep.includes('`PASSWORD=`') ? bareProse : prose);
+      expect(out).toContain('## Acceptance');
+      if (proseKeep.includes('+ Restart')) expect(out).toContain('+ Restart');
+      if (proseKeep.includes('+ [ ] Run tests')) expect(out).toContain('+ [ ] Run tests');
+    }
+
+    // 6. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after a multiline paren).
     for (const stress of [
       'curl $(' .repeat(4000),
       'curl -s $(\n'.repeat(4000),
@@ -1248,6 +1287,7 @@ describe('notify relay', () => {
       `${'a.'.repeat(2000)}x\n${'PASSWORD=""\n'.repeat(4000)}`,
       `PASSWORD=${' '.repeat(60000)}`,
       `curl $(echo x) -d 'curl --user u:p https://a'\n`.repeat(2000),
+      `PASSWORD = (\n  "a"\n) ${'+ "b" '.repeat(10900).trimEnd()}`,
     ]) {
       const t0 = performance.now();
       redactSecretAssignments(stress, prose);

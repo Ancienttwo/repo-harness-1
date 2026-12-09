@@ -3017,4 +3017,30 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
   expect(redactReviewInputText('PASSWORD = """\ndemo_sec_eof')).toBe('PASSWORD = [REDACTED]');
   expect(redactReviewInputText("PASSWORD = '''\ndemo_sec_eof")).toBe('PASSWORD = [REDACTED]');
   expect(redactReviewInputText('PASSWORD = """\ndemo_sec_eof\n   Recommendation: ok')).toBe('PASSWORD = [REDACTED]\n   Recommendation: ok');
+
+  // Round-1 gatekeeper P1 regressions: shell-quoted backticks, attached `//` suffix, and structured JS RHS continuations.
+  for (const [label, body, checkAccept] of [
+    ['inline-backtick-boundary whole value', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
+    ['inline-backtick-boundary quoted prefix', "```sh\nprintf '%s' '`'; SAMPLE_PASSWORD=\"a\"` printf %s demo_sec_r2`\n```\n\n## Acceptance\nVerify startup.", true],
+    ['shell-slash-suffix', '```sh\nexport SAMPLE_PASSWORD="prefix""part"//demo_sec_r2\n```', false],
+    ['structured-rhs-continuation .concat', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n  .concat("demo_sec_r2");\n```\n\n## Acceptance\nVerify startup.', true],
+    ['structured-rhs-continuation + array/call/comment/logical/ternary', '```js\nconst SAMPLE_PASSWORD = "prefix" + "part"\n\n  // join\n  + getSecret("demo_sec_r2")\n  || ["demo_sec_r2"].join("");\n```\n\n## Acceptance\nVerify startup.', true],
+  ] as const) {
+    const rText = redactReviewInputText(body);
+    const rDoc = renderReviewInputDocument({
+      pr: 4227,
+      round: 2,
+      head_sha: SHA,
+      closed_issues: [4213],
+      issue_reads: [{ status: 'observed', issue: 4213, title: label, body }],
+      pr_body: { status: 'observed', text: body },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(rText, label).not.toContain('demo_sec_r2');
+    expect(rDoc, label).not.toContain('demo_sec_r2');
+    if (checkAccept) {
+      expect(rText, label).toContain('Verify startup.');
+      expect(rDoc, label).toContain('Verify startup.');
+    }
+  }
 });
