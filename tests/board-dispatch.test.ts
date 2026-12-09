@@ -3463,4 +3463,29 @@ test('renderDispatchInputDocument inherits narrowed #4213 secret-patterns harden
     expect(isHarnessOwnedDispatchInput(slashDoc, 4213)).toBe(true);
     expect(slashDoc).not.toContain('demo_sec_dispatch');
   }
+
+  // Unfinished in-fence constructs stay bounded by the closing fence and preserve Acceptance + Verification Commands.
+  for (const fenceBody of [
+    '## Do\n```python\nPASSWORD = (\n```\n\n## Acceptance\n- Verify: `bun run check:type`\nFinish with `)`.',
+    '## Do\n```sh\ncurl --user $(printf %s\n```\n\n## Acceptance\n- Verify: `bun run check:type`\nFinish with `)`.',
+    '## Do\n```sh\ncurl --user `echo demo_fence_dispatch \\\n```\n\n## Acceptance\n- Verify: `bun run check:type`',
+  ]) {
+    const fencedDoc = renderDispatchInputDocument({
+      parent: 4219,
+      lead_issue: 4213,
+      bundle_issues: [4213],
+      route_class: 'important_deep',
+      tier: 'high',
+      branch: 'feat/4213-harden-secret-patterns-v4',
+      claim_urls: [{ issue: 4213, url: 'https://github.com/o/r/issues/4213#issuecomment-1' }],
+      plan: { protocol: 3, kind: 'repo-harness.plan', merge_order: [4213], holds: [], seat_limits: { worker: 4 } },
+      issues: [{ status: 'observed', issue: 4213, title: 'Fence boundary', body: fenceBody, comments: { truncated: false, comments: [] } }],
+      adr_paths: [],
+    });
+    expect(isHarnessOwnedDispatchInput(fencedDoc, 4213)).toBe(true);
+    expect(fencedDoc).not.toContain('demo_fence_dispatch');
+    expect(fencedDoc).toContain('\n```\n');
+    expect(fencedDoc).toContain('## Acceptance');
+    expect(fencedDoc).toContain('- #4213: `bun run check:type`');
+  }
 });

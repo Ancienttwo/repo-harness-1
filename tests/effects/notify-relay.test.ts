@@ -1287,7 +1287,32 @@ describe('notify relay', () => {
       if (proseKeep.includes('+ [ ] Run tests')) expect(out).toContain('+ [ ] Run tests');
     }
 
-    // 6. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after a multiline paren).
+    // 6. Active Markdown fence boundary: unfinished in-fence multiline expressions/substitutions redact up to the closing fence and never cross into later sections.
+    for (const [label, body] of [
+      ['paren in fence', '```python\nPASSWORD = (\n  "demo_fence_sec"\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['paren in tilde fence', '~~~python\nPASSWORD = (\n  "demo_fence_sec"\n~~~\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['leading + paren in fence', '```python\nPASSWORD = "a"\n  + (\n  "demo_fence_sec"\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['js .concat unclosed quote in fence', '```js\nconst PASSWORD = "a" + "b"\n  .concat("demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `"`.'],
+      ['shell $() in fence', '```sh\nPASSWORD=$(echo x\n  echo demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['curl separated --user $( in fence', '```sh\ncurl --user $(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['curl inline --user=$( in fence', '```sh\ncurl --user=$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ['curl short -u$( in fence', '```sh\ncurl -u$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`.'],
+      ["curl quoted '--user'=$( in fence", "```sh\ncurl '--user'=$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)`."],
+      ['curl double-quoted "$( in fence', '```sh\ncurl --user "$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nFinish with `)"`.'],
+      ['curl backtick \\ before closing ```', '```sh\ncurl --user `echo demo_fence_sec \\\n```\n\n## Acceptance\nRun the smoke test.'],
+      ['curl inline --user=` before closing ```', '```sh\ncurl --user=`echo demo_fence_sec \\\n```\n\n## Acceptance\nRun the smoke test.'],
+      ['curl heredoc inside $( before closing ```', '```sh\ncurl --user $(cat <<EOF\ndemo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.\nEOF\n)'],
+    ] as const) {
+      const out = replaceSecrets(redactSecretAssignments(body, prose));
+      expect(out, label).not.toContain('demo_fence_sec');
+      expect(out, label).toContain(body.includes('~~~') ? '\n~~~\n' : '\n```\n');
+      expect(out, label).toContain('## Acceptance\nRun the smoke test.');
+    }
+    const twoFenceResume = replaceSecrets(redactSecretAssignments('```python\nPASSWORD = (\n```\n```python\nAPI_KEY = (\n  "second_fence_sec"\n)\n```\n```sh\ncurl --user $(\n```\n```sh\ncurl --user $(printf %s u:second_curl_sec) https://x\n```', prose));
+    expect(twoFenceResume).not.toContain('second_fence_sec');
+    expect(twoFenceResume).not.toContain('second_curl_sec');
+
+    // 7. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after an in-loop multiline paren and fenced unclosed constructs).
     for (const stress of [
       'curl $(' .repeat(4000),
       'curl -s $(\n'.repeat(4000),
@@ -1300,6 +1325,9 @@ describe('notify relay', () => {
       `PASSWORD=${' '.repeat(60000)}`,
       `curl $(echo x) -d 'curl --user u:p https://a'\n`.repeat(2000),
       `PASSWORD = "x" + (\n  "a"\n) ${'+ "b" '.repeat(10900).trimEnd()}`,
+      `\`\`\`python\n${'PASSWORD = (\n'.repeat(4000)}\`\`\`\n)`,
+      `\`\`\`sh\n${'curl --user $(\n'.repeat(4000)}\`\`\`\n)`,
+      `${'```sh\ncurl --user $(\n```\n'.repeat(2000)})`,
     ]) {
       const t0 = performance.now();
       redactSecretAssignments(stress, prose);

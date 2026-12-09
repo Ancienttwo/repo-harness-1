@@ -3051,4 +3051,34 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
   expect(nullishText).not.toContain('demo_sec_r2');
   expect(nullishText).toContain('initApp()\nrunChecks()\n```');
   expect(nullishText).toContain('Verify startup.');
+
+  // PR #4228 P1-multiline-redaction-crosses-markdown-fences: unfinished in-fence constructs never consume Acceptance or PR Body sections.
+  const prTail = 'Finish with `)` and `"`.\n\nVerification completed locally.';
+  for (const [label, issueBody] of [
+    ['balanced paren in python fence', '## Do\n```python\nPASSWORD = (\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['leading + paren in fence', '## Do\n```python\nPASSWORD = "a"\n  + (\n  "demo_fence_sec"\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['js method continuation unclosed quote', '## Do\n```js\nconst PASSWORD = "a" + "b"\n  .concat("demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['shell assignment $() in fence', '## Do\n```sh\nPASSWORD=$(echo demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['curl separated --user $( in fence', '## Do\n```sh\ncurl --user $(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['curl inline --user=$( in fence', '## Do\n```sh\ncurl --user=$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['curl short -u$( in fence', '## Do\n```sh\ncurl -u$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ["curl quoted '--user'=$( in fence", "## Do\n```sh\ncurl '--user'=$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test."],
+    ['curl double-quoted "$( in fence', '## Do\n```sh\ncurl --user "$(printf %s\n  u:demo_fence_sec\n```\n\n## Acceptance\nRun the smoke test.'],
+    ['curl backtick \\ before closing ```', '## Do\n```sh\ncurl --user `echo demo_fence_sec \\\n```\n\n## Acceptance\nRun the smoke test.'],
+  ] as const) {
+    const pkt = renderReviewInputDocument({
+      pr: 4228,
+      round: 2,
+      head_sha: SHA,
+      closed_issues: [4213],
+      issue_reads: [{ status: 'observed', issue: 4213, title: label, body: issueBody }],
+      pr_body: { status: 'observed', text: prTail },
+      required_check: { status: 'success', completed_at: '', contexts: [] },
+    });
+    expect(pkt, label).not.toContain('demo_fence_sec');
+    expect(pkt, label).toContain('\n```\n');
+    expect(pkt, label).toContain('Run the smoke test.');
+    expect(pkt, label).toContain('## 2. PR Body');
+    expect(pkt, label).toContain('Verification completed locally.');
+  }
 });
