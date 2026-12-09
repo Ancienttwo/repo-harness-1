@@ -2957,6 +2957,11 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
   expect(redactedDouble).toContain('## Acceptance');
   expect(redactedDouble).toContain('`bun run check:type`');
 
+  const markdownPlusList = 'PASSWORD=""\n  + Enable logging\n## Acceptance\n- Verify output';
+  expect(redactReviewInputText(markdownPlusList)).toBe(markdownPlusList);
+  expect(redactReviewInputText('PASSWORD="demo_list_sec"\n  + Enable logging\n## Acceptance\n- Verify output'))
+    .toBe('PASSWORD=[REDACTED]\n  + Enable logging\n## Acceptance\n- Verify output');
+
   const combined = [
     'PASSWORD=prefix\\\r\ndemo_crlf_secret',
     'PASS\\\nWORD=demo_split_secret',

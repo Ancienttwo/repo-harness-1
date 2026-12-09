@@ -1064,6 +1064,8 @@ describe('notify relay', () => {
           '[ '.repeat(16384),
           '`PASSWORD=` '.repeat(4000),
           'PASSWORD = "a" +\n'.repeat(4000),
+          'PASSWORD=""\n  + Enable logging\n'.repeat(4000),
+          'PASSWORD="a" // '.repeat(2000) + '\n  + a[' + 'x'.repeat(16384),
         ]) {
           const tStress = performance.now();
           containsSecret(hardenedStress);
@@ -1132,6 +1134,13 @@ describe('notify relay', () => {
       ['js multiline trailing plus', "const PASSWORD = 'prefix' +\n  'demo_js_ml';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
       ['js multiline trailing plus comment', "const PASSWORD = 'prefix' + // split\n  'demo_js_cmt';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
       ['js multiline leading plus', "const PASSWORD = 'prefix'\n  + 'demo_js_lead';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus from empty', 'const PASSWORD = ""\n  + "demo_js_empty_lead";\nnext = 1;', 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus call', "const PASSWORD = 'prefix'\n  + encode('demo_js_call');\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus ident chain', "const PASSWORD = 'prefix'\n  + envPart + 'demo_js_ident';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus ident then literal', "const PASSWORD = 'prefix'\n  + envPart\n  + 'demo_js_id2';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus template', "const PASSWORD = 'prefix'\n  + `demo_js_lead_tpl`;\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
+      ['js multiline leading plus trailing comment', "const PASSWORD = 'prefix'\n  + 'demo_js_lead_cmt' // note\nnext = 1;", 'const PASSWORD = [REDACTED]\nnext = 1;'],
+      ['js multiline leading plus semicolon comment', "const PASSWORD = 'prefix'\n  + 'demo_js_lead_scmt'; // note\nnext = 1;", 'const PASSWORD = [REDACTED]; // note\nnext = 1;'],
       ['js template trailing plus', "const PASSWORD = `prefix` +\n  'demo_tpl_ml';\nnext = 1;", 'const PASSWORD = [REDACTED];\nnext = 1;'],
       ['python triple quoted', 'PASSWORD = """\nline1\ndemo_triple_sec\n"""\nnext = 1', 'PASSWORD = [REDACTED]\nnext = 1'],
       ['python os.environ double-quoted', 'os.environ["PASSWORD"] = "demo_env_py"', 'os.environ["PASSWORD"] = [REDACTED]'],
@@ -1176,6 +1185,26 @@ describe('notify relay', () => {
       expect(redactSecretAssignments(benign, proseOpts), `${benign} prose`).toBe(benign);
       expect(replaceSecrets(benign), `${benign} replace`).toBe(benign);
     }
+
+    // 6. Prose Markdown `+` list items and wrapped prose lines after assignments stay intact under notificationProse.
+    for (const [label, proseDoc] of [
+      ['indented + list item after empty assignment', 'PASSWORD=""\n  + Enable logging\n## Acceptance\n- Verify output'],
+      ['single-word + list item', 'PASSWORD=""\n  + Done\n## Acceptance\n- Verify output'],
+      ['inline-code + prose list item', 'PASSWORD=""\n  + `bun run check:type` passes\n## Acceptance\n- Verify output'],
+      ['quoted-word + prose list item', 'PASSWORD=""\n  + "foo" enables logging\n## Acceptance\n- Verify output'],
+      ['paren + prose list item', 'PASSWORD=""\n  + (optional) enable logging\n## Acceptance\n- Verify output'],
+      ['comma + prose list item', 'PASSWORD=""\n  + Enable, then verify\n## Acceptance\n- Verify output'],
+      ['or-prose + list item', 'PASSWORD=""\n  + Enable or disable logging\n## Acceptance\n- Verify output'],
+      ['wrapped or prose line', 'PASSWORD=""\n  or configure via env\n## Acceptance\n- Verify output'],
+      ['markdown table || line', 'PASSWORD=""\n  || col1 ||\n## Acceptance\n- Verify output'],
+    ] as const) {
+      expect(redactSecretAssignments(proseDoc, { notificationProse: true }), `${label} (bare prose)`).toBe(proseDoc);
+      expect(redactSecretAssignments(proseDoc, proseOpts), `${label} (full prose)`).toBe(proseDoc);
+    }
+    expect(redactSecretAssignments('PASSWORD="demo_val"\n  + Enable logging\n## Acceptance\n- Verify output', proseOpts))
+      .toBe('PASSWORD=[REDACTED]\n  + Enable logging\n## Acceptance\n- Verify output');
+    expect(redactSecretAssignments('PASSWORD=demo_val\n  + Enable logging\n## Acceptance\n- Verify output', proseOpts))
+      .toBe('PASSWORD=[REDACTED]\n  + Enable logging\n## Acceptance\n- Verify output');
   });
 
   test('postNotifyEventDetailed records confirmed chunk counts on mid-stream Discord failure and resumes via skip_chunks without replaying prefix chunks', async () => {

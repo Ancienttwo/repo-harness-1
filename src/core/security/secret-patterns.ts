@@ -371,11 +371,13 @@ interface InlineCodeLineState { backtickLineStart: number; backtickPos: number; 
 interface AssignmentScanState extends CommandSubstCache, InlineCodeLineState {
   unclosedDoubleFrom: number; unclosedSingleFrom: number; unclosedBacktickFrom: number;
   unclosedTripleDoubleFrom: number; unclosedTripleSingleFrom: number; unclosedParenFrom: number;
+  failedContNextStart: number; failedContHeaderIndent: number;
 }
 
 const createAssignmentScanState = (): AssignmentScanState => ({
   unclosedDoubleFrom: Infinity, unclosedSingleFrom: Infinity, unclosedBacktickFrom: Infinity,
   unclosedTripleDoubleFrom: Infinity, unclosedTripleSingleFrom: Infinity, unclosedParenFrom: Infinity,
+  failedContNextStart: -1, failedContHeaderIndent: -1,
   unclosedSubstFrom: Infinity, substEnd: new Map<number, number>(),
   backtickLineStart: -1, backtickPos: 0, openInlineCodeTicks: 0,
 });
@@ -799,13 +801,40 @@ function scanBalancedParenthesizedSpan(
   return { closed: false, end: stoppedAtDigestBoundary !== -1 ? stoppedAtDigestBoundary : lineEnd, closeLineEnd: stoppedAtDigestBoundary !== -1 ? curLineEnd : lineEnd, stoppedAtDigestBoundary };
 }
 
-function matchConcatOperatorAt(text: string, pos: number, lineEnd: number): number {
+function matchConcatOperatorAt(text: string, pos: number, lineEnd: number, allowWordOr = true): number {
   if (pos >= lineEnd) return 0;
   const ch = text[pos]!;
   if (ch === '+' && text[pos + 1] !== '+' && text[pos + 1] !== '=') return 1;
   if ((ch === '?' && text[pos + 1] === '?') || (ch === '|' && text[pos + 1] === '|') || (ch === '&' && text[pos + 1] === '&')) return 2;
   if (ch === '%' && text[pos + 1] !== '=') return 1;
-  return ch === 'o' && text[pos + 1] === 'r' && (pos + 2 >= lineEnd || text[pos + 2] === ' ' || text[pos + 2] === '\t') ? 2 : 0;
+  return allowWordOr && ch === 'o' && text[pos + 1] === 'r' && (pos + 2 >= lineEnd || text[pos + 2] === ' ' || text[pos + 2] === '\t') ? 2 : 0;
+}
+
+const isIdentStartChar = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+};
+const isIdentPartChar = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+};
+const isTrailingCommentAt = (text: string, pos: number, limit: number, notificationProse: boolean): boolean =>
+  pos < limit && ((text[pos] === '/' && text[pos + 1] === '/') || (!notificationProse && text[pos] === '#'));
+
+function scanSingleLineBracketSpan(text: string, start: number, lineEnd: number): number {
+  let depth = 1, quote: '"' | "'" | '`' | null = null;
+  for (let i = start + 1; i < lineEnd; i += 1) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < lineEnd) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') { depth -= 1; if (depth === 0) return i + 1; }
+  }
+  return -1;
 }
 
 const isAdjacentQuotedLiteralStart = (text: string, pos: number, lineEnd: number): boolean =>
@@ -853,6 +882,191 @@ function scanConcatOperand(
 
 interface ConcatChainResult { readonly end: number; readonly closeLineEnd: number; readonly crossedLine: boolean; readonly endedAtBoundary: boolean; }
 
+function scanNextLineCodeOperand(
+  text: string, pos: number, curLineStart: number, lineEnd: number, notificationProse: boolean, state?: AssignmentScanState,
+): { readonly end: number; readonly closeLineEnd: number; readonly hasCodeSignal: boolean } | null {
+  if (pos >= lineEnd) return null;
+  const ch = text[pos]!;
+  if (ch === '$' && pos + 1 < lineEnd && text[pos + 1] === '(' && state !== undefined) {
+    const substEnd = scanBalancedCommandSubst(text, pos, null, state);
+    return substEnd !== -1 ? { end: substEnd, closeLineEnd: substEnd <= lineEnd ? lineEnd : lineEndAt(text, substEnd), hasCodeSignal: true } : null;
+  }
+  if (ch === '(') {
+    const p = scanBalancedParenthesizedSpan(text, pos, curLineStart, lineEnd, notificationProse, state);
+    return p.closed ? { end: p.end, closeLineEnd: p.closeLineEnd, hasCodeSignal: true } : null;
+  }
+  const pyPrefix = pythonStringPrefixLength(text, pos, lineEnd);
+  const qCh = text[pos + pyPrefix];
+  if (qCh === '"' || qCh === "'") {
+    const lit = scanSingleOrDoubleQuotedSpan(text, pos + pyPrefix, qCh, lineEnd, notificationProse, state);
+    return { end: lit.end, closeLineEnd: lit.closeLineEnd, hasCodeSignal: true };
+  }
+  if (pyPrefix === 0 && ch === '`') {
+    const lit = scanTemplateLiteralSpan(text, pos, lineEnd, notificationProse, state);
+    return { end: lit.end, closeLineEnd: lit.closeLineEnd, hasCodeSignal: true };
+  }
+  if (!isIdentStartChar(ch)) return null;
+  let i = pos + 1, curEnd = lineEnd, curStart = curLineStart, hasCodeSignal = false;
+  while (i < curEnd && isIdentPartChar(text[i]!)) i += 1;
+  while (i < curEnd) {
+    const c = text[i]!;
+    if (c === '.') {
+      if (i + 1 >= curEnd || !isIdentStartChar(text[i + 1]!)) return null;
+      i += 2;
+      while (i < curEnd && isIdentPartChar(text[i]!)) i += 1;
+      continue;
+    }
+    if (c === '(') {
+      const p = scanBalancedParenthesizedSpan(text, i, curStart, curEnd, notificationProse, state);
+      if (!p.closed) return null;
+      i = p.end; curEnd = p.closeLineEnd; curStart = lineStartAt(text, i); hasCodeSignal = true;
+      continue;
+    }
+    if (c === '[') {
+      const bEnd = scanSingleLineBracketSpan(text, i, curEnd);
+      if (bEnd === -1) return null;
+      i = bEnd; hasCodeSignal = true;
+      continue;
+    }
+    break;
+  }
+  if (i < curEnd) {
+    const c = text[i]!;
+    const validDelim = ' \t;,)]}+%#'.includes(c)
+      || (c === '\\' && i + 1 === curEnd)
+      || (c === '/' && text[i + 1] === '/')
+      || (c === '?' && text[i + 1] === '?')
+      || (c === '|' && text[i + 1] === '|')
+      || (c === '&' && text[i + 1] === '&');
+    if (!validDelim) return null;
+  }
+  return { end: i, closeLineEnd: curEnd, hasCodeSignal };
+}
+
+function isStrictContinuationBoundary(text: string, pos: number, lineEnd: number, notificationProse: boolean, isMarkdownPlus: boolean): boolean {
+  if (!isQuotedValueBoundary(text, pos, lineEnd, notificationProse, 0)) return false;
+  if (!isMarkdownPlus) return true;
+  const next = skipHorizontalSpaces(text, pos, lineEnd);
+  if (next >= lineEnd || text[next] === ';') return true;
+  // Under prose `+`, `, ) ] }` only terminates a multiline expression when it closes the line (not `, then verify`).
+  let k = next;
+  while (k < lineEnd && (text[k] === ',' || text[k] === ')' || text[k] === ']' || text[k] === '}')) k += 1;
+  const tail = skipHorizontalSpaces(text, k, lineEnd);
+  return tail >= lineEnd || text[tail] === ';' || isTrailingCommentAt(text, tail, lineEnd, notificationProse);
+}
+
+/** Validate a speculative next-line continuation cleanly before committing so prose `+` list items never widen into digest scans. */
+function validateContinuationLineTail(
+  text: string, startEnd: number, startLineEnd: number, initialHasCodeSignal: boolean,
+  isMarkdownPlus: boolean, headerIndent: number, notificationProse: boolean, allowLookahead: boolean, state?: AssignmentScanState,
+): { readonly end: number; readonly closeLineEnd: number } | null {
+  let curEnd = startEnd, curLineEnd = startLineEnd, curLineStart = lineStartAt(text, curEnd);
+  let hasCodeSignal = initialHasCodeSignal;
+  for (;;) {
+    const after = skipHorizontalSpaces(text, curEnd, curLineEnd);
+    const endsWithBackslash = after + 1 === curLineEnd && text[after] === '\\';
+    if (after >= curLineEnd || isTrailingCommentAt(text, after, curLineEnd, notificationProse) || endsWithBackslash) {
+      if (endsWithBackslash) {
+        if (curLineEnd >= text.length) return null;
+        const nStart = nextLineStartAt(text, curLineEnd), nEnd = lineEndAt(text, nStart);
+        if (notificationProse && isDigestBoundaryLine(text, nStart, nEnd)) return null;
+        let nPos = skipHorizontalSpaces(text, nStart, nEnd);
+        const nOpLen = matchConcatOperatorAt(text, nPos, nEnd, !notificationProse);
+        if (nOpLen > 0) nPos = skipHorizontalSpaces(text, nPos + nOpLen, nEnd);
+        if (!allowLookahead) {
+          return hasCodeSignal && isStringOrGroupStartAt(text, nPos, nEnd) ? { end: curEnd, closeLineEnd: curLineEnd } : null;
+        }
+        const nOp = scanNextLineCodeOperand(text, nPos, nStart, nEnd, notificationProse, state);
+        if (nOp === null) return null;
+        return validateContinuationLineTail(text, nOp.end, nOp.closeLineEnd, hasCodeSignal || nOp.hasCodeSignal, isMarkdownPlus && !hasCodeSignal && nOpLen === 0, headerIndent, notificationProse, false, state);
+      }
+      if (!isMarkdownPlus || hasCodeSignal) return { end: curEnd, closeLineEnd: curLineEnd };
+      if (!allowLookahead || curLineEnd >= text.length) return null;
+      const nStart = nextLineStartAt(text, curLineEnd), nEnd = lineEndAt(text, nStart);
+      if (notificationProse && isDigestBoundaryLine(text, nStart, nEnd)) return null;
+      return scanNextLineLeadingContinuation(text, nStart, nEnd, headerIndent, notificationProse, false, state);
+    }
+    if (isStrictContinuationBoundary(text, curEnd, curLineEnd, notificationProse, isMarkdownPlus)) {
+      return { end: curEnd, closeLineEnd: curLineEnd };
+    }
+    if (text[after] === '.') {
+      let mEnd = after + 1;
+      while (mEnd < curLineEnd && isIdentPartChar(text[mEnd]!)) mEnd += 1;
+      if (mEnd > after + 1 && text[mEnd] === '(') {
+        const call = scanBalancedParenthesizedSpan(text, mEnd, curLineStart, curLineEnd, notificationProse, state);
+        if (call.closed) {
+          curEnd = call.end; curLineEnd = call.closeLineEnd; curLineStart = lineStartAt(text, curEnd);
+          hasCodeSignal = true;
+          continue;
+        }
+      }
+      return null;
+    }
+    if (isAdjacentQuotedLiteralStart(text, after, curLineEnd)) {
+      const op = scanNextLineCodeOperand(text, after, curLineStart, curLineEnd, notificationProse, state);
+      if (op === null) return null;
+      curEnd = op.end; curLineEnd = op.closeLineEnd; curLineStart = lineStartAt(text, curEnd);
+      hasCodeSignal = true;
+      continue;
+    }
+    const opLen = matchConcatOperatorAt(text, after, curLineEnd, !notificationProse);
+    if (opLen > 0) {
+      const rhsPos = skipHorizontalSpaces(text, after + opLen, curLineEnd);
+      if (rhsPos >= curLineEnd || isTrailingCommentAt(text, rhsPos, curLineEnd, notificationProse) || (rhsPos + 1 === curLineEnd && text[rhsPos] === '\\')) {
+        if (curLineEnd >= text.length) return null;
+        const nStart = nextLineStartAt(text, curLineEnd), nEnd = lineEndAt(text, nStart);
+        if (notificationProse && isDigestBoundaryLine(text, nStart, nEnd)) return null;
+        const nPos = skipHorizontalSpaces(text, nStart, nEnd);
+        if (!allowLookahead) {
+          return hasCodeSignal && isStringOrGroupStartAt(text, nPos, nEnd) ? { end: curEnd, closeLineEnd: curLineEnd } : null;
+        }
+        const nOp = scanNextLineCodeOperand(text, nPos, nStart, nEnd, notificationProse, state);
+        if (nOp === null) return null;
+        return validateContinuationLineTail(text, nOp.end, nOp.closeLineEnd, hasCodeSignal || nOp.hasCodeSignal, false, headerIndent, notificationProse, false, state);
+      }
+      const op = scanNextLineCodeOperand(text, rhsPos, curLineStart, curLineEnd, notificationProse, state);
+      if (op === null) return null;
+      curEnd = op.end; curLineEnd = op.closeLineEnd; curLineStart = lineStartAt(text, curEnd);
+      hasCodeSignal = true;
+      continue;
+    }
+    return null;
+  }
+}
+
+function scanNextLineLeadingContinuation(
+  text: string, nextStart: number, nextEnd: number, headerIndent: number,
+  notificationProse: boolean, allowLookahead: boolean, state?: AssignmentScanState,
+): { readonly end: number; readonly closeLineEnd: number } | null {
+  if (allowLookahead && state !== undefined && state.failedContNextStart === nextStart && state.failedContHeaderIndent === headerIndent) {
+    return null;
+  }
+  const nextIndent = lineIndentWidth(text, nextStart, nextEnd), leadPos = nextStart + nextIndent;
+  let result: { readonly end: number; readonly closeLineEnd: number } | null = null;
+  const leadOpLen = matchConcatOperatorAt(text, leadPos, nextEnd, false);
+  if (leadOpLen > 0) {
+    const rhsPos = skipHorizontalSpaces(text, leadPos + leadOpLen, nextEnd);
+    const isExplicit = isStringOrGroupStartAt(text, rhsPos, nextEnd);
+    if (isExplicit || (nextIndent > headerIndent && rhsPos < nextEnd && isIdentStartChar(text[rhsPos]!))) {
+      const op = scanNextLineCodeOperand(text, rhsPos, nextStart, nextEnd, notificationProse, state);
+      if (op !== null) {
+        const isMarkdownPlus = notificationProse && text[leadPos] === '+';
+        result = validateContinuationLineTail(text, op.end, op.closeLineEnd, op.hasCodeSignal, isMarkdownPlus, headerIndent, notificationProse, allowLookahead, state);
+      }
+    }
+  } else if (leadPos < nextEnd && (text.startsWith('.concat(', leadPos) || text.startsWith('.format(', leadPos))) {
+    const call = scanBalancedParenthesizedSpan(text, text.indexOf('(', leadPos), nextStart, nextEnd, notificationProse, state);
+    if (call.closed) {
+      result = validateContinuationLineTail(text, call.end, call.closeLineEnd, true, false, headerIndent, notificationProse, allowLookahead, state);
+    }
+  }
+  if (result === null && allowLookahead && state !== undefined) {
+    state.failedContNextStart = nextStart;
+    state.failedContHeaderIndent = headerIndent;
+  }
+  return result;
+}
+
 /** Extend a structured expression across Python/JS adjacent strings, `+`/`??`/`||`/`%`/`or`, `\\\r?\n`, and `.format`/`.concat` in O(N). */
 function extendConcatenationChain(
   text: string, initialEnd: number, headerLineStart: number, headerLineEnd: number, initialLineEnd: number,
@@ -869,7 +1083,7 @@ function extendConcatenationChain(
     // 1. Method chaining (`.format(...)`, `.concat(...)`, `.strip()`)
     if (next < curLineEnd && text[next] === '.') {
       let mEnd = next + 1;
-      while (mEnd < curLineEnd && /[A-Za-z0-9_$]/.test(text[mEnd]!)) mEnd += 1;
+      while (mEnd < curLineEnd && isIdentPartChar(text[mEnd]!)) mEnd += 1;
       if (mEnd > next + 1 && text[mEnd] === '(') {
         const call = scanBalancedParenthesizedSpan(text, mEnd, curLineStart, curLineEnd, notificationProse, state);
         if (call.closed) { end = call.end; curLineEnd = call.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
@@ -891,13 +1105,11 @@ function extendConcatenationChain(
       const op = scanConcatOperand(text, next, curLineStart, curLineEnd, notificationProse, state);
       if (op !== null) { end = op.end; curLineEnd = op.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
     }
-    const isTrailingComment = (pos: number, limit: number): boolean =>
-      pos < limit && ((text[pos] === '/' && text[pos + 1] === '/') || (!notificationProse && text[pos] === '#'));
     // 4. Same-line binary operator (`+`, `??`, `||`, `%`, `&&`, `or`), with operand on same or next line
     const opLen = matchConcatOperatorAt(text, next, curLineEnd);
     if (opLen > 0) {
       let rhsPos = skipHorizontalSpaces(text, next + opLen, curLineEnd), rhsStart = curLineStart, rhsEnd = curLineEnd;
-      if ((rhsPos >= rhsEnd || isTrailingComment(rhsPos, rhsEnd) || (rhsPos + 1 === rhsEnd && text[rhsPos] === '\\')) && rhsEnd < text.length) {
+      if ((rhsPos >= rhsEnd || isTrailingCommentAt(text, rhsPos, rhsEnd, notificationProse) || (rhsPos + 1 === rhsEnd && text[rhsPos] === '\\')) && rhsEnd < text.length) {
         const nextStart = nextLineStartAt(text, rhsEnd), nextEnd = lineEndAt(text, nextStart);
         if (notificationProse && isDigestBoundaryLine(text, nextStart, nextEnd)) break;
         rhsPos = skipHorizontalSpaces(text, nextStart, nextEnd); rhsStart = nextStart; rhsEnd = nextEnd;
@@ -906,29 +1118,21 @@ function extendConcatenationChain(
       if (op !== null) { end = op.end; curLineEnd = op.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
     }
     // 5. Next-line leading binary operator or `.concat(` / `.format(` (`'prefix'\n  + 'value'`)
-    if ((next >= curLineEnd || isTrailingComment(next, curLineEnd)) && curLineEnd < text.length) {
+    if ((next >= curLineEnd || isTrailingCommentAt(text, next, curLineEnd, notificationProse)) && curLineEnd < text.length) {
       const nextStart = nextLineStartAt(text, curLineEnd), nextEnd = lineEndAt(text, nextStart);
       if (!notificationProse || !isDigestBoundaryLine(text, nextStart, nextEnd)) {
-        const nextIndent = lineIndentWidth(text, nextStart, nextEnd), leadPos = nextStart + nextIndent;
-        const leadOpLen = matchConcatOperatorAt(text, leadPos, nextEnd);
-        if (leadOpLen > 0) {
-          const rhsPos = skipHorizontalSpaces(text, leadPos + leadOpLen, nextEnd);
-          const isExplicit = isStringOrGroupStartAt(text, rhsPos, nextEnd);
-          const isIndented = nextIndent > getHeaderIndent() && rhsPos < nextEnd && !/^(?:Run|Set|Check|Verify|Test)[ \t]/i.test(text.slice(rhsPos, Math.min(nextEnd, rhsPos + 8)));
-          if (isExplicit || isIndented) {
-            const op = scanConcatOperand(text, rhsPos, nextStart, nextEnd, notificationProse, state);
-            if (op !== null) { end = op.end; curLineEnd = op.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
-          }
-        } else if (leadPos < nextEnd && (text.startsWith('.concat(', leadPos) || text.startsWith('.format(', leadPos))) {
-          const call = scanBalancedParenthesizedSpan(text, text.indexOf('(', leadPos), nextStart, nextEnd, notificationProse, state);
-          if (call.closed) { end = call.end; curLineEnd = call.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
-        }
+        const cont = scanNextLineLeadingContinuation(text, nextStart, nextEnd, getHeaderIndent(), notificationProse, true, state);
+        if (cont !== null) { end = cont.end; curLineEnd = cont.closeLineEnd; curLineStart = lineStartAt(text, end); extended = true; continue; }
       }
     }
     break;
   }
   if (!extended) return null;
   const crossedLine = curLineEnd > initialLineEnd;
+  const endNext = skipHorizontalSpaces(text, end, curLineEnd);
+  if (crossedLine && endNext < curLineEnd && text[endNext] === '/' && text[endNext + 1] === '/') {
+    end = curLineEnd;
+  }
   const endedAtBoundary = isQuotedValueBoundary(text, end, curLineEnd, notificationProse, curLineEnd === headerLineEnd ? openInlineCodeTicks : 0);
   return { end, closeLineEnd: curLineEnd, crossedLine, endedAtBoundary };
 }
