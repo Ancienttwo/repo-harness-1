@@ -668,6 +668,12 @@ describe('notify relay', () => {
       }
       expect(containsSecret('curl "--user" "" https://svc.example/')).toBe(false);
       expect(containsSecret('curl --"user"=none https://svc.example/')).toBe(false);
+      const unclosedEscapedQuoteCurl = `printf '%s' "$(curl -u\\"sha256:${'0'.repeat(64)}" " https://example.invalid \\\n  )"`;
+      expect(containsSecret(unclosedEscapedQuoteCurl)).toBe(true);
+      expect(replaceSecrets(unclosedEscapedQuoteCurl)).not.toContain('0'.repeat(64));
+      const multilineEscapedFlagCurl = '"curl \\"--user=example_val_r2 \\\n"';
+      expect(containsSecret(multilineEscapedFlagCurl)).toBe(true);
+      expect(replaceSecrets(multilineEscapedFlagCurl)).not.toContain('example_val_r2');
       expect(containsSecret('{"q": "Check curl https://svc.example/", "other": "-u notcurl"}')).toBe(false);
       expect(replaceSecrets('curl \\\n  --user alice:test-only12 \\\n  https://svc.example/')).toBe('curl \\\n  --user [REDACTED] \\\n  https://svc.example/');
       expect(replaceSecrets('curl --url https://svc.example/ && git diff -u file.ts')).toBe('curl --url https://svc.example/ && git diff -u file.ts');
