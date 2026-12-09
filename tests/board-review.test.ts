@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, renderReviewInputDocument, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
+import { extractOpenReviewPublishThreads, parseReviewPacket, planReview, redactReviewInputText, renderReviewInputDocument, reviewGateSkip, reviewInputRelativePath, reviewPacket, type ReviewDecisionV1, type ReviewOpenThreadsStateV1, type ReviewSeat } from '../src/core/board/review';
 import { ensureReviewInputExclude, ensureWorktreeReviewInputFile, executeReview, matchingWorkerTerminals, OPEN_REVIEW_THREADS_PAGE_CAP, planReviewSeatPool, readGhIssueBody, readGhPullRequestBody, readOpenReviewThreads, runReview, withReviewLock, type ReviewPorts } from '../src/effects/board/review';
 import { recordPluginSelection } from './helpers/install-ownership';
 import { shellQuote } from '../src/core/shell-quote';
@@ -2944,4 +2944,94 @@ test('readGhPullRequestBody and readGhIssueBody normalize null REST bodies to em
   expect(readGhIssueBody(withPayload({ title: 'Filled', body: 'Details' }), 10)).toEqual({ status: 'observed', issue: 10, title: 'Filled', body: 'Details' });
   expect(readGhIssueBody(withPayload({ title: 'Missing' }), 10)).toMatchObject({ status: 'unavailable', issue: 10 });
   expect(readGhIssueBody(withPayload({ title: 'Bad', body: ['nope'] }), 10)).toMatchObject({ status: 'unavailable', issue: 10 });
+});
+
+test('redactReviewInputText inherits shared secret-patterns hardening for inline empty assignments, continuations, structured assignments, and nested/quoted curl (#4213)', () => {
+  const inlineEmpty = 'Set `PASSWORD=` locally before testing.\n## Acceptance\n`bun run check:type`';
+  const redactedInline = redactReviewInputText(inlineEmpty);
+  expect(redactedInline).toContain('## Acceptance');
+  expect(redactedInline).toContain('`bun run check:type`');
+
+  const doubleTickEmpty = 'Set ``PASSWORD=`` locally before testing.\n## Acceptance\n`bun run check:type`';
+  const redactedDouble = redactReviewInputText(doubleTickEmpty);
+  expect(redactedDouble).toContain('## Acceptance');
+  expect(redactedDouble).toContain('`bun run check:type`');
+
+  const markdownPlusList = 'PASSWORD=""\n  + Enable logging\n## Acceptance\n- Verify output';
+  expect(redactReviewInputText(markdownPlusList)).toBe(markdownPlusList);
+  expect(redactReviewInputText('PASSWORD=""\n+ item;\n## Acceptance')).toBe('PASSWORD=""\n+ item;\n## Acceptance');
+  expect(redactReviewInputText('PASSWORD="demo_list_sec"\n  + Enable logging\n## Acceptance\n- Verify output'))
+    .toBe('PASSWORD=[REDACTED]\n  + Enable logging\n## Acceptance\n- Verify output');
+  expect(redactReviewInputText('PASSWORD="demo_chain_sec"\n  + "y"\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`'))
+    .toBe('PASSWORD=[REDACTED]\n+ Enable logging\n## Acceptance\n- Verify: `bun run check:type`');
+
+  const combined = [
+    'PASSWORD=prefix\\\r\ndemo_crlf_secret',
+    'PASS\\\nWORD=demo_split_secret',
+    'curl --proxy-\\\nuser $(printf %s demo_proxy_user:demo_proxy_pass) https://svc.example/',
+    'PASSWORD = (\n  \'prefix\'\n  \'demo_paren_secret\'\n)',
+    'const API_KEY = `prefix` +\n  \'demo_tpl_secret\';',
+    'os.environ["PASSWORD"] = "demo_py_env_secret"',
+    'process.env["PASSWORD"] = "demo_js_env_secret"',
+    'curl $(curl --user $(printf %s demo_nested_u:demo_nested_p) https://a.example/) https://b.example/',
+    "curl '--user'=$(printf %s demo_qflag_u:demo_qflag_p) https://svc.example/",
+    'curl "--proxy-user"=demo_dqflag_u:demo_dqflag_p https://svc.example/',
+    'Use `PASSWORD=`**demo_att_empty_sec** and ``PASSWORD="p"``**demo_att_quoted_sec**',
+    'const PASSWORD = "prefix" +\n  suffix\n\n  + "demo_blank_cont_sec";',
+    'const PASSWORD = "prefix" + /*note*/\n  "demo_blk_op_sec";',
+    'const PASSWORD = "prefix" +\n  "part"[0] + 42 +\n  "demo_sub_num_sec";',
+    "const PASSWORD = `${\n  // Use the vendor's prefix\n  'prefix'\n}demo_tpl_cmt_sec`;",
+    "const PASSWORD = `${\n  s.replace(/['\"`}]/g, '')\n}demo_tpl_re_sec`;",
+    'const PASSWORD = `${metrics.return / 2}/\ndemo_tpl_div_sec`;',
+    'const PASSWORD = (\n  /* ); */\n  "prefix" + "demo_paren_bc_sec"\n);',
+    `curl -${'v'.repeat(128)}u user:demo_curl_128v_sec https://svc.example/`,
+    `curl -${'v'.repeat(127)}uuser:demo_curl_127v_sec https://keep.example/`,
+    `sh -c "curl $(get-url) -d 'curl --user user:demo_quoted_nested_curl_sec https://a'"`,
+    'Run `bun run check:type` and check `NODE_ENV=test`',
+  ].join('\n');
+  const out = redactReviewInputText(combined);
+  const packet = renderReviewInputDocument({
+    pr: 4221,
+    round: 2,
+    head_sha: SHA,
+    closed_issues: [],
+    issue_reads: [],
+    pr_body: { status: 'observed', text: combined },
+    required_check: { status: 'success', completed_at: '', contexts: [] },
+  });
+  for (const leaked of [
+    'demo_crlf_secret',
+    'demo_split_secret',
+    'demo_proxy_user',
+    'demo_proxy_pass',
+    'demo_paren_secret',
+    'demo_tpl_secret',
+    'demo_py_env_secret',
+    'demo_js_env_secret',
+    'demo_nested_u',
+    'demo_nested_p',
+    'demo_qflag_u',
+    'demo_qflag_p',
+    'demo_dqflag_u',
+    'demo_dqflag_p',
+    'demo_att_empty_sec',
+    'demo_att_quoted_sec',
+    'demo_blank_cont_sec',
+    'demo_blk_op_sec',
+    'demo_sub_num_sec',
+    'demo_tpl_cmt_sec',
+    'demo_tpl_re_sec',
+    'demo_tpl_div_sec',
+    'demo_paren_bc_sec',
+    'demo_curl_128v_sec',
+    'demo_curl_127v_sec',
+    'demo_quoted_nested_curl_sec',
+  ]) {
+    expect(out, `redactReviewInputText leaked ${leaked}`).not.toContain(leaked);
+    expect(packet, `renderReviewInputDocument leaked ${leaked}`).not.toContain(leaked);
+  }
+  expect(out).toContain('https://keep.example/');
+  expect(packet).toContain('https://keep.example/');
+  expect(out).toContain('Run `bun run check:type` and check `NODE_ENV=test`');
+  expect(packet).toContain('Run `bun run check:type` and check `NODE_ENV=test`');
 });
