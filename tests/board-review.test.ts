@@ -2973,9 +2973,27 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
     'curl $(curl --user $(printf %s demo_nested_u:demo_nested_p) https://a.example/) https://b.example/',
     "curl '--user'=$(printf %s demo_qflag_u:demo_qflag_p) https://svc.example/",
     'curl "--proxy-user"=demo_dqflag_u:demo_dqflag_p https://svc.example/',
+    'Use `PASSWORD=`**demo_att_empty_sec** and ``PASSWORD="p"``**demo_att_quoted_sec**',
+    'const PASSWORD = "prefix" +\n  suffix\n\n  + "demo_blank_cont_sec";',
+    'const PASSWORD = "prefix" + /*note*/\n  "demo_blk_op_sec";',
+    'const PASSWORD = "prefix" +\n  "part"[0] + 42 +\n  "demo_sub_num_sec";',
+    "const PASSWORD = `${\n  // Use the vendor's prefix\n  'prefix'\n}demo_tpl_cmt_sec`;",
+    "const PASSWORD = `${\n  s.replace(/['\"`}]/g, '')\n}demo_tpl_re_sec`;",
+    'const PASSWORD = (\n  /* ); */\n  "prefix" + "demo_paren_bc_sec"\n);',
+    `curl -${'v'.repeat(128)}u user:demo_curl_128v_sec https://svc.example/`,
+    `curl -${'v'.repeat(127)}uuser:demo_curl_127v_sec https://keep.example/`,
     'Run `bun run check:type` and check `NODE_ENV=test`',
   ].join('\n');
   const out = redactReviewInputText(combined);
+  const packet = renderReviewInputDocument({
+    pr: 4221,
+    round: 2,
+    head_sha: SHA,
+    closed_issues: [],
+    issue_reads: [],
+    pr_body: { status: 'observed', text: combined },
+    required_check: { status: 'success', completed_at: '', contexts: [] },
+  });
   for (const leaked of [
     'demo_crlf_secret',
     'demo_split_secret',
@@ -2991,8 +3009,22 @@ test('redactReviewInputText inherits shared secret-patterns hardening for inline
     'demo_qflag_p',
     'demo_dqflag_u',
     'demo_dqflag_p',
+    'demo_att_empty_sec',
+    'demo_att_quoted_sec',
+    'demo_blank_cont_sec',
+    'demo_blk_op_sec',
+    'demo_sub_num_sec',
+    'demo_tpl_cmt_sec',
+    'demo_tpl_re_sec',
+    'demo_paren_bc_sec',
+    'demo_curl_128v_sec',
+    'demo_curl_127v_sec',
   ]) {
-    expect(out, `leaked ${leaked}`).not.toContain(leaked);
+    expect(out, `redactReviewInputText leaked ${leaked}`).not.toContain(leaked);
+    expect(packet, `renderReviewInputDocument leaked ${leaked}`).not.toContain(leaked);
   }
+  expect(out).toContain('https://keep.example/');
+  expect(packet).toContain('https://keep.example/');
   expect(out).toContain('Run `bun run check:type` and check `NODE_ENV=test`');
+  expect(packet).toContain('Run `bun run check:type` and check `NODE_ENV=test`');
 });

@@ -3279,7 +3279,23 @@ test('dispatch-input inherits shared secret-patterns hardening for inline empty 
     '```ts',
     'process.env["PASSWORD"] = `prefix` +',
     "  'demo_js_env_dispatch';",
+    'const PASSWORD = "prefix" +',
+    '  suffix',
+    '',
+    '  + "demo_blank_dispatch";',
+    'const PASSWORD = `${',
+    "  // Use the vendor's prefix",
+    "  'prefix'",
+    '}demo_tpl_cmt_dispatch`;',
+    'const PASSWORD = (',
+    '  /* ); */',
+    '  "prefix" + "demo_paren_bc_dispatch"',
+    ');',
     '```',
+    '',
+    'Use `PASSWORD=`**demo_att_empty_dispatch** and `PASSWORD="p"`**demo_att_quoted_dispatch**',
+    `curl -${'v'.repeat(128)}u user:demo_curl_128v_dispatch https://svc.example/`,
+    `curl -${'v'.repeat(127)}uuser:demo_curl_127v_dispatch https://keep.dispatch.example/`,
     '',
     '## Acceptance',
     '- Do not change the storage layout.',
@@ -3310,9 +3326,17 @@ test('dispatch-input inherits shared secret-patterns hardening for inline empty 
     'demo_py_paren_dispatch',
     'demo_py_env_dispatch',
     'demo_js_env_dispatch',
+    'demo_blank_dispatch',
+    'demo_tpl_cmt_dispatch',
+    'demo_paren_bc_dispatch',
+    'demo_att_empty_dispatch',
+    'demo_att_quoted_dispatch',
+    'demo_curl_128v_dispatch',
+    'demo_curl_127v_dispatch',
   ]) {
     expect(doc, `dispatch-input leaked ${leaked}`).not.toContain(leaked);
   }
+  expect(doc).toContain('https://keep.dispatch.example/');
   expect(doc).toContain('## Acceptance');
   expect(doc).toContain('- Do not change the storage layout.');
   expect(doc).toContain('- #4213: `bun run check:type`');
