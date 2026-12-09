@@ -3139,6 +3139,12 @@ test('redactReviewInputText and renderReviewInputDocument enforce narrowed #4213
     ['unclosed sh backslash quote LF stays in fence', '## Do\n```sh\nPASSWORD="fixture_value\\\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
     ['unclosed sh backslash quote CRLF stays in fence', '## Do\r\n```sh\r\nPASSWORD="fixture_value\\\r\n```\r\n\r\n## Acceptance\r\nRun the smoke test.', 'Run the smoke test.'],
     ['double-backtick inline empty assignment value', '## Do\nSet ``PASSWORD=`` fixture_value\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['double-backtick inline empty before multiline PASSPHRASE', '## Do\nSet ``PASSWORD=`` and set PASSPHRASE="line1_val\nfixture_value"\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['double-backtick inline empty before multiline curl', "## Do\nSet ``PASSWORD=`` and run curl --user 'u:line1_val\nfixture_value' https://example.invalid\n\n## Acceptance\nRun the smoke test.", 'Run the smoke test.'],
+    ['sh fence next-line .concat continuation', '## Do\n```sh\nPASSWORD = "prefix"\n  .concat("fixture_value")\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['bash fence next-line || continuation', '## Do\n```bash\nPASSWORD = "prefix"\n  || "fixture_value"\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['console fence next-line ?? continuation', '## Do\n```console\nPASSWORD = "prefix"\n  ?? "fixture_value"\n```\n\n## Acceptance\nRun the smoke test.', 'Run the smoke test.'],
+    ['sh fence node heredoc || continuation', "## Do\n```sh\nnode <<'JS'\nconst PASSWORD = \"\"\n  || \"fixture_value\";\nJS\n```\n\n## Acceptance\nRun the smoke test.", 'Run the smoke test.'],
   ] as const) {
     const pkt = renderReviewInputDocument({
       pr: 4229,

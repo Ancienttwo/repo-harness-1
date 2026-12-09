@@ -1367,6 +1367,27 @@ describe('notify relay', () => {
       expect(fqOut).toContain('## Acceptance');
       expect(fqOut).toMatch(/\r?\n```/);
     }
+    // Round-2 delta P1 regressions: inline-code empty trailing scan caps before next same-line assignment/curl, and next-line continuations stay active inside shell-labeled fences.
+    for (const r2Case of [
+      'Set ``PASSWORD=`` and set PASSPHRASE="line1_r2\nline2_r2"',
+      'Set `PASSWORD= ` and set PASSPHRASE="line1_r2\nline2_r2"',
+      "Set ``PASSWORD=`` and run curl --user 'u:line1_r2\nline2_r2' https://example.invalid",
+      'Set ``PASSWORD=``<!-- API_KEY=s1_r2 --> PASSPHRASE="line1_r2\nline2_r2"',
+      'Set ``PASSWORD=``; `foo` PASSPHRASE="line1_r2\nline2_r2"',
+      'Set ``PASSWORD=`` PASS\\\nWORD="line1_r2\nline2_r2"',
+      '```sh\nPASSWORD = "prefix"\n  .concat("line2_r2")\n```\n\n## Acceptance\nVerify.',
+      '```bash\nPASSWORD = "prefix"\n  || "line2_r2"\n```\n\n## Acceptance\nVerify.',
+      '```console\nPASSWORD = "prefix"\n  ?? "line2_r2"\n```\n\n## Acceptance\nVerify.',
+      '```sh\nPASSWORD = "prefix"\n  + /* note */\n    "line2_r2"\n```\n\n## Acceptance\nVerify.',
+      'Set ``PASSWORD=``   os.environ["PASSPHRASE"] = "line1_r2\nline2_r2"',
+      "```sh\nnode <<'JS'\nconst PASSWORD = \"\"\n  || \"line2_r2\";\nJS\n```\n\n## Acceptance\nVerify.",
+    ]) {
+      const out = replaceSecrets(redactSecretAssignments(r2Case, prose));
+      expect(out).not.toContain('line1_r2');
+      expect(out).not.toContain('line2_r2');
+      expect(out).not.toContain('s1_r2');
+      if (r2Case.includes('## Acceptance')) expect(out).toContain('## Acceptance\nVerify.');
+    }
 
     // 7. Linear O(N) timing guards on 64 KiB adversarial payloads (including 10,900 same-line operands after an in-loop multiline paren and fenced unclosed constructs).
     for (const stress of [
@@ -1385,6 +1406,7 @@ describe('notify relay', () => {
       `\`\`\`python\n${'PASSWORD = (\n'.repeat(4000)}\`\`\`\n)`,
       `\`\`\`sh\n${'curl --user $(\n'.repeat(4000)}\`\`\`\n)`,
       `${'```sh\ncurl --user $(\n```\n'.repeat(2000)})`,
+      '``PASSWORD=`` '.repeat(4000) + 'curl --user u:p https://x',
     ]) {
       const t0 = performance.now();
       redactSecretAssignments(stress, prose);
