@@ -1,13 +1,13 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { advanceA22ProbeObservations, evaluateBoardAttention, isTaskSeat, type A22ProbeObservationV1 } from '../../core/board/attention';
+import { advanceA22ProbeObservations, evaluateBoardAttention, isTaskSeat, reviewSeatTerminalFinished, type A22ProbeObservationV1 } from '../../core/board/attention';
 import {
   ADVISOR_CAP_SPAN_MS, attentionBaseFindingKey, attentionFindingKey, deliveryTiming, liveSeatTerminals, planAttentionDeliveries,
   type AttentionHostPortsV1, type AttentionSentEntryV1, type AttentionSentV1,
 } from '../../core/board/attention-delivery';
 import type { AutopilotQuotaAuthorityV1 } from '../../core/board/autopilot';
 import type { BoardHostPortsV1, BoardV1 } from '../../core/board/board';
-import { liveSeats } from '../../core/board/desk';
+import { hcStatusClass, liveSeats } from '../../core/board/desk';
 import { nextOwnerQuestionDefaultDueMs } from '../../core/board/merge';
 import {
   ATTENTION_FINDING_EVENT_KIND,
@@ -115,6 +115,7 @@ export const REVIEW_COLLECT_TICK_MS = 30_000;
 export type ReviewCollectLine =
   | { readonly kind: 'published'; readonly pr: number; readonly seat: string; readonly record_url: string }
   | { readonly kind: 'fail_held'; readonly pr: number; readonly seat: string; readonly terminal: string; readonly blocking: number }
+  | { readonly kind: 'seat_stuck'; readonly pr: number; readonly seat: string; readonly terminal: string; readonly status: string }
   | { readonly kind: 'refused'; readonly pr: number; readonly seat: string; readonly terminal: string; readonly error: string };
 
 type ReadReceipt = {
@@ -128,10 +129,25 @@ export interface ReviewCollectPorts<T extends ReadReceipt = ReadReceipt> {
   readonly errorCode: (error: unknown) => string | null;
 }
 
-/** Handle each completion once. A new status timestamp can carry a new receipt after a challenge. */
-export function* collectFinishedReviews<T extends ReadReceipt>(ports: ReviewCollectPorts<T>, handled: Set<string>): IterableIterator<ReviewCollectLine> {
+/** Handle each completion or error/blocked transition once. A new status timestamp can carry a new receipt or error after recovery. */
+export function* collectFinishedReviews<T extends ReadReceipt>(
+  ports: ReviewCollectPorts<T>,
+  handled: Set<string>,
+  board?: Pick<BoardV1, 'pull_requests'> | null,
+): IterableIterator<ReviewCollectLine> {
   for (const { address, seat, pr, status, status_ms } of ports.terminals()) {
-    if (pr === null || (status !== 'done' && status !== 'idle')) continue;
+    if (pr === null) continue;
+    const word = hcStatusClass(status);
+    if (word === 'error' || word === 'blocked') {
+      if (board == null) continue;
+      const key = `${address}:${word}:${status_ms}`;
+      if (handled.has(key) || handled.has(address)) continue;
+      handled.add(key);
+      if (reviewSeatTerminalFinished(board, { seat, pr, status_ms })) continue;
+      yield { kind: 'seat_stuck', pr, seat, terminal: address, status: status ?? word };
+      continue;
+    }
+    if (word !== 'done' && word !== 'idle') continue;
     const key = `${address}:${status_ms}`;
     if (handled.has(key) || handled.has(address)) continue;
     handled.add(key);
@@ -160,9 +176,9 @@ interface AttentionReviewTick {
 }
 
 /** Discover seats from hc on every tick. The publisher makes its own live GitHub checks for PASS. */
-export function attentionReviewCollector<T extends ReadReceipt>(repositoryId: number, host: BoardHostPortsV1, receipt: Omit<ReviewCollectPorts<T>, 'terminals'>): () => AttentionReviewTick {
+export function attentionReviewCollector<T extends ReadReceipt>(repositoryId: number, host: BoardHostPortsV1, receipt: Omit<ReviewCollectPorts<T>, 'terminals'>): (board?: Pick<BoardV1, 'pull_requests'> | null) => AttentionReviewTick {
   const handled = new Set<string>();
-  return () => {
+  return (board) => {
     const observed = host.seatTerminals(String(repositoryId));
     const live = observed.status === 'observed' ? observed.terminals.filter(terminal => terminal.state === 'live') : [];
     const orchestrators = live.filter(terminal => terminal.labels.seat === 'orchestrator').map(terminal => terminal.address);
@@ -171,7 +187,7 @@ export function attentionReviewCollector<T extends ReadReceipt>(repositoryId: nu
       terminals: () => live.flatMap(({ address, labels: { seat, pr }, status, status_ms }) =>
         seat !== undefined && isReviewSeat(seat as SeatId) && pr !== undefined && /^[1-9][0-9]*$/u.test(pr)
           ? [{ address, seat, pr: Number(pr), status, status_ms }] : []),
-    }, handled);
+    }, handled, board);
     return { lines, orchestrators };
   };
 }
@@ -329,7 +345,7 @@ export interface AttentionWindowInput {
   /** The same review path as `board review --parent <n>`, using the tick's locked board snapshot. */
   readonly review?: AttentionWindowReview;
   /** The local receipt collector, retained across windows when --review is on. */
-  readonly review_collect?: () => AttentionReviewTick;
+  readonly review_collect?: (board?: Pick<BoardV1, 'pull_requests'> | null) => AttentionReviewTick;
   /** Optional runtime executor for expired `owner_question` defaults (#3820), invoked only when `deliver` is true. */
   readonly run_owner_question_defaults?: (board: BoardV1, nowIso: string) => readonly OwnerQuestionDefaultOutcomeV1[];
   /** Optional auto-pilot engine tick runner (#3901), invoked only when `deliver` is true and local auto-pilot is on. */
@@ -630,13 +646,17 @@ export async function runAttentionWindow(input: AttentionWindowInput): Promise<A
   const window = started.toISOString();
   const log = (record: Record<string, unknown>) => appendAttentionLog(input.log_path, { at: now().toISOString(), window, parent: input.parent, ...record } as AttentionLogRecordV1);
   const readReviews = input.review_collect;
-  const reviewTick = readReviews === undefined ? undefined : () => notifyReviewReceipts(input, readReviews(), log);
+  let observedBoard: Pick<BoardV1, 'pull_requests'> | null = input.previous ?? null;
+  const reviewTick = readReviews === undefined ? undefined : () => notifyReviewReceipts(input, readReviews(observedBoard), log);
   reviewTick?.();
   const tick = await runAttentionTick(input, repositoryId, started, prior, log);
   if ('collect_error' in tick) {
     return handleRecoverableCollectError(tick.collect_error, input, repositoryId, prior, now, sleep, log, reviewTick);
   }
   const { board, attention, deliverableAttention, plan, checkTick, quotaWakeAtMs, review_notices: newReviewNotices, engine } = tick;
+  const hadBoard = observedBoard !== null;
+  observedBoard = board;
+  if (!hadBoard) reviewTick?.();
   const windowTick: AttentionWindowTick | undefined = checkTick === undefined ? reviewTick : () => {
     reviewTick?.();
     return checkTick();

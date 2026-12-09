@@ -21,7 +21,7 @@ export const BOARD_ATTENTION_KIND = 'repo-harness.board-attention' as const;
 const MINUTE = 60_000;
 /** A1: an accepted, ready pull request waits this long unmerged. */
 export const A1_UNMERGED_MS = 15 * MINUTE;
-/** A3: a worker seat stays blocked or in error this long. */
+/** A3: a task seat (worker or review seat) stays blocked or in error this long. */
 export const A3_STUCK_MS = 10 * MINUTE;
 /** A12: a writer claim has no pull request and no claim status for this long. */
 export const A12_NO_PR_MS = 120 * MINUTE;
@@ -219,15 +219,28 @@ function waitingForQuota(context: Context, terminal: SeatTerminal): boolean {
 }
 
 function a3(context: Context): void {
-  for (const terminal of workerTerminals(context, 'A3')) {
+  for (const terminal of seatTerminals(context, 'A3', isTaskSeat)) {
     if (waitingForQuota(context, terminal)) continue;
     const word = hcStatusClass(terminal.status);
     if (word !== 'blocked' && word !== 'error') continue;
+    const isReview = REVIEW_SEATS.has(terminal.seat);
+    if (isReview && reviewSeatTerminalFinished(context.board, terminal)) continue;
+    const pr = isReview && terminal.pr !== null
+      ? context.board.pull_requests.find(entry => entry.number === terminal.pr)
+      : undefined;
     if (terminal.status_ms === null) {
       skip(context, 'A3', 'status_time_missing', terminal.address);
     } else if (context.now - terminal.status_ms > A3_STUCK_MS) {
-      find(context, 'A3', { issues: terminal.issue === null ? [] : [terminal.issue], terminals: [terminal.address] },
-        `worker ${terminal.address} is ${terminal.status} for ${minutes(context.now - terminal.status_ms)} min`);
+      if (isReview) {
+        find(context, 'A3', {
+          issues: pr === undefined ? [] : itemsOf(context.board, pr),
+          pull_requests: pr !== undefined ? [pr.number] : (terminal.pr === null ? [] : [terminal.pr]),
+          terminals: [terminal.address],
+        }, `${terminal.seat} ${terminal.address} is ${terminal.status} for ${minutes(context.now - terminal.status_ms)} min`);
+      } else {
+        find(context, 'A3', { issues: terminal.issue === null ? [] : [terminal.issue], terminals: [terminal.address] },
+          `worker ${terminal.address} is ${terminal.status} for ${minutes(context.now - terminal.status_ms)} min`);
+      }
     }
   }
 }
@@ -573,10 +586,28 @@ function a13(context: Context): void {
   }
 }
 
-function reviewRecordedAfterStatus(terminal: SeatTerminal, pr: BoardPullRequestV1): boolean {
+function reviewRecordedAfterStatus(
+  terminal: { readonly seat: string; readonly status_ms: number | null },
+  pr: Pick<BoardPullRequestV1, 'review_records'>,
+): boolean {
   if (terminal.status_ms === null || pr.review_records.status !== 'observed') return false;
   const recorded = pr.review_records[terminal.seat === 'reviewer' ? 'reviewer' : 'gatekeeper'];
   return recorded !== null && Date.parse(recorded) > terminal.status_ms;
+}
+
+/**
+ * Single source of truth shared by `A3` and immediate `seat_stuck` watcher notices:
+ * true when the review seat's PR is no longer open or already carries a review record
+ * from that seat after `status_ms`.
+ */
+export function reviewSeatTerminalFinished(
+  board: Pick<BoardV1, 'pull_requests'>,
+  terminal: { readonly seat: string; readonly pr: number | null; readonly status_ms: number | null },
+): boolean {
+  if (terminal.pr === null) return false;
+  const pr = board.pull_requests.find(entry => entry.number === terminal.pr);
+  if (pr === undefined) return false;
+  return pr.state !== 'open' || reviewRecordedAfterStatus(terminal, pr);
 }
 
 /**
