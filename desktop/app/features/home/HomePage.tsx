@@ -239,10 +239,10 @@ export function HomePage(props: HomePageProps) {
                       variant="outline"
                       class="mt-1 self-start"
                       onPress={() =>
-                        props.onNavigate({ workspace: "system", module: null, item: null })
+                        props.onNavigate({ workspace: "repositories", module: null, item: null })
                       }
                     >
-                      {t("home.systemLink")}
+                      {t("nav.repositories")}
                     </Button>
                   </Alert>
                 )}

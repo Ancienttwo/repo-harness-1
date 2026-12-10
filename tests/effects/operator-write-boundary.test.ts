@@ -22,7 +22,6 @@ import {
   OPERATOR_DOCS_TREE_ROUTE,
   OPERATOR_DOCS_FILE_ROUTE,
   OPERATOR_HEALTH_PATH,
-  OPERATOR_NOTIFY_STATUS_PATH,
   OPERATOR_RUNTIME_STATUS_PATH,
   OPERATOR_ROUTES,
   type OperatorRouteV1,
@@ -84,7 +83,6 @@ describe('operator structural write boundary', () => {
     expect([...patterns.keys()]).toEqual([
       'health',
       'runtime_status',
-      'notify_status',
       'dev_activity',
       'repositories',
       'worktrees',
@@ -135,7 +133,6 @@ describe('operator structural write boundary', () => {
     ]);
     expect(patterns.get('health')).toBe(OPERATOR_HEALTH_PATH);
     expect(patterns.get('runtime_status')).toBe(OPERATOR_RUNTIME_STATUS_PATH);
-    expect(patterns.get('notify_status')).toBe(OPERATOR_NOTIFY_STATUS_PATH);
     expect(patterns.get('dev_activity')).toBe(OPERATOR_DEV_ACTIVITY_PATH);
     expect(OPERATOR_ROUTES.find(route => route.id === 'dev_activity')).toEqual({ id: 'dev_activity', method: 'GET', pattern: '/api/v1/dev-activity', write: false });
     expect(patterns.get('repositories')).toBe(OPERATOR_REPOSITORIES_PATH);

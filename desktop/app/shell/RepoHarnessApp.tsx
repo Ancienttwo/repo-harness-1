@@ -186,7 +186,6 @@ export function RepoHarnessApp(props: AppControllerProps = {}) {
                 <WorkspaceHost
                   store={store}
                   origin={origin()}
-                  version={version()}
                   onChooseEditor={handleChooseEditor}
                   onRefresh={refreshData}
                 />

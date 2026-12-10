@@ -45,8 +45,6 @@ const WORKSPACE_LABEL_KEY: Readonly<Record<Workspace, OperatorMessageKey>> = {
   hooks: "nav.hooks",
   bots: "nav.bots",
   architecture: "nav.architecture",
-  tests: "nav.tests",
-  system: "nav.system",
 };
 
 const GROUP_LABEL_KEY: Readonly<Record<NavGroup, OperatorMessageKey>> = {
@@ -67,8 +65,6 @@ const WORKSPACE_ICON: Readonly<Record<Workspace, IconName>> = {
   hooks: "webhook",
   bots: "message-square",
   architecture: "network",
-  tests: "flask-conical",
-  system: "cpu",
 };
 
 const THEME_ICON: Readonly<Record<ThemePreference, IconName>> = {

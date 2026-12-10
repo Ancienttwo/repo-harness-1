@@ -1,23 +1,13 @@
-import type { NotifyUnavailableReason } from '../../core/operator/notify-status';
 import type { TestsUnavailableReason } from '../../core/operator/tests';
 import type { ArchitectureMapUnavailableV1 } from '../../core/operator/architecture-map';
 import type { ExecutionStateUnavailableReason } from '../../core/operator/execution-state';
 import type { TaskMessagesRefusal } from '../../core/operator/task-messages';
 import type { BoardParentsReadFailure, BoardReadFailure } from '../../core/operator/board-read';
 import type { DocsUnavailableReason } from '../../core/operator/docs';
-import { NOTIFY_INSTALL_COMMAND, NOTIFY_START_COMMAND } from '../../core/decision/notify-relay-record';
 import { OPERATOR_DIAGNOSTIC_ACTION } from './http-helpers';
 
 export const OPERATOR_REGISTRY_ACTION = 'Run `rh fleet prune` to show the registry error.';
 export const OPERATOR_ADOPT_ACTION = 'Adopt the repository with `rh init`, then refresh the board.';
-
-export const NOTIFY_UNAVAILABLE: Readonly<Record<NotifyUnavailableReason, { readonly message: string; readonly next_action: string }>> = {
-  notify_session_missing: { message: 'No notify relay install record exists.', next_action: `Run \`${NOTIFY_INSTALL_COMMAND}\`.` },
-  notify_session_invalid: { message: 'The notify relay install record cannot be read.', next_action: `Run \`${NOTIFY_INSTALL_COMMAND}\` again.` },
-  hc_unavailable: { message: 'hc did not list its terminals.', next_action: 'Check that the hc core runs, then wait for the next collection.' },
-  relay_stopped: { message: 'The notify relay terminal is not live.', next_action: `Run \`${NOTIFY_START_COMMAND}\` to start it again.` },
-  notify_config_unavailable: { message: 'The notify relay configuration could not be read.', next_action: `Run \`${NOTIFY_INSTALL_COMMAND}\` again, then wait for the next collection.` },
-};
 
 export const TESTS_UNAVAILABLE: Readonly<Record<TestsUnavailableReason, { readonly status: number; readonly message: string; readonly next_action: string }>> = {
   tests_pending: { status: 503, message: 'The test results are not collected yet.', next_action: 'Retry in a minute.' },

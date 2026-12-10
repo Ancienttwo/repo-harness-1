@@ -51,7 +51,7 @@ Sizes are the design system's `type.groups` (`app/theme/tokens.ts` `TYPE`):
 - Base spacing step: `4pt` (Tailwind scale `p-1` = 4pt, `p-2` = 8pt, `p-3` = 12pt, `p-4` = 16pt, `p-6` = 24pt).
 - Window minimum size: `920 x 620` pt; default size: `1440 x 900` pt with macOS hidden title bar (`TitleBar` 44pt height clearing traffic lights).
 - Left Navigation Rail: the kit's `Sidebar` under the title bar, `256pt` expanded / `64pt` collapsed (Architecture starts collapsed; each scope's choice is kept on the device): carrot mark + `repo-harness` wordmark (Space Grotesk 700), repository `Select`, 32pt `SidebarMenuButton` rows with 16pt Lucide icons and a `Tooltip` while collapsed, `SidebarGroupLabel` group names, the waiting count on Board as a `SidebarMenuBadge`, and a footer with the operator status (icon and words), language and theme; switches cleanly between Overview, Development (`Board`, `Overview`, `Workflow`, `Antigravity ACP`), Architecture (`Architecture`, `Boundaries`), Workspace (`Worktrees`, `Docs`, `Agents`, `Sessions`), Automation & Health (`Automation`, `Health`, `Logs`, `Settings`, `Operator`).
-- Title bar: one full-width row (`TitleBar`, `52pt`) above the rail and the page. The window is opened with `titleBar: { style: "hidden", height: 52 }`, so the system centers the traffic lights in it; the sidebar toggle (ghost icon button, `panel-left`) sits right after them on the same center line, then the breadcrumb (aligned with the page's left edge while the rail is expanded), then the page actions at the right.
+- Title bar: one full-width row (`TitleBar`, `52pt`) above the rail and the page. The window is opened with `titleBar: { style: "hidden", height: 52 }`, so the system centers the traffic lights in it; the sidebar toggle (ghost icon button, `panel-left`) sits right after them on the same center line, then the breadcrumb (aligned with the page's left edge while the rail is expanded), then the runtime status and the page actions at the right. The runtime status is one ghost button (status mark and `Runtime`); its `Popover` holds the observation details and, for an hc core below the floor, the repair commands.
 - Radii: `3px` (`xs`, micro tags), `5px` (`sm`, buttons/inputs), `8px` (`md`, nav rows/banners), `12px` (`lg`, cards/dialogs), `18px` (`xl`, hero containers), `full` (status dots/pills).
 
 ## 4. Components (`app/ui/`)
@@ -77,6 +77,8 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Rail collapse and expand (title bar toggle) | Instant width swap (`64` / `256` pt); the workspace takes the width back in the same layout pass | Identical |
 | Collapsed rail row and repository tile tooltip | `Tooltip` `motion.popup` fade and scale, placed to the right | `motion-reduce:transition-none` |
 | Header and footer buttons | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
+| Runtime status open and close (title bar) | `Popover` `motion.popup` fade and scale from `scale-95`, anchored under its button | `motion-reduce:transition-none` |
+| Runtime status mark, badge and version-mismatch alert | Instant re-render on the next observation | Identical |
 | Refresh | `Button` `loading`: a `Spinner` replaces the icon while the reads run | The spinner stops turning |
 | Language and theme switch | Instant re-render of the copy and tokens | Identical |
 
@@ -176,20 +178,20 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | List and plan review swap (Review plan, Back) | Instant swap inside the page's `Scroll` | Identical |
 | Copy feedback on a command line (`Copy` → `Copied` / `Copy failed`, back after 1.8 s) | Instant label swap; on success, the icon swaps `copy` → `check` | Identical |
 
-### Home, Repositories, Tests, Bots and Antigravity ACP motion inventory (#4110 b7)
+### Home, Repositories, Bots and Antigravity ACP motion inventory (#4110 b7)
 
-Screens: `app/features/home/HomePage.tsx`, `app/features/repositories/RepositoriesPage.tsx` and `LanguageControls.tsx`, `app/features/tests/TestsPage.tsx`, `app/features/bots/BotsPage.tsx`, `app/features/antigravity-acp/AntigravityAcpPage.tsx`.
+Screens: `app/features/home/HomePage.tsx`, `app/features/repositories/RepositoriesPage.tsx` and `LanguageControls.tsx`, `app/features/bots/BotsPage.tsx`, `app/features/antigravity-acp/AntigravityAcpPage.tsx`.
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Row and card buttons (Board, workspace shortcuts, Show more / Show less, System, Details, Recheck, Install, Log in, Save, Copy) | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
+| Row and card buttons (Board, workspace shortcuts, Show more / Show less, Repositories, Details, Recheck, Install, Log in, Save, Copy) | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Recheck, Install / Repair, Log in and the two Save buttons while their request runs | `Button` `loading`: a `Spinner` before the label, the button disabled | The spinner stops turning |
-| First read of a page or a card (Home, Tests, Bots, Slack reviews, ACP) | `Spinner` with its label | The spinner stops turning |
+| First read of a page or a card (Home, Bots, Slack reviews, ACP) | `Spinner` with its label | The spinner stops turning |
 | Repository row hover and press | `Item` with `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
 | Stale repositories disclosure | `Collapsible` height reveal; the row's chevron swaps (`chevron-right` / `chevron-down`) | No reveal; the chevron swaps |
 | Show more / Show less (waiting, continue, repository lists) | The list grows or shrinks in the same layout pass | Identical |
-| Failed-case details (Tests) and review text (Bots) | `Button` with `expanded`; the chevron swaps; the panel appears in the same layout pass | Identical |
-| Documentation language and test status filter | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
+| Review text (Bots) | `Button` with `expanded`; the chevron swaps; the panel appears in the same layout pass | Identical |
+| Documentation language | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
 | Permission mode and tool activity choice (ACP) | `Select` `motion.popup` fade and scale from `scale-95` | `motion-reduce:transition-none` |
 | External links (PR, issue, package) | `Button` `link`: no hover change; the underline and the `link` color mark it | Identical |
 | Status marks, counts, badges, alerts, the Home mascot | Instant re-render on the next snapshot or answer; a write refusal `Alert` is `live` (announced) | Identical |
@@ -215,20 +217,18 @@ Covers `ArchitectureWorkspace`, `ArchitectureHistory`, `ArchitectureLayers`, `Ar
 | Copy command or prompt text | `CopyButton`: instant swap to `check` and "Copied" (or "Copy failed"), back after 1.8 s | Identical |
 | Layer size bars | `Progress` at a fixed value, no animation | Identical |
 
-### System, agent settings and tool catalog motion inventory (`app/features/system/`, `settings/`, `app/components/ToolGroup.tsx`, #4110 b6)
+### Agent settings and tool catalog motion inventory (`app/features/settings/`, `app/components/ToolGroup.tsx`, #4110 b6)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Reporting language choice (System) | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; `TabsTrigger` labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
-| Theme and UI language buttons (System), Discard, Reload | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
-| Theme and UI language switch | Instant re-render of the copy and tokens | Identical |
+| Discard, Reload | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Docs and review use toggles on a runtime row | `Button` `outline` `sm` with `selected` (`selected:bg-accent`, dark `selected:bg-input`); `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Runtime enable switch | `Switch` `motion.thumb` slide and `motion.color` track fill | No slide, no transition |
 | Default docs runtime choice | `RadioGroupItem` `motion.color` hover wash; the dot appears in place | `motion-reduce:transition-none` |
 | Save agent settings, idle | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Save agent settings | `Button` `loading`: a `Spinner` before the label while the write runs; the label says `Saving…` | The spinner stops turning |
-| Agent settings and notify relay loading | `Spinner` with its label | The spinner stops turning |
-| Collector, language, runtime and notify badges; saved words; refusal, stale and version-mismatch alerts | Instant re-render on the next snapshot or answer | Identical |
+| Agent settings loading | `Spinner` with its label | The spinner stops turning |
+| Default badge, install marks; saved words; refusal and stale alerts | Instant re-render on the next snapshot or answer | Identical |
 | Tool row hover and press (opens the upstream page in the browser) | `Item` with `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
 | External links | `Button` `link`: no hover change; the underline and the `link` color mark it | Identical |
 | Copy feedback on a command line (`Copy` → `Copied` / `Copy failed`, back after 1.8 s) | Instant label and icon swap; the copy `Button` keeps `motion.press` and `motion.color` | Scale clamps to `1`, no transition |

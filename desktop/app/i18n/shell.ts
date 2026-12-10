@@ -37,13 +37,6 @@ export const en = {
   'notice.degradedTitle': 'One or more repositories are degraded',
   'notice.degradedBody': 'Fleet remains readable; the affected repository row carries its typed recovery message.',
 
-  'notify.eyebrow': 'hc relay',
-  'notify.title': 'Notify relay',
-  'notify.loading': 'Reading notify relay status…',
-  'notify.unavailable': 'Notify relay status is unavailable.',
-  'notify.presence.configured': 'configured',
-  'notify.presence.missing': 'missing',
-  'notify.lastDelivery': 'Last delivery',
   'notify.delivery.succeeded': 'succeeded',
   'notify.delivery.failed': 'failed',
   'notify.delivery.missing': 'no delivery recorded',
@@ -65,8 +58,6 @@ export const en = {
   'nav.hooks': 'Hooks',
 
   'nav.architecture': 'Architecture',
-  'nav.tests': 'Tests',
-  'nav.system': 'System',
   'nav.group.work': 'Work',
   'nav.group.setup': 'Setup',
   'nav.group.observe': 'Observe',
@@ -125,7 +116,6 @@ export const en = {
   'desktop.copyDiagnostics': 'Copy Diagnostics',
   'desktop.copied': 'Copied',
   'desktop.retry': 'Retry',
-  'desktop.protocolBadge': 'Protocol 4 · Native',
   'desktop.openTerminal': 'Open Terminal',
   'desktop.openEditor': 'Open Editor',
 
@@ -174,13 +164,6 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   'notice.degradedTitle': '有仓库处于降级状态',
   'notice.degradedBody': 'Fleet 还能读；受影响的仓库那一行带着自己的恢复提示。',
 
-  'notify.eyebrow': 'hc relay',
-  'notify.title': '通知 relay',
-  'notify.loading': '正在读通知 relay 状态…',
-  'notify.unavailable': '读不到通知 relay 状态。',
-  'notify.presence.configured': '已配置',
-  'notify.presence.missing': '缺失',
-  'notify.lastDelivery': '最近一次投递',
   'notify.delivery.succeeded': '成功',
   'notify.delivery.failed': '失败',
   'notify.delivery.missing': '没有投递记录',
@@ -202,8 +185,6 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   'nav.hooks': 'Hooks',
 
   'nav.architecture': '架构',
-  'nav.tests': '测试',
-  'nav.system': '系统',
   'nav.group.work': '工作',
   'nav.group.setup': '接入',
   'nav.group.observe': '观测',
@@ -262,7 +243,6 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   'desktop.copyDiagnostics': '复制诊断信息',
   'desktop.copied': '已复制',
   'desktop.retry': '重试',
-  'desktop.protocolBadge': 'Protocol 4 · 原生',
   'desktop.openTerminal': '在终端打开',
   'desktop.openEditor': '在编辑器打开',
 

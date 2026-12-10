@@ -5,9 +5,7 @@ import {
   type DevActivityRepository,
   type DevActivitySnapshotV2,
   type DevActivitySourceHealth,
-  type DevActivitySourceStatus,
 } from "@rh/core/dev-activity/types";
-import { decodeNotifyStatus, type NotifyStatusV1 } from "@rh/core/operator/notify-status";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import {
   decodeRuntimeOverlay,
@@ -79,21 +77,6 @@ export function attentionItem(
   row: DevActivityAttention,
 ): DevActivityItem | null {
   return snapshot.items.find((item) => item.id === row.subject_id) ?? null;
-}
-
-export type SourceHealthCounts = Readonly<Record<DevActivitySourceStatus, number>>;
-
-export function sourceHealth(repositories: readonly DevActivityRepository[]): SourceHealthCounts {
-  const counts: Record<DevActivitySourceStatus, number> = {
-    ok: 0,
-    stale: 0,
-    unavailable: 0,
-    not_configured: 0,
-  };
-  for (const repository of repositories) {
-    for (const source of repository.sources) counts[source.status] += 1;
-  }
-  return counts;
 }
 
 export function truncatedCategories(source: DevActivitySourceHealth): readonly string[] | null {
@@ -259,20 +242,6 @@ export function itemOwner(
 export function ownerAgents(tasks: readonly VerifiedTask[]): string {
   const name = t(`setup.host.${tasks[0]!.agent}`);
   return tasks.length > 1 ? `${name} +${tasks.length - 1}` : name;
-}
-
-export async function fetchNotifyStatus(
-  origin: string,
-  signal?: AbortSignal,
-): Promise<NotifyStatusV1> {
-  const answer = await getJson<NotifyStatusV1>(
-    origin,
-    "/api/v1/notify/status",
-    decodeNotifyStatus,
-    signal,
-  );
-  if (!answer.ok) throw new Error(answer.code);
-  return answer.data;
 }
 
 export async function fetchRuntimeOverlay(

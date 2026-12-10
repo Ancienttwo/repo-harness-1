@@ -12,8 +12,6 @@ export const WORKSPACES = [
   { id: "hooks", group: "setup" },
   { id: "bots", group: "setup" },
   { id: "architecture", group: "observe" },
-  { id: "tests", group: "observe" },
-  { id: "system", group: "observe" },
 ] as const;
 
 export type NavWorkspace = (typeof WORKSPACES)[number]["id"];

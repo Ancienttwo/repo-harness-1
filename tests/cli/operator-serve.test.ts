@@ -29,6 +29,7 @@ import type { SetupSnapshotV2 } from '../../src/core/setup/types';
 import { ROUTES } from '../../src/cli/hook/route-registry';
 import type { BotAccessSnapshotV1 } from '../../src/core/operator/bot-access';
 import type { BotAccessCacheV1 } from '../../src/effects/operator/bot-access';
+import { startNotifyCollector } from '../../src/effects/operator/notify-collector';
 import { DocsReader } from '../../src/effects/operator/docs-reader';
 import type { DocsRepositoryCache } from '../../src/effects/operator/docs-collector';
 import type { DocsTreeV1 } from '../../src/core/operator/docs';
@@ -829,8 +830,8 @@ describe('operator serve command and HTTP boundary', () => {
       for (const site of ['cross-site', 'same-site']) expect((await get(path, { headers: { 'Sec-Fetch-Site': site } })).status).toBe(403);
       expect((await get(path, { method: 'POST', headers: { Origin: server.url, 'Sec-Fetch-Site': 'same-origin' } })).status).toBe(405);
 
-      // The CLI inventory and rules routes are gone: a GET is a missing API route and a POST is refused.
-      for (const removed of ['/api/v1/cli-inventory', '/api/v1/repositories/repo-a/rules']) {
+      // The CLI inventory, rules and notify status routes are gone: a GET is a missing API route and a POST is refused.
+      for (const removed of ['/api/v1/cli-inventory', '/api/v1/repositories/repo-a/rules', '/api/v1/notify/status']) {
         const missing = await get(removed);
         expect(missing.status).toBe(404);
         expect(await missing.json()).toMatchObject({ error: { code: 'not_found' } });
@@ -856,19 +857,14 @@ describe('operator serve command and HTTP boundary', () => {
       expect(await (await fetch(`${bare.url}/api/v1/bot-access`)).json()).toMatchObject({ error: { code: 'bot_access_pending' } });
     } finally { await bare.close(); }
 
-    // The serve collectors take the session only from the install record: HERDR_SESSION in the server
-    // environment neither fails Bot access at start nor stands in for a missing record.
+    // The serve notify collector, whose cache Bot access reads, takes the session only from the install record:
+    // HERDR_SESSION in the server environment neither fails it at start nor stands in for a missing record.
     const home = mkdtempSync(join(tmpdir(), 'rh-serve-notify-session-'));
-    const collecting = await startOperatorServer({ port: 0, notify_collector: true,
-      env: { ...process.env, REPO_HARNESS_HOME: home, HERDR_SESSION: 'pane-session' } });
+    const notify = startNotifyCollector({ env: { ...process.env, REPO_HARNESS_HOME: home, HERDR_SESSION: 'pane-session' } });
     try {
-      let notify = await (await fetch(`${collecting.url}/api/v1/notify/status`)).json() as { error: { code: string; message: string; next_action: string } };
-      for (let attempt = 0; attempt < 200 && notify.error.code === 'notify_status_pending'; attempt++) {
-        await Bun.sleep(25);
-        notify = await (await fetch(`${collecting.url}/api/v1/notify/status`)).json() as { error: { code: string; message: string; next_action: string } };
-      }
-      expect(notify.error).toEqual({ code: 'notify_session_missing', message: expect.any(String), next_action: 'Run `rh herdr notify install`.' });
-    } finally { await collecting.close(); rmSync(home, { recursive: true, force: true }); }
+      await notify.settled();
+      expect(notify.read()).toEqual({ state: 'unavailable', reason: 'notify_session_missing' });
+    } finally { await notify.close(); rmSync(home, { recursive: true, force: true }); }
   });
 
   test('serves tests only from the collector cache, with typed unavailable states', async () => {

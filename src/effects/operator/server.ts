@@ -35,7 +35,6 @@ import { decodeRuntimeOverlay, unavailableRuntimeOverlay, type RuntimeOverlay } 
 import { ARCHITECTURE_FAILURES, parseArchitectureRequest, decodeArchitectureModuleIndex, decodeArchitectureModuleDetail, decodeArchitectureRefactorDecisions, decodeArchitectureReviewPrompt, OPERATOR_ARCHITECTURE_HISTORY_ROUTE, OPERATOR_ARCHITECTURE_MODULES_ROUTE, OPERATOR_ARCHITECTURE_MODULE_ROUTE, OPERATOR_ARCHITECTURE_REFACTOR_ROUTE, OPERATOR_ARCHITECTURE_REVIEW_PROMPT_ROUTE } from '../../core/operator/architecture';
 import { ARCHITECTURE_HISTORY_TIMEOUT_MS, decodeArchitectureHistoryPage } from '../architecture/architecture-read';
 export { OPERATOR_ARCHITECTURE_HISTORY_ROUTE, OPERATOR_ARCHITECTURE_MODULES_ROUTE, OPERATOR_ARCHITECTURE_MODULE_ROUTE, OPERATOR_ARCHITECTURE_REFACTOR_ROUTE, OPERATOR_ARCHITECTURE_REVIEW_PROMPT_ROUTE } from '../../core/operator/architecture';
-import { decodeNotifyStatus } from '../../core/operator/notify-status';
 import { decodeQuotaReport, OPERATOR_QUOTA_PATH } from '../../core/board/quota';
 import { readQuotaReport } from '../board/quota';
 import { startBoardObserver, type BoardFactsCache, type BoardObserverOptions, type BoardObserverReads } from './board-observer';
@@ -79,7 +78,7 @@ import { SeatsConfigurationError, readSeatsConfigurationAsync } from '../board/s
 import { AgentsConfigurationError } from '../configuration/agents-configuration';
 import type { AgentRuntimesCacheV1 } from '../../core/board/agents-settings';
 import {
-  ARCHITECTURE_MAP_UNAVAILABLE, BOARD_PARENTS_UNAVAILABLE, BOARD_UNAVAILABLE, DOCS_READ_REFUSALS, DOCS_UNAVAILABLE, EXECUTION_UNAVAILABLE, NOTIFY_UNAVAILABLE,
+  ARCHITECTURE_MAP_UNAVAILABLE, BOARD_PARENTS_UNAVAILABLE, BOARD_UNAVAILABLE, DOCS_READ_REFUSALS, DOCS_UNAVAILABLE, EXECUTION_UNAVAILABLE,
   OPERATOR_ADOPT_ACTION, OPERATOR_REGISTRY_ACTION, TASK_MESSAGES_REFUSALS, TESTS_UNAVAILABLE,
 } from './unavailable-responses';
 
@@ -111,7 +110,6 @@ export const OPERATOR_DOCS_DIAGRAM_ROUTE = /^\/api\/v1\/docs\/diagrams\/([0-9a-f
 export const OPERATOR_DOCS_DIAGRAM_IMAGE_ROUTE = /^\/api\/v1\/docs\/diagrams\/([0-9a-f]{64})\/image$/u;
 export const OPERATOR_DOCS_FILE_ROUTE = /^\/api\/v1\/repositories\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/docs\/file$/u;
 export const OPERATOR_RUNTIME_STATUS_PATH = '/api/v1/runtime/status' as const;
-export const OPERATOR_NOTIFY_STATUS_PATH = '/api/v1/notify/status' as const;
 export const OPERATOR_DEV_ACTIVITY_PATH = '/api/v1/dev-activity' as const;
 /** The registered repositories: the one repository list of the console. */
 export const OPERATOR_REPOSITORIES_PATH = '/api/v1/repositories' as const;
@@ -135,7 +133,6 @@ export interface OperatorRouteV1 {
 export const OPERATOR_ROUTES: readonly OperatorRouteV1[] = Object.freeze([
   Object.freeze({ id: 'health', method: 'GET', pattern: OPERATOR_HEALTH_PATH, write: false }),
   Object.freeze({ id: 'runtime_status', method: 'GET', pattern: OPERATOR_RUNTIME_STATUS_PATH, write: false }),
-  Object.freeze({ id: 'notify_status', method: 'GET', pattern: OPERATOR_NOTIFY_STATUS_PATH, write: false }),
   Object.freeze({ id: 'dev_activity', method: 'GET', pattern: OPERATOR_DEV_ACTIVITY_PATH, write: false }),
   Object.freeze({ id: 'repositories', method: 'GET', pattern: OPERATOR_REPOSITORIES_PATH, write: false }),
   Object.freeze({ id: 'worktrees', method: 'GET', pattern: OPERATOR_WORKTREES_PATH, write: false }),
@@ -203,13 +200,11 @@ export interface OperatorServerOptions {
   readonly runtime_status_config?: string;
   /** Start the default herdr-core runtime status observer (operator serve). Ignored when a config file or cache reader is supplied. */
   readonly runtime_collector?: boolean;
-  /** Notify cache reader. GET notify_status and the Bot access collector read only this cache; neither runs Herdr. */
-  readonly read_notify?: () => NotifyCacheV1;
   /**
-   * Start the in-process notify collector (operator serve). The Bot access
-   * collector also starts it, because it reads its cache. Ignored when a cache reader is injected.
+   * Notify cache reader for the Bot access collector, which reads only this cache and runs no Herdr probe.
+   * Without it, the Bot access collector starts the in-process notify collector and reads its cache.
    */
-  readonly notify_collector?: boolean;
+  readonly read_notify?: () => NotifyCacheV1;
   /** Dev Activity cache reader. GET serves only this cache; it never collects. */
   readonly read_dev_activity?: () => DevActivitySnapshotV2;
   /** Start the in-process Dev Activity collector (operator serve). Ignored when a cache reader is injected. */
@@ -819,31 +814,6 @@ export async function startOperatorServer(
       return;
     }
 
-    if (pathname === OPERATOR_NOTIFY_STATUS_PATH) {
-      if (url.search !== '') {
-        sendRefusal(request, response, 400, errorBody('invalid_request', 'Notify status accepts no query selectors.'), headOnly);
-        return;
-      }
-      const cache = (options.read_notify ?? notify?.read ?? (() => ({ state: 'pending' }) as const))();
-      if (cache.state === 'pending') {
-        sendRefusal(request, response, 503, errorBody('notify_status_pending', 'The first notify status collection has not finished.', 'Retry in a few seconds.'), headOnly);
-        return;
-      }
-      if (cache.state === 'unavailable') {
-        const reason = NOTIFY_UNAVAILABLE[cache.reason];
-        sendRefusal(request, response, 503, errorBody(cache.reason, reason.message, reason.next_action), headOnly);
-        return;
-      }
-      let status;
-      try { status = decodeNotifyStatus(cache.value.status); }
-      catch {
-        sendRefusal(request, response, 503, errorBody('notify_status_invalid', 'The notify status failed validation.'), headOnly);
-        return;
-      }
-      sendJson(response, 200, status, headOnly);
-      return;
-    }
-
     const boardRoute = OPERATOR_BOARD_ROUTE.exec(pathname);
     if (boardRoute !== null) {
       // The board answers from the observer's memory. HEAD would renew the lease, so only GET is served.
@@ -1100,7 +1070,7 @@ export async function startOperatorServer(
     : null;
   const setup = options.setup_collector && !options.read_setup ? startSetupCollector({ env: options.env, agent_runtimes: {} }) : null;
   const botAccessCollects = options.bot_access_collector === true && !options.read_bot_access;
-  const notify = (options.notify_collector || botAccessCollects) && !options.read_notify ? startNotifyCollector({ env: options.env }) : null;
+  const notify = botAccessCollects && !options.read_notify ? startNotifyCollector({ env: options.env }) : null;
   const botAccess = botAccessCollects
     ? startBotAccessCollector({ env: options.env, read_notify: options.read_notify ?? notify!.read, first_cycle_after: notify?.settled() })
     : null;

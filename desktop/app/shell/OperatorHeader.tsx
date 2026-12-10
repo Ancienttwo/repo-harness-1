@@ -7,6 +7,7 @@ import { t, type OperatorMessageKey } from "../i18n";
 import { LAYOUT } from "../theme/tokens";
 import { Button, Icon, Tooltip } from "../ui";
 import { railWidth, type RailCollapseController } from "./NavRail";
+import { RuntimeBadges } from "./RuntimeBadges";
 
 const WORKSPACE_TITLE_KEY: Readonly<Record<Workspace, OperatorMessageKey>> = {
   home: "nav.home",
@@ -20,8 +21,6 @@ const WORKSPACE_TITLE_KEY: Readonly<Record<Workspace, OperatorMessageKey>> = {
   hooks: "nav.hooks",
   bots: "nav.bots",
   architecture: "nav.architecture",
-  tests: "nav.tests",
-  system: "nav.system",
 };
 
 export interface OperatorHeaderProps {
@@ -76,6 +75,7 @@ export function OperatorHeader(props: OperatorHeaderProps) {
       </View>
 
       <View class="flex-row items-center gap-2 pr-4">
+        <RuntimeBadges origin={props.origin} refreshTick={props.store.refreshTick()} />
         <If when={attentionCount() > 0}>
           <Button
             variant="ghost"

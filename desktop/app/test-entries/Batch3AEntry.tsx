@@ -2,7 +2,6 @@ import "../theme/fonts";
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import type { DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
-import type { NotifyStatusV1 } from "@rh/core/operator/notify-status";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import {
   RUNTIME_OVERLAY_VERSION,
@@ -10,15 +9,13 @@ import {
 } from "@rh/core/operator/runtime-status";
 import type { WorktreesSnapshot } from "@rh/core/public-projections/worktrees";
 import type { CleanupInvestigationStatus, CleanupPlan } from "@rh/core/operator/worktree-cleanup-plan";
-import type { TestsRead } from "../api/reads";
 import { Button } from "../ui";
 import { HomePage } from "../features/home/HomePage";
 import { RepositoriesPage } from "../features/repositories/RepositoriesPage";
-import { SystemPage } from "../features/system/SystemPage";
-import { TestsPage } from "../features/tests/TestsPage";
 import { CleanupPlanReview } from "../features/worktrees/CleanupPlanReview";
 import type { CleanupPlanPorts } from "../features/worktrees/worktrees-api";
 import { WorktreesPage } from "../features/worktrees/WorktreesPage";
+import { RuntimeBadges } from "../shell/RuntimeBadges";
 
 const REPO_ID = "repo_0123456789abcdef";
 
@@ -197,79 +194,17 @@ const SAMPLE_WORKTREES: WorktreesSnapshot = {
   unassigned: [],
 };
 
-const SAMPLE_TESTS_OK: TestsRead = {
-  state: "ok",
-  snapshot: {
-    protocol: 1,
-    kind: "operator_tests",
-    repository_id: REPO_ID,
-    collected_at: "2026-12-04T09:50:00.000Z",
-    run: {
-      id: 4242,
-      attempt: 1,
-      head_sha: "0".repeat(40),
-      created_at: "2026-12-04T09:40:00.000Z",
-      conclusion: "failure",
-      channel: "daily_full",
-    },
-    projection: {
-      state: "ok",
-      files: [
-        {
-          file: "tests/unit/operator.test.ts",
-          command: "bun test tests/unit/operator.test.ts",
-          capabilities: [{ id: "capability.operator.board", via: ["import"] }],
-        },
-      ],
-    },
-    results: {
-      state: "ok",
-      files: [
-        {
-          file: "tests/unit/operator.test.ts",
-          duration_ms: 120,
-          cases: [
-            { name: "serves dev activity", suite: "operator", result: "passed", duration_ms: 40 },
-            { name: "enforces write token", suite: "operator", result: "failed", duration_ms: 80 },
-          ],
-        },
-      ],
-    },
-    repairs: {
-      state: "ok",
-      issues: [],
-    },
-  },
-};
-
-const SAMPLE_TESTS_UNAVAILABLE: TestsRead = {
-  state: "unavailable",
-  reason: "no_daily_run",
-};
-
-const SAMPLE_NOTIFY: NotifyStatusV1 = {
-  protocol: 2,
-  kind: "operator_notify_status",
-  relay: "live",
-  observed_at: "2026-12-04T10:00:00.000Z",
-  config: {
-    WEBHOOK_URL: "missing",
-    WEBHOOK_KEY: "missing",
-    SLACK_WEBHOOK_URL: "configured",
-  },
-  last_delivery: {
-    at: "2026-12-04T09:59:00.000Z",
-    result: "succeeded",
-  },
-};
-
 const SAMPLE_RUNTIME: RuntimeOverlay = {
   projection_version: RUNTIME_OVERLAY_VERSION,
-  status: "ready",
-  reason: null,
+  status: "unavailable",
+  reason: {
+    code: "hc_version_mismatch",
+    expected: { min_version: "0.9.1" },
+    actual: { version: "0.8.0" },
+  },
   observed_at: "2026-12-04T10:00:00.000Z",
   source_epoch: 1,
-  unclaimed: 0,
+  unclaimed: 2,
   badges: [],
   native_sources: [],
 };
@@ -345,9 +280,8 @@ function createPollingTestPorts(onPoll: (count: number) => void): CleanupPlanPor
 }
 
 function Batch3ATestRoot() {
-  const tab = signal<"home" | "worktrees" | "cleanup-review" | "repositories" | "tests" | "system">("home");
+  const tab = signal<"home" | "worktrees" | "cleanup-review" | "repositories" | "runtime">("home");
   const homeErrorFirst = signal(true);
-  const testsUnavailable = signal(false);
   const worktreesReloaded = signal(0);
   const investigationPollCount = signal(0);
   const pollingPorts = createPollingTestPorts((count) => investigationPollCount.set(count));
@@ -356,7 +290,7 @@ function Batch3ATestRoot() {
     <Window id="main" title="Batch 3A Test Harness" titleBar={{ style: "hidden" }}>
       <View class="flex-1 flex-col bg-background">
         <View class="flex-row flex-wrap gap-2 p-3 border-b border-border bg-recessed">
-          {(["home", "worktrees", "cleanup-review", "repositories", "tests", "system"] as const).map((k) => (
+          {(["home", "worktrees", "cleanup-review", "repositories", "runtime"] as const).map((k) => (
             <Button
               testID={`switch-${k}`}
               size="sm"
@@ -376,14 +310,6 @@ function Batch3ATestRoot() {
             onPress={() => homeErrorFirst.set(!homeErrorFirst())}
           >
             toggle-home
-          </Button>
-          <Button
-            testID="toggle-tests-state"
-            size="sm"
-            variant="ghost"
-            onPress={() => testsUnavailable.set(!testsUnavailable())}
-          >
-            toggle-tests
           </Button>
         </View>
 
@@ -431,27 +357,15 @@ function Batch3ATestRoot() {
             />
           </If>
 
-          <If when={tab() === "tests"}>
-            <TestsPage
-              repositoryId={REPO_ID}
-              origin={null}
-              refreshTick={0}
-              initialRead={testsUnavailable() ? SAMPLE_TESTS_UNAVAILABLE : SAMPLE_TESTS_OK}
-            />
-          </If>
-
-          <If when={tab() === "system"}>
-            <SystemPage
-              devActivity={SAMPLE_DEV_ACTIVITY}
-              origin={null}
-              version="0.38.4"
-              refreshTick={0}
-              initialNotifyStatus={SAMPLE_NOTIFY}
-              initialRuntimeOverlay={SAMPLE_RUNTIME}
-              initialReportingHosts={[
-                { host: "claude", state: "configured", preset: "follow" },
-              ]}
-            />
+          <If when={tab() === "runtime"}>
+            <View class="flex-row justify-end p-3">
+              <RuntimeBadges
+                origin={null}
+                refreshTick={0}
+                initialOverlay={SAMPLE_RUNTIME}
+                now={Date.parse("2026-12-04T10:05:00.000Z")}
+              />
+            </View>
           </If>
         </View>
       </View>
