@@ -373,13 +373,20 @@ describe('publication merge execution', () => {
   }, 120_000);
 
   test('a refused --head value never reaches the lifecycle index', () => {
-    // A 64-hex value has the shape of a hex secret; the selection validator refuses it before any provider call.
-    const typed = 'b'.repeat(64);
+    // A 65-hex value has the shape of a hex secret (while 64-hex is a valid SHA-256 OID); the selection validator refuses it before any provider call.
+    const typed = 'b'.repeat(65);
     const run = mergeCli(passingScenario(), typed);
     expect(run.document).toMatchObject({ ok: false, exit_code: 4, error: 'invalid_selection' });
     const index = readFileSync(run.index, 'utf8');
     expect(JSON.parse(index)).toMatchObject({ kind: 'cli.friction', error_code: 'invalid_selection' });
     expect(index).not.toContain(typed);
+    expect(run.calls).toEqual([]);
+
+    for (const invalid of ['0'.repeat(40), '0'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) {
+      const rejected = mergeInProcess(passingScenario(), { head: invalid });
+      expect(rejected.result.document).toMatchObject({ ok: false, exit_code: 4, error: 'invalid_selection' });
+      expect(rejected.calls).toEqual([]);
+    }
   }, 120_000);
 
   test('a merge request that never completes exits 5 and is not retried', () => {
@@ -673,5 +680,139 @@ describe('publication merge checks the policy in the merge result of a head behi
     expect(result.document).toMatchObject({ ok: false, exit_code: 4, error: 'publication_policy_changed_in_pr' });
     expect(failureOf(result).message).toContain(message);
     expect(mutations).toHaveLength(0);
+  });
+});
+
+describe('publication merge supports 64-char SHA-256 repositories (#4235)', () => {
+  const HEAD64 = '060a79a22dd272e7b7e56dc80e1be265deb92bb1a1a01cc87b92a9d98eed000e';
+  const BASE64 = '6da5297792cd1669d2b492771fce9eaa65f7738d50bac5431642fdaa668e3147';
+  const TIP64 = '9e8d7c6b5a4938271605f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09';
+  const MERGE64 = '1234567890abcdef'.repeat(4);
+
+  function sha256FakeGh(scenario: Partial<PublicationMergeScenario> = {}) {
+    return passingScenario({
+      head: HEAD64,
+      base: BASE64,
+      liveTip: TIP64,
+      mergeCommit: MERGE64,
+      parents: [BASE64],
+      policyAt: {
+        [TIP64]: POLICY_ON,
+        [BASE64]: POLICY_ON,
+        [HEAD64]: POLICY_ON,
+      },
+      ...scenario,
+    });
+  }
+
+  test('executes full fake transport flow with 64-char live tip, policy checks, merge response, and post-merge readback', () => {
+    const { result, mutations } = mergeInProcess(sha256FakeGh({}), { head: HEAD64, base: BASE64 });
+    expect(result).toEqual({
+      exit_code: 0,
+      document: {
+        protocol: 1,
+        kind: 'repo-harness-publication-merge',
+        repository: REPOSITORY,
+        provider_repository_id: REPOSITORY_ID,
+        pr: PR,
+        head_sha: HEAD64,
+        base_ref: 'main',
+        base_sha: BASE64,
+        merge_commit_sha: MERGE64,
+        parent_sha: BASE64,
+        policy_ref: TIP64,
+        revert: `git revert ${MERGE64}`,
+      },
+    });
+    expect(mutations).toHaveLength(1);
+  });
+
+  test('handles error response followed by 64-char merged readback and rejects all-zero 64-char provider SHAs', () => {
+    const recovered = mergeInProcess(sha256FakeGh({ merge: 'internal_error', readback: 'merged' }), {
+      head: HEAD64, base: BASE64, readbackWait: () => {},
+    });
+    expect(recovered.result.exit_code).toBe(0);
+    expect(recovered.result.document).toMatchObject({
+      merge_commit_sha: MERGE64,
+      parent_sha: BASE64,
+      policy_ref: TIP64,
+    });
+    expect(recovered.result.exit_code === 0 && recovered.result.document.provider_errors).toContain('Internal Server Error');
+
+    const zeroTip = mergeInProcess(sha256FakeGh({ liveTip: '0'.repeat(64) }), { head: HEAD64, base: BASE64 });
+    expect(failureOf(zeroTip.result)).toMatchObject({ exit_code: 4, error: 'provider_data_incomplete' });
+    expect(zeroTip.mutations).toHaveLength(0);
+
+    const zeroMerge = mergeInProcess(sha256FakeGh({ mergeCommit: '0'.repeat(64) }), { head: HEAD64, base: BASE64 });
+    expect(failureOf(zeroMerge.result)).toMatchObject({ exit_code: 5, error: 'merge_outcome_unknown' });
+    expect(zeroMerge.mutations).toHaveLength(1);
+  });
+
+  test('checks merged policy tree and squash content proof on real SHA-256 git repositories', () => {
+    const work = join(scratch, 'sha256-behind-work');
+    const remote = join(scratch, 'sha256-behind-remote.git');
+    mkdirSync(join(work, '.ai/harness'), { recursive: true });
+    git(work, 'init', '--object-format=sha256', '-q', '-b', 'main');
+    const commit = (file: string, text: string) => {
+      writeFileSync(join(work, file), text);
+      git(work, 'add', file);
+      git(work, 'commit', '-q', '-m', file);
+      return git(work, 'rev-parse', 'HEAD');
+    };
+    const POLICY_TIP = policy({ merge_gate: { enabled: true }, publication: { acceptance_merge: 'on', required_check_coverage: {} } });
+    commit('a.txt', 'a\n');
+    const base = commit('.ai/harness/policy.json', POLICY_ON);
+    expect(base).toHaveLength(64);
+    const tip = commit('.ai/harness/policy.json', POLICY_TIP);
+    git(work, 'reset', '-q', '--hard', base);
+    const head = commit('a.txt', 'changed\n');
+    const merge = git(work, 'commit-tree', git(work, 'merge-tree', '--write-tree', tip, head), '-p', tip, '-m', 'squash');
+    const wrongMerge = git(work, 'commit-tree', `${tip}^{tree}`, '-p', tip, '-m', 'wrong');
+    for (const [name, sha] of [['tip', tip], ['head', head], ['merge', merge], ['wrong', wrongMerge]]) git(work, 'branch', name!, sha!);
+    git(scratch, 'clone', '-q', '--bare', work, remote);
+
+    // 1. Head behind main: mergedPolicyFile runs `git merge-tree` + `ls-tree` (64-char tree/blob) + `cat-file`.
+    git(remote, 'update-ref', 'refs/heads/main', tip);
+    git(remote, 'update-ref', `refs/pull/${PR}/head`, head);
+    const behindCheckout = join(scratch, 'sha256-behind-checkout');
+    mkdirSync(behindCheckout);
+    git(behindCheckout, 'init', '--object-format=sha256', '-q');
+    git(behindCheckout, 'remote', 'add', 'origin', remote);
+
+    const behindRun = mergeInProcessAt(behindCheckout, passingScenario({
+      head, base, liveTip: tip, headBehindTip: true, mergeCommit: merge, parents: [base], policyAt: { [tip]: POLICY_TIP },
+    }), { readbackWait: () => {}, readbackNow: () => 0, head, base });
+    expect(behindRun.result).toMatchObject({
+      exit_code: 0,
+      document: { head_sha: head, base_sha: base, merge_commit_sha: merge, parent_sha: base, policy_ref: tip, revert: `git revert ${merge}` },
+    });
+    expect(behindRun.mutations).toHaveLength(1);
+
+    // 2. Moved main squash proof: `proveSquashContent` proves 64-char merge tree on `tip` and rejects `wrongMerge`.
+    git(remote, 'update-ref', 'refs/heads/main', merge);
+    const movedCheckout = join(scratch, 'sha256-moved-checkout');
+    mkdirSync(movedCheckout);
+    git(movedCheckout, 'init', '--object-format=sha256', '-q');
+    git(movedCheckout, 'remote', 'add', 'origin', remote);
+    const movedRun = mergeInProcessAt(movedCheckout, passingScenario({
+      protection: { strict: false, enforce_admins: true },
+      head, base, mergeCommit: merge, squashParent: tip, parents: [tip], policyAt: { [tip]: POLICY_TIP },
+    }), { readbackWait: () => {}, readbackNow: () => 0, head, base });
+    expect(movedRun.result).toMatchObject({
+      exit_code: 0,
+      document: { merge_commit_sha: merge, base_sha: base, parent_sha: tip, revert: `git revert ${merge}` },
+    });
+
+    git(remote, 'update-ref', 'refs/heads/main', wrongMerge);
+    const wrongCheckout = join(scratch, 'sha256-wrong-checkout');
+    mkdirSync(wrongCheckout);
+    git(wrongCheckout, 'init', '--object-format=sha256', '-q');
+    git(wrongCheckout, 'remote', 'add', 'origin', remote);
+    const wrongRun = mergeInProcessAt(wrongCheckout, passingScenario({
+      protection: { strict: false, enforce_admins: true },
+      head, base, mergeCommit: wrongMerge, squashParent: tip, parents: [tip], policyAt: { [tip]: POLICY_TIP },
+    }), { readbackWait: () => {}, readbackNow: () => 0, head, base });
+    expect(wrongRun.result.document).toMatchObject({ ok: false, exit_code: 5, error: 'merge_outcome_unknown' });
+    expect(failureOf(wrongRun.result).message).toContain('a merge of');
   });
 });

@@ -41,6 +41,7 @@ import {
   type GeneratedArtifactsMixedRuleV1,
   type GeneratedArtifactsPolicyV1,
 } from '../../core/publication/generated-artifacts';
+import { validSha } from '../../core/publication/merge-readiness';
 import { errorMessage } from '../../core/evidence/error-message';
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -123,10 +124,6 @@ function excerpt(value: string, limit = MESSAGE_LIMIT): string {
 
 function pathList(paths: readonly string[]): string {
   return paths.map((path) => `"${path}"`).join(', ');
-}
-
-function validSha(value: string): boolean {
-  return /^[0-9a-f]{40}$/u.test(value) && value !== '0'.repeat(40);
 }
 
 interface GitResult {

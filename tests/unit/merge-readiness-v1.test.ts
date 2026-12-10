@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   notStackMemberDetail,
   projectPullRequestMergeReadiness,
+  validSha,
   type MergeReadinessStackDetailV1,
   type ProviderMergeReadinessFactsV1,
   type PullRequestMergeReadinessInput,
@@ -1045,5 +1046,83 @@ describe('selectSupersedingRequiredChecks', () => {
       'other-app',
       'bad-created-at',
     ]);
+  });
+});
+
+describe('validSha and SHA-256 OID readiness/evidence (#4235)', () => {
+  const HEAD64 = '060a79a22dd272e7b7e56dc80e1be265deb92bb1a1a01cc87b92a9d98eed000e';
+  const BASE64 = '6da5297792cd1669d2b492771fce9eaa65f7738d50bac5431642fdaa668e3147';
+  const BEFORE64 = 'c'.repeat(64);
+
+  test('validSha accepts 40-char and 64-char lowercase hex and rejects zero OIDs, wrong lengths, and uppercase', () => {
+    for (const oid of [HEAD, BASE, '0123456789abcdef'.repeat(2) + '01234567', HEAD64, BASE64, 'f'.repeat(64)]) {
+      expect(validSha(oid)).toBe(true);
+    }
+    for (const invalid of [
+      '0'.repeat(40),
+      '0'.repeat(64),
+      'A'.repeat(40),
+      'A'.repeat(64),
+      `${HEAD.slice(0, 39)}A`,
+      `${HEAD64.slice(0, 63)}F`,
+      '',
+      'a'.repeat(39),
+      'a'.repeat(41),
+      'a'.repeat(63),
+      'a'.repeat(65),
+      'g'.repeat(40),
+      'g'.repeat(64),
+      null,
+      undefined,
+      123,
+      {},
+    ]) {
+      expect(validSha(invalid)).toBe(false);
+    }
+  });
+
+  test('readiness, rollback boundary, coverage, and failure evidence support 64-char OIDs and reject all-zero 64-char OIDs', () => {
+    const base = readyInput();
+    const coveragePolicy = { protected_paths: ['api-surface/**'], required_checks: ['Required / CI'] };
+    const failureEvidence = assessRequiredCheckFailure(requiredCheckObservation([
+      requiredCheckAttempt({ attempt: 1, failed_tests: ['suite > case'] }),
+    ], { head_sha: HEAD64, base_sha: BASE64, workflow: { path: '.github/workflows/ci.yml', id: 99, revision: HEAD64 } }));
+    expect(validateRequiredCheckFailureEvidence(failureEvidence)).toEqual(failureEvidence);
+
+    const verdict = projectPullRequestMergeReadiness({
+      ...base,
+      expected_head_sha: HEAD64,
+      expected_base_sha: BASE64,
+      provider: {
+        ...base.provider!,
+        head_sha: HEAD64,
+        base_sha: BASE64,
+        rollback_boundary: { status: 'ready', pr_number: 17, before_sha: BEFORE64, after_sha: BASE64 },
+        check_failures: [failureEvidence],
+        required_check_coverage: {
+          status: 'active',
+          policy: coveragePolicy,
+          changed_paths: ['api-surface/entries.json'],
+          observed_checks: [{ name: 'Required / CI', bucket: 'pass' }],
+        },
+        generated_artifacts: {
+          status: 'active',
+          policy: { paths: ['gen.txt'], command: 'sh regen.sh', timeout_ms: 1_000, mixed: [] },
+          check: {
+            head_sha: HEAD64, base_sha: BASE64, merge_tree_sha: 'd'.repeat(64),
+            generated_paths: ['gen.txt'], conflicted_paths: [], resolved_paths: [], regenerated_paths: [], failure: null,
+          },
+        },
+      },
+    });
+    expect(verdict.ready).toBe(true);
+    expect(verdict.blockers).toEqual([]);
+    expect(validateRequiredCheckCoverageEvidenceOrNull(verdict.required_check_coverage)).toEqual(verdict.required_check_coverage);
+
+    const zeroExpected = projectPullRequestMergeReadiness({ ...base, expected_head_sha: '0'.repeat(64), expected_base_sha: '0'.repeat(64) });
+    expect(zeroExpected.ready).toBe(false);
+    expect(zeroExpected.blockers.map(blocker => blocker.code)).toContain('provider_data_incomplete');
+    expect(() => validateRequiredCheckCoverageEvidenceOrNull({ ...verdict.required_check_coverage!, head_sha: '0'.repeat(64) })).toThrow('RequiredCheckCoverageEvidence.head_sha');
+    expect(() => validateRequiredCheckFailureEvidence({ ...failureEvidence, head_sha: '0'.repeat(64) })).toThrow('RequiredCheckFailureEvidence.head_sha');
   });
 });

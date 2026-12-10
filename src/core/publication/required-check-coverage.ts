@@ -15,6 +15,7 @@
  */
 import { isRecord } from '../evidence/is-record';
 import { exactKeys, fail, oneOf, repoRelativePath, requiredString } from '../evidence/record-validators';
+import { validSha } from './merge-readiness-stack';
 
 export const REQUIRED_CHECK_COVERAGE_PROTOCOL = 1 as const;
 export const REQUIRED_CHECK_COVERAGE_KIND = 'repo-harness-required-check-coverage' as const;
@@ -68,8 +69,6 @@ export interface RequiredCheckCoverageFailureV1 {
   /** Names the protected path, the check and the executable fix. */
   readonly message: string;
 }
-
-const SHA40 = /^[0-9a-f]{40}$/u;
 
 function uniqueStrings(value: unknown, label: string): string[] {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
@@ -267,11 +266,13 @@ export function validateRequiredCheckCoverageEvidence(value: unknown): RequiredC
   if (checks.some((check) => check.requirement !== expected)) {
     fail('RequiredCheckCoverageEvidence requirement does not match the protected paths and the waiver');
   }
+  if (!validSha(value.head_sha)) fail('RequiredCheckCoverageEvidence.head_sha is invalid');
+  if (!validSha(value.base_sha)) fail('RequiredCheckCoverageEvidence.base_sha is invalid');
   return Object.freeze({
     protocol: REQUIRED_CHECK_COVERAGE_PROTOCOL,
     kind: REQUIRED_CHECK_COVERAGE_KIND,
-    head_sha: requiredString(value.head_sha, 'RequiredCheckCoverageEvidence.head_sha', SHA40),
-    base_sha: requiredString(value.base_sha, 'RequiredCheckCoverageEvidence.base_sha', SHA40),
+    head_sha: value.head_sha,
+    base_sha: value.base_sha,
     protected_paths: Object.freeze(protectedPaths),
     checks: Object.freeze(checks),
     waiver,

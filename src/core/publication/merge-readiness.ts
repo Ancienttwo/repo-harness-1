@@ -20,6 +20,8 @@ import {
   validSha,
 } from './merge-readiness-stack';
 
+export { validSha };
+
 export type MergeReadinessAttentionOwner = 'agent' | 'user' | 'external';
 export type MergeReadinessVerdictAttentionOwner = MergeReadinessAttentionOwner | 'none';
 

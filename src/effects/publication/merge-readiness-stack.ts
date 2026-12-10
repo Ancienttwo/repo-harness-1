@@ -1,11 +1,11 @@
-import type {
-  MergeReadinessStackDetailV1,
-  MergeReadinessStackEntryV1,
-} from '../../core/publication/merge-readiness';
 import {
   validSha,
-  type ProviderIdentityData,
-  type ProviderReader,
+  type MergeReadinessStackDetailV1,
+  type MergeReadinessStackEntryV1,
+} from '../../core/publication/merge-readiness';
+import type {
+  ProviderIdentityData,
+  ProviderReader,
 } from './merge-readiness-transport';
 
 const STACK_DEPTH_LIMIT = 20;

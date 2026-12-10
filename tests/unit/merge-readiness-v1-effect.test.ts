@@ -222,6 +222,55 @@ describe('explicit PR readiness effects', () => {
     expect(withMergeable('BOGUS').blockers).toEqual([{ code: 'provider_data_incomplete', attention_owner: 'external',
       detail: 'provider PR mergeable is invalid' }]);
   });
+
+  test('accepts 64-char SHA-256 OIDs end-to-end and fails closed on all-zero or malformed 64-char OIDs', () => {
+    const head64 = '060a79a22dd272e7b7e56dc80e1be265deb92bb1a1a01cc87b92a9d98eed000e';
+    const base64 = '6da5297792cd1669d2b492771fce9eaa65f7738d50bac5431642fdaa668e3147';
+    const baseGh = passingGh();
+    const sha256Gh: NonNullable<PublicationReadinessInput['gh_runner']> = (args) => {
+      const path = args[1] ?? '';
+      if (isPrRead(args)) {
+        const pr = JSON.parse(baseGh(args).stdout);
+        return json({ ...pr, head: { ...pr.head, sha: head64 }, base: { ...pr.base, sha: base64 } });
+      }
+      if (isCheckRead(args)) return json(restCheckPages([{ name: REQUIRED_CI, bucket: 'pass', link: REQUIRED_CI_LINK }], head64));
+      if (args[0] === 'api' && path === 'graphql') {
+        const graph = reviewGraph(base64);
+        graph.data.node.pullRequest.headRefOid = head64;
+        return json(graph);
+      }
+      if (args[0] === 'api' && path === 'repos/example/repo-harness/actions/runs/123') {
+        return json({ path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: head64,
+          status: 'completed', conclusion: 'success',
+          pull_requests: [{ number: receipt.pr_number, head: { sha: head64 }, base: { sha: base64 } }] });
+      }
+      if (args[0] === 'api' && path === `repos/example/repo-harness/contents/.ai/harness/policy.json?ref=${base64}`) {
+        return { status: 1, stdout: JSON.stringify({ status: '404', message: 'Not Found' }) };
+      }
+      return baseGh(args);
+    };
+    const verdict = collectPullRequestMergeReadiness({
+      ...input, expected_head_sha: head64, expected_base_sha: base64, gh_runner: sha256Gh,
+    });
+    expect(verdict.ready).toBe(true);
+    expect(verdict.blockers).toEqual([]);
+
+    for (const bad of ['0'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) {
+      let called = false;
+      let thrown: unknown;
+      try {
+        collectPullRequestMergeReadiness({
+          ...input, expected_head_sha: bad, expected_base_sha: base64,
+          gh_runner: () => { called = true; throw new Error('unexpected provider call'); },
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(MergeReadinessError);
+      expect((thrown as MergeReadinessError).code).toBe('provider_data_incomplete');
+      expect(called).toBe(false);
+    }
+  });
 });
 
 describe('stacked pull request readiness reads', () => {

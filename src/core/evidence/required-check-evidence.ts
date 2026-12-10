@@ -197,8 +197,10 @@ export interface RequiredCheckObservationV1 {
   readonly declared_cause: RequiredCheckDeclaredCauseV1 | null;
 }
 
-const SHA40 = /^[0-9a-f]{40}$/u;
 const GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const ZERO_OID = /^0+$/u;
+const validGitOid = (value: unknown): value is string =>
+  typeof value === 'string' && GIT_OID.test(value) && !ZERO_OID.test(value);
 const ACTIONS_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/\d+\/job\/\d+$/u;
 
 const ASSERTION_PATTERN = /(assertion(?:error)?|expected\b.*\b(?:to|deeply) equal|deeply equal|expected\b.*\breceived\b|toBe\(|toEqual\(|\bmismatch)/iu;
@@ -268,10 +270,11 @@ function associationValue(value: unknown, label: string): RequiredCheckAssociati
 function workflow(value: unknown, label: string): RequiredCheckWorkflowV1 {
   if (!isRecord(value)) fail(`${label} is invalid`);
   exactKeys(value, label, ['path', 'id', 'revision']);
+  if (!validGitOid(value.revision)) fail(`${label}.revision is invalid`);
   return Object.freeze({
     path: requiredString(value.path, `${label}.path`),
     id: value.id === null ? null : positiveInteger(value.id, `${label}.id`),
-    revision: requiredString(value.revision, `${label}.revision`, SHA40),
+    revision: value.revision,
   });
 }
 
@@ -391,14 +394,18 @@ export function validateRequiredCheckFailureEvidence(value: unknown): RequiredCh
   if (retry.latest.attempt !== retry.attempts) {
     fail('RequiredCheckFailureEvidence.retry.latest must link the last attempt');
   }
+  if (!validGitOid(value.head_sha)) fail('RequiredCheckFailureEvidence.head_sha is invalid');
+  if (!validGitOid(value.base_sha)) fail('RequiredCheckFailureEvidence.base_sha is invalid');
+  if (value.merge_tree_sha !== null && !validGitOid(value.merge_tree_sha)) {
+    fail('RequiredCheckFailureEvidence.merge_tree_sha is invalid');
+  }
   return Object.freeze({
     protocol: REQUIRED_CHECK_FAILURE_PROTOCOL,
     kind: REQUIRED_CHECK_FAILURE_KIND,
     check_name: requiredString(value.check_name, 'RequiredCheckFailureEvidence.check_name'),
-    head_sha: requiredString(value.head_sha, 'RequiredCheckFailureEvidence.head_sha', SHA40),
-    base_sha: requiredString(value.base_sha, 'RequiredCheckFailureEvidence.base_sha', SHA40),
-    merge_tree_sha: value.merge_tree_sha === null ? null
-      : requiredString(value.merge_tree_sha, 'RequiredCheckFailureEvidence.merge_tree_sha', GIT_OID),
+    head_sha: value.head_sha,
+    base_sha: value.base_sha,
+    merge_tree_sha: value.merge_tree_sha,
     workflow: workflow(value.workflow, 'RequiredCheckFailureEvidence.workflow'),
     association,
     summary,
@@ -568,8 +575,8 @@ function childFailures(
  */
 export function assessRequiredCheckFailure(input: RequiredCheckObservationV1): RequiredCheckFailureEvidenceV1 {
   if (!input.check_name.trim()) fail('RequiredCheckObservation.check_name is required');
-  if (!SHA40.test(input.head_sha)) fail('RequiredCheckObservation.head_sha is invalid');
-  if (!SHA40.test(input.base_sha)) fail('RequiredCheckObservation.base_sha is invalid');
+  if (!validGitOid(input.head_sha)) fail('RequiredCheckObservation.head_sha is invalid');
+  if (!validGitOid(input.base_sha)) fail('RequiredCheckObservation.base_sha is invalid');
   if (input.attempts.length === 0) fail('RequiredCheckObservation.attempts is empty');
   for (const [index, attempt] of input.attempts.entries()) {
     if (attempt.attempt !== index + 1) fail('RequiredCheckObservation attempts must be ordered from 1');

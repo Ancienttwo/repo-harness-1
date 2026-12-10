@@ -1,12 +1,13 @@
 import type { RequiredCheckFailureEvidenceV1 } from '../../core/evidence/required-check-evidence';
 import type { GeneratedArtifactsFactsV1 } from '../../core/publication/generated-artifacts';
-import type {
-  ProviderMergeReadinessFactsV1,
-  RequiredCheckCoverageFactsV1,
+import {
+  validSha,
+  type ProviderMergeReadinessFactsV1,
+  type RequiredCheckCoverageFactsV1,
 } from '../../core/publication/merge-readiness';
 import type { ProviderCheck } from './merge-readiness-checks';
 import { isRecord } from '../../core/evidence/is-record';
-import { validSha, type ProviderIdentityData, type ProviderReader } from './merge-readiness-transport';
+import type { ProviderIdentityData, ProviderReader } from './merge-readiness-transport';
 
 export function identityBytes(identity: ProviderIdentityData): string {
   const { body: _body, ...fences } = identity;

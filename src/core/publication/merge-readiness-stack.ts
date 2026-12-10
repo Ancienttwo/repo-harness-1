@@ -36,8 +36,11 @@ export const STACK_FAILURE_BLOCKERS: Partial<Record<ObservedStackStatus, StackFa
   foreign_pr: 'stack_foreign_pr',
 };
 
+const GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const ZERO_OID = /^0+$/u;
+
 export function validSha(value: unknown): value is string {
-  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value) && value !== '0'.repeat(40);
+  return typeof value === 'string' && GIT_OID.test(value) && !ZERO_OID.test(value);
 }
 
 function stackEntry(value: unknown): ObservedStackEntry | null {

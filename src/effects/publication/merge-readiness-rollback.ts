@@ -1,11 +1,11 @@
 import {
   rollbackParent,
+  validSha,
   type ProviderMergeReadinessFactsV1,
 } from '../../core/publication/merge-readiness';
-import {
-  validSha,
-  type ProviderIdentityData,
-  type ProviderReader,
+import type {
+  ProviderIdentityData,
+  ProviderReader,
 } from './merge-readiness-transport';
 
 /** Read protocol for the rollback boundary; reads only the current commit boundary. */

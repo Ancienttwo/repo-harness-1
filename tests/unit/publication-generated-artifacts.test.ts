@@ -225,6 +225,44 @@ describe('network-denied sandbox plan', () => {
     expect(check.failure?.code).toBe('generated_artifacts_unavailable');
     expect(check.failure?.message).toContain('network-denied sandbox');
   });
+
+  test('rejects all-zero and malformed 64-char OIDs while accepting valid 64-char SHA-256 OIDs into git verification', () => {
+    const root = tmpWorkspace('generated-artifacts-sha256-oid');
+    roots.push(root);
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    expect(run('git', ['init', '--object-format=sha256', '-q', '-b', 'main'], repo).status).toBe(0);
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'user.email', 'test@example.invalid');
+    writeFileSync(join(repo, 'a.txt'), 'a\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'init');
+    const valid64 = git(repo, 'rev-parse', 'HEAD');
+    expect(valid64).toHaveLength(64);
+    const missing64 = 'f'.repeat(64);
+
+    for (const invalid of ['0'.repeat(40), '0'.repeat(64), 'A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65)]) {
+      const check = observeGeneratedArtifacts({
+        repo_root: repo,
+        base_sha: invalid,
+        head_sha: valid64,
+        policy: policy(),
+        platform: 'linux',
+      });
+      expect(check.failure?.code).toBe('generated_artifacts_unavailable');
+      expect(check.failure?.message).toContain('is not a commit SHA');
+    }
+
+    const acceptedShape = observeGeneratedArtifacts({
+      repo_root: repo,
+      base_sha: missing64,
+      head_sha: valid64,
+      policy: policy(),
+      platform: 'linux',
+    });
+    expect(acceptedShape.failure?.code).toBe('generated_artifacts_unavailable');
+    expect(acceptedShape.failure?.message).toContain(`the merge tree needs commit ${missing64}`);
+  });
 });
 
 describe('generated-artifact regeneration on the merge tree', () => {

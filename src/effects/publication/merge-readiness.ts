@@ -3,6 +3,7 @@ import type { RequiredCheckTestExecutionV1 } from '../../core/evidence/test-exec
 import {
   projectPullRequestMergeReadiness,
   unobservedStackDetail,
+  validSha,
   type MergeReadinessObservation,
   type MergeReadinessStackDetailV1,
   type PullRequestReadinessV2,
@@ -28,7 +29,6 @@ import { observeRollbackBoundary } from './merge-readiness-rollback';
 import { observeStack } from './merge-readiness-stack';
 import {
   createProviderReader,
-  validSha,
   type ProviderReader,
 } from './merge-readiness-transport';
 
