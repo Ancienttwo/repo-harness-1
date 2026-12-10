@@ -188,6 +188,14 @@ describe("workspace location round-trip and validation", () => {
     const ids: readonly string[] = WORKSPACES.map((entry) => entry.id);
     for (const removed of ["cli", "tools", "rules"]) expect(ids).not.toContain(removed);
   });
+
+  test("falls back to DEFAULT_LOCATION for the removed System and Tests workspaces", () => {
+    for (const fragment of ["#system", "#system/notify", "#tests", `#tests/${REPO_ID}`, "system", "tests"]) {
+      expect(parseWorkspaceLocation(fragment)).toEqual(DEFAULT_LOCATION);
+    }
+    const ids: readonly string[] = WORKSPACES.map((entry) => entry.id);
+    for (const removed of ["system", "tests"]) expect(ids).not.toContain(removed);
+  });
 });
 
 describe("desktop attention and diagnostics", () => {
@@ -294,6 +302,9 @@ describe("NSH desktop shell rendering", () => {
   test("renders shell, navigates across workspaces, and switches locale/theme", async () => {
     const app = await open("./test-entries/ReadyShell.tsx");
     expect(app.shows("id:console-shell")).toBe(true);
+    expect(app.shows("id:header-runtime")).toBe(true);
+    expect(app.shows("id:nav-item-system")).toBe(false);
+    expect(app.shows("id:nav-item-tests")).toBe(false);
     expect(app.texts()).toContain("Board");
     expect(app.texts()).toContain("Office");
 
@@ -389,25 +400,27 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts().join(" ")).toContain("Investigation complete safe delete");
   });
 
-  test("RepositoriesPage, TestsPage reactive switching, and SystemPage render cleanly", async () => {
+  test("RepositoriesPage renders cleanly", async () => {
     const app = await open("./test-entries/Batch3AEntry.tsx");
 
     await app.press("id:switch-repositories");
     expect(app.shows("id:repositories-page")).toBe(true);
     expect(app.texts()).toContain("repo-harness");
     expect(app.texts()).toContain("aimpact-inc/repo-harness");
+  });
 
-    await app.press("id:switch-tests");
-    expect(app.shows("id:tests-page")).toBe(true);
-    expect(app.texts()).toContain("tests/unit/operator.test.ts");
+  test("RuntimeBadges opens the runtime observation with the hc repair commands", async () => {
+    const app = await open("./test-entries/Batch3AEntry.tsx");
 
-    await app.press("id:toggle-tests-state");
-    expect(app.texts()).toContain("No completed daily CI run");
+    await app.press("id:switch-runtime");
+    expect(app.shows("id:header-runtime")).toBe(true);
+    expect(app.texts()).toContain(translate("en", "runtimeObservation.label"));
 
-    await app.press("id:switch-system");
-    expect(app.shows("id:system-page")).toBe(true);
-    expect(app.texts()).toContain("0.38.4");
-    expect(app.texts()).toContain("Notify relay");
+    await app.press("id:header-runtime");
+    expect(app.texts()).toContain(translate("en", "runtimeObservation.unavailable"));
+    expect(app.texts()).toContain(translate("en", "runtimeObservation.unclaimed", { count: 2 }));
+    expect(app.texts()).toContain("hc update --version 0.9.1");
+    expect(app.texts()).toContain("hc server restart");
   });
 });
 
@@ -593,6 +606,7 @@ describe("Batch 3B workspaces headless UI", () => {
 
     await app.press("id:toggle-setup-state");
     expect(app.texts()).toContain("Skill projection link drift");
+    expect(app.texts()).toContain(translate("en", "language.report.title"));
     expect(app.shows("id:seats-section")).toBe(true);
     expect(app.shows("id:quota-refresh-btn")).toBe(true);
   });

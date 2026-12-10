@@ -25,10 +25,6 @@ export const en = {
   'source.kind.git': 'Git',
   'source.kind.github': 'GitHub',
   'source.kind.runtime': 'Agents',
-  'source.status.ok': 'ok',
-  'source.status.stale': 'stale',
-  'source.status.unavailable': 'unavailable',
-  'source.status.not_configured': 'off',
 } as const;
 
 export const zh: Readonly<Record<keyof typeof en, string>> = {
@@ -58,8 +54,4 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   'source.kind.git': 'Git',
   'source.kind.github': 'GitHub',
   'source.kind.runtime': 'Agent',
-  'source.status.ok': '正常',
-  'source.status.stale': '过期',
-  'source.status.unavailable': '不可用',
-  'source.status.not_configured': '未开启',
 };

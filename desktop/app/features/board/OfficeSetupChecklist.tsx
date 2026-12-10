@@ -11,7 +11,7 @@ import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import { t, type OperatorMessageKey } from "../../i18n";
 import { CommandLine } from "../../components/CommandLine";
 import { Card, CardDescription, CardHeader, CardTitle, Separator, StatusIcon, type StatusTone } from "../../ui";
-import { hcRepairCommands, HC_RESTART_COMMAND } from "../system/RuntimeBadges";
+import { hcRepairCommands, HC_RESTART_COMMAND } from "../../api/hc-repair";
 import type { OfficeCard, OfficeRepositoryView } from "./office-model";
 import { ARGV } from "./SeatsPage";
 import type { BoardParentsRead, BoardSeatsRead } from "./board-api";

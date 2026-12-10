@@ -10,22 +10,19 @@ import { HomePage } from "../features/home/HomePage";
 import { RepositoriesPage } from "../features/repositories/RepositoriesPage";
 import { AgentsPage, HooksPage, SkillsPage } from "../features/setup/SetupPages";
 import { fetchSetupSnapshot } from "../features/setup/setup-api";
-import { SystemPage } from "../features/system/SystemPage";
-import { TestsPage } from "../features/tests/TestsPage";
 import { WorktreesPage } from "../features/worktrees/WorktreesPage";
 import { fetchWorktrees } from "../features/worktrees/worktrees-api";
 
 export interface WorkspaceHostProps {
   readonly store: OperatorStore;
   readonly origin: string | null;
-  readonly version: string | null;
   readonly onChooseEditor: () => void;
   readonly onRefresh: () => void;
 }
 
 /**
  * Primary workspace router inside the native NSH shell.
- * Routes all 13 operator workspaces to native NSH components.
+ * Routes all 11 operator workspaces to native NSH components.
  */
 export function WorkspaceHost(props: WorkspaceHostProps) {
   const loc = props.store.location;
@@ -175,23 +172,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
       <If when={workspace() === "bots"}>
         <BotsPage
           origin={props.origin}
-          refreshTick={props.store.refreshTick()}
-        />
-      </If>
-
-      <If when={workspace() === "tests"}>
-        <TestsPage
-          repositoryId={props.store.selectedRepoId()}
-          origin={props.origin}
-          refreshTick={props.store.refreshTick()}
-        />
-      </If>
-
-      <If when={workspace() === "system"}>
-        <SystemPage
-          devActivity={props.store.devActivity()}
-          origin={props.origin}
-          version={props.version}
           refreshTick={props.store.refreshTick()}
         />
       </If>

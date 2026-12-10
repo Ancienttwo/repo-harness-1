@@ -38,7 +38,7 @@ import {
 import { CommandLine } from "../../components/CommandLine";
 import { ExternalLink } from "../../components/ExternalLink";
 import { StatusMark, type StatusTone } from "../../components/StatusMark";
-import { hcRepairCommands } from "../system/RuntimeBadges";
+import { hcRepairCommands } from "../../api/hc-repair";
 import {
   botLabel,
   fetchBotAccess,

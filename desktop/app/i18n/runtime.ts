@@ -16,6 +16,7 @@ export const en = {
   "runtimeNative.freshness.disconnected": "Source disconnected",
   "runtimeNative.freshness.unavailable": "Source unavailable",
 
+  "runtimeObservation.label": "Runtime",
   "runtimeObservation.readOnly": "Runtime observations \u00b7 read only",
   "runtimeObservation.unavailable": "Runtime observations unavailable",
   "runtimeObservation.refreshFailed": "Runtime refresh failed \u00b7 last observation retained",
@@ -51,6 +52,7 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   "runtimeNative.freshness.disconnected": "来源已断开",
   "runtimeNative.freshness.unavailable": "来源不可用",
 
+  "runtimeObservation.label": "运行时",
   "runtimeObservation.readOnly": "运行状态观测 · 只读",
   "runtimeObservation.unavailable": "运行状态观测不可用",
   "runtimeObservation.refreshFailed": "运行状态刷新失败 · 保留上次观测",
