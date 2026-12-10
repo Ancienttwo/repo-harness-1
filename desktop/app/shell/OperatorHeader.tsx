@@ -62,7 +62,7 @@ export function OperatorHeader(props: OperatorHeaderProps) {
           onSelect={(id) => props.store.selectRepo(id)}
         />
         <Icon name="chevron-right" class="size-3.5 text-muted-foreground" />
-        <Text testID="header-workspace-title" class="text-sm font-medium text-foreground">
+        <Text testID="header-workspace-title" class="shrink-0 text-sm font-medium text-foreground">
           {t(WORKSPACE_TITLE_KEY[currentWorkspace()])}
         </Text>
       </View>

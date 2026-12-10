@@ -600,7 +600,7 @@ export function HomePage(props: HomePageProps) {
               </Card>
 
               <View testID="home-stages" class="gap-2">
-                <Text class="text-xs font-semibold text-muted-foreground uppercase">
+                <Text class="text-xs font-semibold text-muted-foreground">
                   {t("board.columns")}
                 </Text>
                 <View class="flex-row flex-wrap gap-2.5">
