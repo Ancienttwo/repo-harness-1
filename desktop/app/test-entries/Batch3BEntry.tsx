@@ -6,7 +6,6 @@ import type { DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import type { AntigravityAcpStatusV1 } from "@rh/core/operator/antigravity-acp";
 import type { BotAccessSnapshotV1 } from "@rh/core/operator/bot-access";
-import type { SlackReviewsSnapshotV1 } from "@rh/core/operator/slack-review";
 import type { SetupSnapshotV2 } from "@rh/core/setup/types";
 import type { AgentsSettingsV1 } from "@rh/core/board/agents-settings";
 import { DEFAULT_SEATS_CONFIG, SEAT_IDS, type SeatsSettingsV1 } from "@rh/core/board/seats-settings";
@@ -363,16 +362,6 @@ const SAMPLE_BOT_ACCESS: BotAccessSnapshotV1 = {
   notify: { state: "unavailable", reason: "notify_status_pending" },
 };
 
-const SAMPLE_REVIEWS: SlackReviewsSnapshotV1 = {
-  protocol: 1,
-  kind: "operator_bot_reviews",
-  reason: null,
-  stale: false,
-  truncated: false,
-  collected_at: "2026-12-04T10:00:00.000Z",
-  threads: [],
-};
-
 const SAMPLE_PARENTS: BoardParentsV1 = {
   protocol: 5,
   kind: "repo-harness.board-parents",
@@ -603,7 +592,6 @@ function Batch3BTestRoot() {
               origin={null}
               refreshTick={0}
               initialAccess={SAMPLE_BOT_ACCESS}
-              initialReviews={SAMPLE_REVIEWS}
             />
           </If>
 

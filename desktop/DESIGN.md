@@ -186,11 +186,10 @@ Screens: `app/features/home/HomePage.tsx`, `app/features/repositories/Repositori
 |---|---|---|
 | Row and card buttons (Board, workspace shortcuts, Show more / Show less, Repositories, Details, Recheck, Install, Log in, Save, Copy) | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Recheck, Install / Repair, Log in and the two Save buttons while their request runs | `Button` `loading`: a `Spinner` before the label, the button disabled | The spinner stops turning |
-| First read of a page or a card (Home, Bots, Slack reviews, ACP) | `Spinner` with its label | The spinner stops turning |
+| First read of a page or a card (Home, Bots, ACP) | `Spinner` with its label | The spinner stops turning |
 | Repository row hover and press | `Item` with `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
 | Stale repositories disclosure | `Collapsible` height reveal; the row's chevron swaps (`chevron-right` / `chevron-down`) | No reveal; the chevron swaps |
 | Show more / Show less (waiting, continue, repository lists) | The list grows or shrinks in the same layout pass | Identical |
-| Review text (Bots) | `Button` with `expanded`; the chevron swaps; the panel appears in the same layout pass | Identical |
 | Documentation language | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
 | Permission mode and tool activity choice (ACP) | `Select` `motion.popup` fade and scale from `scale-95` | `motion-reduce:transition-none` |
 | External links (PR, issue, package) | `Button` `link`: no hover change; the underline and the `link` color mark it | Identical |
