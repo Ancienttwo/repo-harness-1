@@ -43,6 +43,7 @@ import { officeSetupRows } from "./features/board/OfficeSetupChecklist";
 import { setOptionalSeat, setSeatRuntime, workerDeepStarter } from "./features/board/seats-api";
 import { directoryTree, docsLink } from "./features/docs/docs-api";
 import { stageCounts, todayCounts } from "./features/home/HomePage";
+import { remoteLine } from "./shell/RepositorySwitcher";
 import { orderChecks, skillCell } from "./features/setup/setup-api";
 import { translate } from "./i18n";
 
@@ -479,6 +480,7 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts()).toContain("aimpact-inc/repo-harness");
     expect(app.texts()).toContain("repo-harness-page");
     expect(app.texts()).toContain(translate("en", "repositories.noRemote"));
+    expect(app.texts()).not.toContain(translate("en", "repositories.remote.notCollected"));
     expect(app.texts()).toContain(translate("en", "repo.accessMode.read_only"));
     expect(app.texts()).toContain(translate("en", "source.kind.github"));
     expect(app.texts()).toContain(translate("en", "source.kind.git"));
@@ -487,6 +489,33 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts()).toContain("repo_fedcba9876543210");
     // The popover fades out (`popupEndingClass`), so its rows stay in the tree until the transition ends.
     await app.waitFor("id:repo-option-repo_fedcba9876543210", { state: "gone" });
+  });
+
+  test("RepositorySwitcher tells a repository without a Dev Activity record from a repository with no GitHub remote", async () => {
+    const cases = [
+      { state: "loading", rows: ["repositories.remote.loading", "repositories.remote.loading"] },
+      { state: "failed", rows: ["repositories.remote.unavailable", "repositories.remote.unavailable"] },
+      { state: "partial", rows: [null, "repositories.remote.notCollected"] },
+    ] as const;
+    for (const { state, rows } of cases) {
+      const app = await open("./test-entries/Batch3AEntry.tsx");
+      await app.press("id:switch-switcher-cold");
+      await app.press(`id:switcher-cold-${state}`);
+      await app.press("id:header-repo-switcher");
+      expect(app.shows(`id:repo-option-${REPO_ID}`)).toBe(true);
+      expect(app.shows("id:repo-option-repo_fedcba9876543210")).toBe(true);
+      const texts = app.texts();
+      // The registry still lists both repositories and the access mode it records.
+      expect(texts).toContain("repo-harness-page");
+      expect(texts).toContain(translate("en", "repo.accessMode.read_only"));
+      expect(texts).not.toContain(translate("en", "repositories.noRemote"));
+      for (const key of rows) {
+        if (key !== null) expect(texts).toContain(translate("en", key));
+      }
+      expect(texts.filter((text) => text === translate("en", rows[1])).length).toBe(rows[0] === null ? 1 : 2);
+      if (state === "partial") expect(texts).toContain("aimpact-inc/repo-harness");
+      else expect(texts).not.toContain("aimpact-inc/repo-harness");
+    }
   });
 
   test("RuntimeBadges opens the runtime observation with the hc repair commands", async () => {
@@ -590,6 +619,28 @@ describe("Home pure helpers", () => {
 
   test("todayCounts is null when every GitHub source failed", () => {
     expect(todayCounts(homeSnapshot("unavailable"), TODAY_NOW)).toBeNull();
+  });
+
+  test("remoteLine states no GitHub remote only for a Dev Activity record with github null", () => {
+    const OTHER = "repo_fedcba9876543210";
+    const snapshot = homeSnapshot("ok");
+    const withoutRemote: DevActivitySnapshotV2 = {
+      ...snapshot,
+      repositories: [...snapshot.repositories, { ...snapshot.repositories[0]!, repository_id: OTHER, github: null }],
+    };
+    expect(remoteLine(null, null, REPO_ID)).toEqual({ kind: "message", key: "repositories.remote.loading" });
+    expect(remoteLine(null, "network_error: fetch failed", REPO_ID)).toEqual({
+      kind: "message",
+      key: "repositories.remote.unavailable",
+    });
+    expect(remoteLine(snapshot, null, OTHER)).toEqual({ kind: "message", key: "repositories.remote.notCollected" });
+    expect(remoteLine(withoutRemote, null, OTHER)).toEqual({ kind: "message", key: "repositories.noRemote" });
+    expect(remoteLine(snapshot, null, REPO_ID)).toEqual({ kind: "remote", github: "aimpact-inc/repo-harness" });
+    // A later failed read keeps the last snapshot, so its records still answer.
+    expect(remoteLine(withoutRemote, "network_error: fetch failed", OTHER)).toEqual({
+      kind: "message",
+      key: "repositories.noRemote",
+    });
   });
 });
 

@@ -59,6 +59,7 @@ export function OperatorHeader(props: OperatorHeaderProps) {
           repositories={props.store.repositories()}
           selectedRepoId={props.store.selectedRepoId()}
           devActivity={props.store.devActivity()}
+          devActivityError={props.store.devActivityError()}
           onSelect={(id) => props.store.selectRepo(id)}
         />
         <Icon name="chevron-right" class="size-3.5 text-muted-foreground" />
