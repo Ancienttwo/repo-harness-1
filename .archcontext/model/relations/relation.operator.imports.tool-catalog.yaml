@@ -4,5 +4,5 @@
   "kind": "depends-on",
   "source": "capability.runtime-harness.operator",
   "target": "component.contract-assets.tool-catalog",
-  "intent": "Read the tool catalog for the tools page and the workspace location."
+  "intent": "List the skill entries of the tool catalog on the Skills page."
 }

@@ -16,7 +16,6 @@ import { HomePage } from "../features/home/HomePage";
 import { RepositoriesPage } from "../features/repositories/RepositoriesPage";
 import { SystemPage } from "../features/system/SystemPage";
 import { TestsPage } from "../features/tests/TestsPage";
-import { ToolsPage } from "../features/tools/ToolsPage";
 import { CleanupPlanReview } from "../features/worktrees/CleanupPlanReview";
 import type { CleanupPlanPorts } from "../features/worktrees/worktrees-api";
 import { WorktreesPage } from "../features/worktrees/WorktreesPage";
@@ -346,8 +345,7 @@ function createPollingTestPorts(onPoll: (count: number) => void): CleanupPlanPor
 }
 
 function Batch3ATestRoot() {
-  const tab = signal<"tools" | "home" | "worktrees" | "cleanup-review" | "repositories" | "tests" | "system">("tools");
-  const selectedToolId = signal<string | null>(null);
+  const tab = signal<"home" | "worktrees" | "cleanup-review" | "repositories" | "tests" | "system">("home");
   const homeErrorFirst = signal(true);
   const testsUnavailable = signal(false);
   const worktreesReloaded = signal(0);
@@ -358,7 +356,7 @@ function Batch3ATestRoot() {
     <Window id="main" title="Batch 3A Test Harness" titleBar={{ style: "hidden" }}>
       <View class="flex-1 flex-col bg-background">
         <View class="flex-row flex-wrap gap-2 p-3 border-b border-border bg-recessed">
-          {(["tools", "home", "worktrees", "cleanup-review", "repositories", "tests", "system"] as const).map((k) => (
+          {(["home", "worktrees", "cleanup-review", "repositories", "tests", "system"] as const).map((k) => (
             <Button
               testID={`switch-${k}`}
               size="sm"
@@ -390,14 +388,6 @@ function Batch3ATestRoot() {
         </View>
 
         <View class="flex-1">
-          <If when={tab() === "tools"}>
-            <ToolsPage
-              toolId={selectedToolId()}
-              onOpen={(id) => selectedToolId.set(id)}
-              onClose={() => selectedToolId.set(null)}
-            />
-          </If>
-
           <If when={tab() === "home"}>
             <HomePage
               devActivity={homeErrorFirst() ? null : SAMPLE_DEV_ACTIVITY}

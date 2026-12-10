@@ -730,8 +730,6 @@ describe('single affected verification and daily fallback', () => {
       expect(existsSync(join(ROOT, file)), file).toBe(true);
     }
     expect(listed).toEqual(expect.arrayContaining([
-      'tests/core/cli-inventory.test.ts',
-      'tests/effects/cli-inventory-collector.test.ts',
       'tests/effects/herdr-core-transport.test.ts',
       'tests/effects/native-task-session.test.ts',
       'tests/effects/notify-relay.test.ts',

@@ -194,7 +194,6 @@ const HOST_CLI_LAUNCHER_OWNERS = new Set<string>([
   'src/effects/pi-host-probe.ts',
   'src/effects/board/quota.ts',
   'src/effects/board/seats-catalog.ts',
-  'src/effects/setup/cli-inventory.ts',
   'src/cli/commands/seats-runtime.ts',
 ]);
 const CHILD_PROCESS_SPECIFIERS = new Set(['child_process', 'node:child_process']);

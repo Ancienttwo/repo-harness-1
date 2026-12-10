@@ -19,13 +19,8 @@ import { startBotAccessCollector, type BotAccessCacheV1 } from './bot-access';
 import { decodeBotAccessSnapshot } from '../../core/operator/bot-access';
 import { startSlackReviewCollector } from './slack-review-collector';
 import { decodeSlackReviews, slackReviewsUnavailable, type SlackReviewsSnapshotV1 } from '../../core/operator/slack-review';
-import { startCliInventoryCollector, type CliUsageSource } from '../setup/cli-inventory';
-import { decodeCliInventory, unavailableCliInventory, type CliInventorySnapshotV1 } from '../../core/setup/cli-inventory';
 import { startDocsCollector, type DocsRepositoryCache } from './docs-collector';
 import { startTestsCollector, type TestsRepositoryCache } from './tests-collector';
-import { startRulesCollector, type RulesRepositoryCache } from './rules-collector';
-import { OPERATOR_RULES_PROMOTIONS_ROUTE, OPERATOR_RULES_RECONCILE_ROUTE, rulesPromoteWriteRoute, rulesReconcileWriteRoute } from './rules-promote-route';
-import { decodeRulesSnapshot } from '../../core/operator/rules';
 import { startExecutionCollector, type ExecutionRepositoryCache } from './execution-collector';
 import { startArchitectureMapCollector, type ArchitectureMapRepositoryCache } from './architecture-map-collector';
 import { decodeArchitectureMap, OPERATOR_ARCHITECTURE_MAP_ROUTE, type ArchitectureMapRefusalV1 } from '../../core/operator/architecture-map';
@@ -85,7 +80,7 @@ import { AgentsConfigurationError } from '../configuration/agents-configuration'
 import type { AgentRuntimesCacheV1 } from '../../core/board/agents-settings';
 import {
   ARCHITECTURE_MAP_UNAVAILABLE, BOARD_PARENTS_UNAVAILABLE, BOARD_UNAVAILABLE, DOCS_READ_REFUSALS, DOCS_UNAVAILABLE, EXECUTION_UNAVAILABLE, NOTIFY_UNAVAILABLE,
-  OPERATOR_ADOPT_ACTION, OPERATOR_REGISTRY_ACTION, RULES_UNAVAILABLE, TASK_MESSAGES_REFUSALS, TESTS_UNAVAILABLE,
+  OPERATOR_ADOPT_ACTION, OPERATOR_REGISTRY_ACTION, TASK_MESSAGES_REFUSALS, TESTS_UNAVAILABLE,
 } from './unavailable-responses';
 
 export const OPERATOR_SERVER_PROTOCOL = 4 as const;
@@ -102,7 +97,6 @@ export const OPERATOR_API_PATH_PREFIX = '/api' as const;
  * the authority on which ids exist, and duplicating its shape here would be a
  * second opinion about it.
  */
-export const OPERATOR_RULES_ROUTE = /^\/api\/v1\/repositories\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/rules$/u;
 export const OPERATOR_TESTS_ROUTE = /^\/api\/v1\/repositories\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/tests$/u;
 /** The board of one parent issue in one registered repository; `?parent=<issue number>` is required. */
 export const OPERATOR_BOARD_ROUTE = /^\/api\/v1\/repositories\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/board$/u;
@@ -125,7 +119,6 @@ export const OPERATOR_WORKTREES_PATH = '/api/v1/worktrees' as const;
 export const OPERATOR_SETUP_PATH = '/api/v1/setup' as const;
 export const OPERATOR_BOT_ACCESS_PATH = '/api/v1/bot-access' as const;
 export const OPERATOR_BOT_REVIEWS_PATH = '/api/v1/bot-reviews' as const;
-export const OPERATOR_CLI_INVENTORY_PATH = '/api/v1/cli-inventory' as const;
 
 export interface OperatorRouteV1 {
   readonly id: string;
@@ -157,12 +150,7 @@ export const OPERATOR_ROUTES: readonly OperatorRouteV1[] = Object.freeze([
   Object.freeze({ id: 'setup', method: 'GET', pattern: OPERATOR_SETUP_PATH, write: false }),
   Object.freeze({ id: 'bot_access', method: 'GET', pattern: OPERATOR_BOT_ACCESS_PATH, write: false }),
   Object.freeze({ id: 'bot_reviews', method: 'GET', pattern: OPERATOR_BOT_REVIEWS_PATH, write: false }),
-  Object.freeze({ id: 'cli_inventory', method: 'GET', pattern: OPERATOR_CLI_INVENTORY_PATH, write: false }),
   Object.freeze({ id: 'tests', method: 'GET', pattern: OPERATOR_TESTS_ROUTE.source, write: false }),
-  Object.freeze({ id: 'rules', method: 'GET', pattern: OPERATOR_RULES_ROUTE.source, write: false }),
-  // Files one rules promotion task and completes its label and parent link; both run `rh rules promote` in a child process.
-  Object.freeze({ id: 'rules_promote', method: 'POST', pattern: OPERATOR_RULES_PROMOTIONS_ROUTE.source, write: true }),
-  Object.freeze({ id: 'rules_reconcile', method: 'POST', pattern: OPERATOR_RULES_RECONCILE_ROUTE.source, write: true }),
   Object.freeze({ id: 'board', method: 'GET', pattern: OPERATOR_BOARD_ROUTE.source, write: false }),
   Object.freeze({ id: 'board_seats', method: 'GET', pattern: OPERATOR_BOARD_SEATS_ROUTE.source, write: false }),
   Object.freeze({ id: 'board_parents', method: 'GET', pattern: OPERATOR_BOARD_PARENTS_ROUTE.source, write: false }),
@@ -242,13 +230,6 @@ export interface OperatorServerOptions {
   readonly bot_access_collector?: boolean;
   /** Dot review cache reader. GET serves only this cache; it never calls Slack. */
   readonly read_bot_reviews?: () => SlackReviewsSnapshotV1;
-  /** CLI inventory cache reader. GET serves only this cache; it never probes a package manager. */
-  readonly read_cli_inventory?: () => CliInventorySnapshotV1;
-  /**
-   * Start the in-process CLI inventory collector (operator serve). The caller
-   * names the hook telemetry it reads for agent use. Ignored when a cache reader is injected.
-   */
-  readonly cli_inventory_collector?: { readonly usage_sources: () => readonly CliUsageSource[] };
   /** Docs cache reader by repository id. A file GET sends one object request to the reader it holds. */
   readonly read_docs?: (repositoryId: string) => DocsRepositoryCache;
   /** Start the in-process docs collector (operator serve). Ignored when a cache reader is injected. */
@@ -259,10 +240,6 @@ export interface OperatorServerOptions {
   readonly read_tests?: (repositoryId: string) => TestsRepositoryCache;
   /** Start the in-process tests collector (operator serve). Ignored when a cache reader is injected. */
   readonly tests_collector?: boolean;
-  /** Rules cache reader by repository id. GET starts no command. */
-  readonly read_rules?: (repositoryId: string) => RulesRepositoryCache;
-  /** Start the background rules collector in operator serve. */
-  readonly rules_collector?: boolean;
   /** Task execution cache reader by repository id. GET serves only this cache; it reads no session record or process. */
   readonly read_execution_state?: (repositoryId: string) => ExecutionRepositoryCache;
   /** Start the in-process execution-state collector (operator serve). Ignored when a cache reader is injected. */
@@ -471,10 +448,6 @@ export async function startOperatorServer(
     advisorSeatWriteRoute({ admit: run => admitBoardCli(run)?.result ?? null, env: boardEnvironment, send: options.send_advisor }),
     advisorBossCommandWriteRoute({ admit: run => admitBoardCli(run)?.result ?? null, env: boardEnvironment, audit_env: options.env,
       send: options.send_advisor, read: options.read_advisor_transcript }),
-    ...[rulesPromoteWriteRoute, rulesReconcileWriteRoute].map(route => route({
-      // The runtime status reader is bound after the runtime service starts, below.
-      admit: run => admitBoardCli(run)?.result ?? null, env: boardEnvironment, audit_env: options.env, read_herdr: () => readHerdr(),
-    })),
   ].filter(route => !injectedWriteRoutes.some(injected => injected.id === route.id))
     .concat(injectedWriteRoutes);
   // The inventory is the one write authority: a handler it does not declare
@@ -846,21 +819,6 @@ export async function startOperatorServer(
       return;
     }
 
-    if (pathname === OPERATOR_CLI_INVENTORY_PATH) {
-      if (url.search !== '') {
-        sendRefusal(request, response, 400, errorBody('invalid_request', 'CLI inventory accepts no query selectors.'), headOnly);
-        return;
-      }
-      let inventory: CliInventorySnapshotV1;
-      try {
-        inventory = decodeCliInventory((options.read_cli_inventory ?? cliInventory?.read ?? unavailableCliInventory)());
-      } catch {
-        inventory = unavailableCliInventory('collection_failed');
-      }
-      sendJson(response, 200, inventory, headOnly);
-      return;
-    }
-
     if (pathname === OPERATOR_NOTIFY_STATUS_PATH) {
       if (url.search !== '') {
         sendRefusal(request, response, 400, errorBody('invalid_request', 'Notify status accepts no query selectors.'), headOnly);
@@ -958,30 +916,6 @@ export async function startOperatorServer(
         return;
       }
       sendFactsCache(request, response, headOnly, boardReads.parents(parentsRoute[1]!), BOARD_PARENTS_UNAVAILABLE, 'parents_pending');
-      return;
-    }
-
-    const rulesRoute = OPERATOR_RULES_ROUTE.exec(pathname);
-    if (rulesRoute !== null) {
-      if (url.search !== '') {
-        sendRefusal(request, response, 400, errorBody('invalid_request', 'Rules accept no query parameters.'), headOnly);
-        return;
-      }
-      const cache = readRules(rulesRoute[1]!);
-      if (cache.state !== 'ready') {
-        const refusal = RULES_UNAVAILABLE[cache.reason];
-        sendRefusal(request, response, refusal.status, errorBody(cache.reason, refusal.message, refusal.next_action), headOnly);
-        return;
-      }
-      let snapshot;
-      try {
-        snapshot = decodeRulesSnapshot(cache.snapshot);
-        if (snapshot.repository_id !== rulesRoute[1]) throw new Error('rules repository mismatch');
-      } catch {
-        sendRefusal(request, response, 503, errorBody('rules_invalid', 'The rules status failed validation.'), headOnly);
-        return;
-      }
-      sendJson(response, 200, snapshot, headOnly);
       return;
     }
 
@@ -1179,10 +1113,6 @@ export async function startOperatorServer(
   const tests = options.tests_collector && !options.read_tests
     ? startTestsCollector({ env: options.env, read_dev_activity: options.read_dev_activity ?? devActivity?.read ?? unavailableDevActivitySnapshot })
     : null;
-  const readRuntimeStatus = options.read_runtime_status ?? runtimeService?.read ?? unavailableRuntimeOverlay;
-  const readHerdr = () => readRuntimeStatus().status;
-  const rules = options.rules_collector && !options.read_rules ? startRulesCollector({ env: options.env, read_herdr: readHerdr }) : null;
-  const readRules = options.read_rules ?? rules?.read ?? ((): RulesRepositoryCache => ({ state: 'unavailable', reason: 'rules_pending' }));
   const execution = options.execution_collector && !options.read_execution_state ? startExecutionCollector({ env: options.env }) : null;
   const worktrees = options.worktree_collector && !options.read_worktrees ? startWorktreeCollector({ env: options.env }) : null;
   const architectureMap = options.architecture_map_collector && !options.read_architecture_map
@@ -1195,9 +1125,6 @@ export async function startOperatorServer(
     : null;
   const boardObserver = options.board_cache ? null : startBoardObserver({ env: options.env, ...options.board_observer });
   const boardReads: BoardObserverReads = options.board_cache ?? boardObserver!;
-  const cliInventory = options.cli_inventory_collector && !options.read_cli_inventory
-    ? startCliInventoryCollector({ env: options.env, usage_sources: options.cli_inventory_collector.usage_sources })
-    : null;
   const server: Server = createServer((request, response) => {
     void handleRequest(request, response).catch((_error) => {
       if (response.headersSent) {
@@ -1217,11 +1144,9 @@ export async function startOperatorServer(
       void botAccess?.close();
       void botReviews?.close();
       void notify?.close();
-      void cliInventory?.close();
       void docs?.close();
       void diagramRenderer?.close();
       void tests?.close();
-      void rules?.close();
       void execution?.close();
       void worktrees?.close();
       void architectureMap?.close();
@@ -1251,7 +1176,7 @@ export async function startOperatorServer(
     closed = true;
     runtimeService?.close();
     closeCompletion = Promise.resolve().then(async () => {
-      await Promise.all([boardObserver?.close(), devActivity?.close(), setup?.close(), botAccess?.close(), botReviews?.close(), notify?.close(), cliInventory?.close(), docs?.close(), diagramRenderer?.close(), tests?.close(), rules?.close(), execution?.close(), worktrees?.close(), architectureMap?.close()]);
+      await Promise.all([boardObserver?.close(), devActivity?.close(), setup?.close(), botAccess?.close(), botReviews?.close(), notify?.close(), docs?.close(), diagramRenderer?.close(), tests?.close(), execution?.close(), worktrees?.close(), architectureMap?.close()]);
       // Close admission and cancel every owner before waiting for any one of
       // them: a retiring read must not leave other queues launching work.
       for (const cancel of activeTaskReadCancellers) cancel();

@@ -9,7 +9,6 @@ import {
   OPERATOR_ARCHITECTURE_HISTORY_ROUTE,
   OPERATOR_ARCHITECTURE_REFACTOR_ROUTE,
   OPERATOR_TESTS_ROUTE,
-  OPERATOR_RULES_ROUTE,
   OPERATOR_BOARD_SEATS_ROUTE,
   OPERATOR_BOARD_PARENTS_ROUTE,
   OPERATOR_BOARD_ROUTE,
@@ -20,7 +19,6 @@ import {
   OPERATOR_SETUP_PATH,
   OPERATOR_BOT_ACCESS_PATH,
   OPERATOR_BOT_REVIEWS_PATH,
-  OPERATOR_CLI_INVENTORY_PATH,
   OPERATOR_DOCS_TREE_ROUTE,
   OPERATOR_DOCS_FILE_ROUTE,
   OPERATOR_HEALTH_PATH,
@@ -40,7 +38,6 @@ import {
 import { OPERATOR_QUOTA_PATH } from '../../src/core/board/quota';
 import { OPERATOR_WORKTREES_CLEANUP_ROUTE } from '../../src/effects/operator/worktree-cleanup';
 import { OPERATOR_WORKTREES_CLEANUP_INVESTIGATION_ROUTE, OPERATOR_WORKTREES_CLEANUP_INVESTIGATION_STATUS_ROUTE } from '../../src/effects/operator/worktree-cleanup-investigation';
-import { OPERATOR_RULES_PROMOTIONS_ROUTE, OPERATOR_RULES_RECONCILE_ROUTE } from '../../src/effects/operator/rules-promote-route';
 import { OPERATOR_ADVISOR_BOSS_COMMANDS_ROUTE, OPERATOR_ADVISOR_MESSAGES_ROUTE, OPERATOR_ADVISOR_TRANSCRIPT_PATH } from '../../src/effects/operator/advisor-seat-route';
 
 /**
@@ -56,7 +53,7 @@ describe('operator structural write boundary', () => {
   test('declares only the admitted write routes and rejects every mutation verb even when mislabeled read-only', () => {
     const admittedWrites = [
       'worktrees_cleanup', 'worktrees_cleanup_plan', 'worktrees_cleanup_execute', 'worktrees_cleanup_investigation',
-      'rules_promote', 'rules_reconcile', 'advisor_seat_messages', 'advisor_boss_commands', 'settings_report_language_write',
+      'advisor_seat_messages', 'advisor_boss_commands', 'settings_report_language_write',
       'settings_antigravity_acp_install', 'settings_antigravity_acp_permissions', 'settings_antigravity_acp_tool_activity', 'settings_antigravity_acp_login',
       'repository_documentation_language_write', 'settings_agents_write', 'settings_seats_write',
       'settings_seat_overrides_write', 'settings_seat_overrides_revoke',
@@ -99,11 +96,7 @@ describe('operator structural write boundary', () => {
       'setup',
       'bot_access',
       'bot_reviews',
-      'cli_inventory',
       'tests',
-      'rules',
-      'rules_promote',
-      'rules_reconcile',
       'board',
       'board_seats',
       'board_parents',
@@ -153,11 +146,6 @@ describe('operator structural write boundary', () => {
     expect(OPERATOR_ROUTES.find(route => route.id === 'bot_access')).toEqual({ id: 'bot_access', method: 'GET', pattern: '/api/v1/bot-access', write: false });
     expect(patterns.get('bot_reviews')).toBe(OPERATOR_BOT_REVIEWS_PATH);
     expect(OPERATOR_ROUTES.find(route => route.id === 'bot_reviews')).toEqual({ id: 'bot_reviews', method: 'GET', pattern: '/api/v1/bot-reviews', write: false });
-    expect(patterns.get('cli_inventory')).toBe(OPERATOR_CLI_INVENTORY_PATH);
-    expect(OPERATOR_ROUTES.find(route => route.id === 'cli_inventory')).toEqual({ id: 'cli_inventory', method: 'GET', pattern: '/api/v1/cli-inventory', write: false });
-    expect(OPERATOR_ROUTES.find(route => route.id === 'rules')).toEqual({ id: 'rules', method: 'GET', pattern: OPERATOR_RULES_ROUTE.source, write: false });
-    expect(OPERATOR_ROUTES.find(route => route.id === 'rules_promote')).toEqual({ id: 'rules_promote', method: 'POST', pattern: OPERATOR_RULES_PROMOTIONS_ROUTE.source, write: true });
-    expect(OPERATOR_ROUTES.find(route => route.id === 'rules_reconcile')).toEqual({ id: 'rules_reconcile', method: 'POST', pattern: OPERATOR_RULES_RECONCILE_ROUTE.source, write: true });
     expect(OPERATOR_ROUTES.find(route => route.id === 'tests')).toEqual({ id: 'tests', method: 'GET', pattern: OPERATOR_TESTS_ROUTE.source, write: false });
     expect(OPERATOR_ROUTES.find(route => route.id === 'board')).toEqual({ id: 'board', method: 'GET', pattern: OPERATOR_BOARD_ROUTE.source, write: false });
     expect(OPERATOR_ROUTES.find(route => route.id === 'board_seats')).toEqual({ id: 'board_seats', method: 'GET', pattern: OPERATOR_BOARD_SEATS_ROUTE.source, write: false });

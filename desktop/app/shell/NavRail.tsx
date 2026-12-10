@@ -43,13 +43,10 @@ const WORKSPACE_LABEL_KEY: Readonly<Record<Workspace, OperatorMessageKey>> = {
   "antigravity-acp": "nav.antigravity-acp",
   skills: "nav.skills",
   hooks: "nav.hooks",
-  cli: "nav.cli",
   bots: "nav.bots",
   architecture: "nav.architecture",
   tests: "nav.tests",
-  rules: "nav.rules",
   system: "nav.system",
-  tools: "nav.tools",
 };
 
 const GROUP_LABEL_KEY: Readonly<Record<NavGroup, OperatorMessageKey>> = {
@@ -68,13 +65,10 @@ const WORKSPACE_ICON: Readonly<Record<Workspace, IconName>> = {
   "antigravity-acp": "orbit",
   skills: "sparkles",
   hooks: "webhook",
-  cli: "square-terminal",
   bots: "message-square",
   architecture: "network",
   tests: "flask-conical",
-  rules: "scale",
   system: "cpu",
-  tools: "wrench",
 };
 
 const THEME_ICON: Readonly<Record<ThemePreference, IconName>> = {

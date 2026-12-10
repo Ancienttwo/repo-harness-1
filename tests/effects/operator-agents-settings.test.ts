@@ -24,7 +24,6 @@ import { seatAccountQuotas, selectSeatRoute } from '../../src/core/board/seat-ro
 import { migrateSeatsConfiguration } from '../../src/effects/board/seats-migration';
 import { buildQuotaReport, OPERATOR_QUOTA_PATH, unknownQuotaReading } from '../../src/core/board/quota';
 import { probeAgentRuntimes, registryRuntimes } from '../../src/effects/setup/agent-runtime-probe';
-import { readRulesRoutes } from '../../src/effects/operator/rules-collector';
 import { createCleanupPlan } from '../../src/effects/operator/worktree-cleanup-plan';
 import { startCleanupInvestigation } from '../../src/effects/operator/worktree-cleanup-investigation';
 import { saveCleanupSession } from '../../src/effects/operator/worktree-cleanup-store';
@@ -1322,7 +1321,7 @@ describe('seat settings routes', () => {
     expect(readFileSync(operatorAuditPath({ REPO_HARNESS_HOME: harness.harnessHome }), 'utf8')).not.toContain(token);
   });
 
-  test('a held host probe for absent seats keeps operator quota, rules routes, and cleanup investigation off the event loop (#4031)', async () => {
+  test('a held host probe for absent seats keeps operator quota and cleanup investigation off the event loop (#4031)', async () => {
     const harness = await startHarness({ agents: { ...PANE_AGENTS, enabled: ['antigravity', ...PANE_AGENTS.enabled] } });
     const release = join(harness.home, 'release-seat-pool');
     installAgy(harness.home, [{ id: 'gemini-4-neon', efforts: ['xhigh'] }], release);
@@ -1345,17 +1344,9 @@ describe('seat settings routes', () => {
     const quotaResponse = await pendingQuota;
     expect(quotaResponse.status).toBe(200);
 
-    // 2) Rules route collection resolves absent seats off-thread without blocking /healthz.
+    // 2) Cleanup investigation resolves absent seats off-thread and reuses that configuration for exhausted credit checks.
     resetLatch();
     const env = { HOME: harness.home, REPO_HARNESS_HOME: harness.harnessHome, PATH: '' };
-    const pendingRules = readRulesRoutes(env);
-    await waitHeld();
-    expect((await fetch(`${harness.server.url}/healthz`)).status).toBe(200);
-    writeFileSync(release, '');
-    expect(await pendingRules).not.toBeNull();
-
-    // 3) Cleanup investigation resolves absent seats off-thread and reuses that configuration for exhausted credit checks.
-    resetLatch();
     const sessionId = 'a'.repeat(32);
     const worktreeId = `wt_${'b'.repeat(64)}`;
     const worktree = {
