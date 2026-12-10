@@ -86,7 +86,7 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Office / List / Seats switch, board stage tabs | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
+| Office / List switch, board stage tabs | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
 | Parent, finding and in-flight row hover and press | `Item` `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
 | Repository select | `Select` `motion.popup` fade and scale from `scale-95` | `motion-reduce:transition-none` |
 | Show more in flight, shipped today disclosure | Instant re-render of the rows; the chevron swaps `chevron-right` / `chevron-down` | Identical |
@@ -144,7 +144,7 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Mermaid and diagram images | Instant swap from the status text to the image; while an image is pending or stale, the diagram check re-polls every 5 s with no motion | Identical |
 | Theme switch in the docs preview | Mermaid redraws in the new appearance; instant swap | Identical |
 
-### Seats motion inventory (`app/features/board/SeatsPage.tsx`, #4110 batch b2b)
+### Seats motion inventory (`app/features/board/SeatsPage.tsx` on the Agents page, #4110 batch b2b)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
