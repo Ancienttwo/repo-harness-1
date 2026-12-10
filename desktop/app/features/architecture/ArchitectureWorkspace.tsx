@@ -235,7 +235,8 @@ function ModuleStates(props: { readonly state: ModuleState }) {
 
 function ModuleList(props: {
   readonly index: ModuleIndexV1;
-  readonly current: string;
+  /** The open module; `null` in list mode. */
+  readonly current: string | null;
   readonly onModule: (id: string) => void;
 }) {
   const domainEntries = () => {
@@ -658,6 +659,17 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
 
   const repoId = () => props.repositoryId!;
   const view = signal<ArchitectureView>("map");
+  // List mode of the module drawer: the module list without an open module.
+  const browsing = signal(false);
+  const drawerOpen = () => props.moduleId !== null || browsing();
+  const closeDrawer = () => {
+    browsing.set(false);
+    if (props.moduleId !== null) props.onModule(null);
+  };
+  // An open module ends list mode, so a later route without a module shows the views.
+  effect(() => {
+    if (props.moduleId !== null) browsing.set(false);
+  });
   const selectionStore = signal<SelectionStore>({
     repositoryId: repoId(),
     commit: null,
@@ -706,7 +718,7 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
 
   const indexRead = useArchitectureRead(
     () => props.origin,
-    () => (props.moduleId === null ? null : rootPath()),
+    () => (drawerOpen() ? rootPath() : null),
     decodeArchitectureModuleIndex,
     () => props.refreshGeneration,
     () => props.initialIndex,
@@ -774,7 +786,7 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
       </If>
 
       <If
-        when={props.moduleId === null}
+        when={!drawerOpen()}
         else={
           <View class="flex-1 flex-col gap-3 min-h-0">
             <View class="flex-row items-center">
@@ -782,7 +794,7 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
                 testID="arch-back-modules"
                 size="sm"
                 variant="outline"
-                onPress={() => props.onModule(null)}
+                onPress={closeDrawer}
               >
                 {t("architecture.back")}
               </Button>
@@ -794,15 +806,17 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
                   {(val) => (
                     <ModuleList
                       index={val()}
-                      current={props.moduleId!}
+                      current={props.moduleId}
                       onModule={(id) => props.onModule(id)}
                     />
                   )}
                 </If>
               </View>
               <View class="flex-1 flex-col gap-3 min-h-0">
-                <ReadStatusBanner read={detailRead()} loadingKey="architecture.module.loading" />
-                <If when={detailRead().value}>
+                <If when={props.moduleId !== null}>
+                  <ReadStatusBanner read={detailRead()} loadingKey="architecture.module.loading" />
+                </If>
+                <If when={props.moduleId === null ? null : detailRead().value}>
                   {(detail) => (
                     <ModulePage
                       detail={detail()}
@@ -871,6 +885,7 @@ export function ArchitectureWorkspace(props: ArchitectureWorkspaceProps) {
               selections={selections()}
               select={handleSelect}
               onModule={(id) => props.onModule(id)}
+              onBrowse={() => browsing.set(true)}
               onSummary={handleMapSummary}
               decisions={() => (
                 <RefactorDecisionsPanel
