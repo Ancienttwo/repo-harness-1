@@ -213,6 +213,18 @@ describe("workspace location round-trip and validation", () => {
     expect(workspaceHash({ workspace: "environment", module: null, item: null })).toBe("#environment");
   });
 
+  test("falls back to DEFAULT_LOCATION for the removed Repositories workspace", () => {
+    for (const fragment of ["#repositories", "repositories", "#repositories/extra", `#repositories/${REPO_ID}`]) {
+      expect(parseWorkspaceLocation(fragment)).toEqual(DEFAULT_LOCATION);
+    }
+    const ids: readonly string[] = WORKSPACES.map((entry) => entry.id);
+    expect(ids).not.toContain("repositories");
+  });
+
+  test("lists exactly the five sidebar pages in sidebar order", () => {
+    expect(WORKSPACES.map((entry) => entry.id)).toEqual(["home", "board", "architecture", "docs", "environment"]);
+  });
+
   test("falls back to DEFAULT_LOCATION for the removed Worktrees workspace", () => {
     for (const fragment of ["#worktrees", "worktrees", "#worktrees/extra", `#worktrees/${"wt_" + "a".repeat(64)}`]) {
       expect(parseWorkspaceLocation(fragment)).toEqual(DEFAULT_LOCATION);
@@ -338,15 +350,22 @@ describe("NSH desktop shell rendering", () => {
     await app.press("id:nav-item-docs");
     expect(app.texts()).toContain("Docs");
 
+    expect(app.shows("id:nav-item-repositories")).toBe(false);
+    expect(app.shows("id:header-repo-switcher")).toBe(true);
+    expect(app.shows("id:nav-repo-selector")).toBe(false);
+    for (const page of ["home", "board", "architecture", "docs", "environment"]) {
+      expect(app.shows(`id:nav-item-${page}`)).toBe(true);
+    }
+
     await app.press("id:locale-toggle");
     expect(app.texts()).toContain("文档");
-    expect(app.texts()).toContain("工作");
+    for (const group of ["工作", "接入", "观测"]) expect(app.texts()).not.toContain(group);
 
     await app.press("id:theme-toggle");
 
     await app.press("id:nav-item-architecture");
     expect(app.texts()).toContain("架构");
-    expect(app.texts()).toContain("观测");
+    expect(app.texts()).not.toContain("观测");
 
     for (const removed of ["agents", "skills", "hooks", "bots", "antigravity-acp"]) {
       expect(app.shows(`id:nav-item-${removed}`)).toBe(false);
@@ -370,13 +389,80 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts()).toContain("Building worktree UI");
   });
 
-  test("RepositoriesPage renders cleanly", async () => {
+  test("HomePage summarizes the environment, today's architecture changes and progress", async () => {
+    const app = await open("./test-entries/Batch3AEntry.tsx");
+    await app.press("id:switch-home-live");
+    await app.waitFor("id:home-read-architecture_map");
+    expect(app.shows("id:home-summary")).toBe(true);
+    for (const row of ["environment", "architecture", "progress"]) {
+      expect(app.shows(`id:home-summary-${row}`)).toBe(true);
+      expect(app.shows(`id:home-summary-${row}-open`)).toBe(true);
+    }
+    expect(app.texts()).toContain(translate("en", "setup.agents.attention", { count: 2 }));
+    expect(app.texts()).toContain(translate("en", "home.summary.architecture.changed", { commits: 2, modules: 1 }));
+    expect(app.texts()).toContain("Fix Operator Protocol 4 write token");
+    expect(app.texts()).toContain(translate("en", "nav.environment"));
+    expect(app.texts()).toContain(translate("en", "nav.architecture"));
+    expect(app.texts()).toContain("PR #101 is ready to merge");
+    expect(app.texts()).toContain("Building worktree UI");
+    expect(app.texts()).not.toContain("CI repair");
+    expect(app.texts()).not.toContain("Open issues: 0");
+    expect(app.texts()).not.toContain(translate("en", "environment.reclaimableSpace"));
+    expect(app.texts()).not.toContain("Open Pull Requests");
+  });
+
+  test("HomePage reads only the execution state and the architecture map, never worktree or CI repair data", async () => {
+    const app = await open("./test-entries/Batch3AEntry.tsx");
+    await app.press("id:switch-home-live");
+    await app.waitFor("id:home-read-architecture_map");
+    const reads = app.texts().filter((text) => text.startsWith("read ")).sort();
+    expect(reads).toEqual([
+      `read architecture_map:${REPO_ID}`,
+      `read execution:${REPO_ID}`,
+    ]);
+    for (const read of reads) {
+      expect(read).not.toContain("tests");
+      expect(read).not.toContain("worktree");
+      expect(read).not.toContain("repair");
+    }
+  });
+
+  test("HomePage marks only the environment line unavailable when the setup snapshot fails", async () => {
+    const app = await open("./test-entries/Batch3AEntry.tsx");
+    await app.press("id:switch-home-live");
+    await app.waitFor("id:home-read-architecture_map");
+    await app.press("id:toggle-setup-timeout");
+    expect(app.texts()).toContain(translate("en", "setup.failed.title"));
+    expect(app.texts()).toContain(
+      translate("en", "home.summary.reason", { reason: translate("en", "setup.reason.setup_check_timeout") }),
+    );
+    expect(app.texts()).not.toContain(translate("en", "setup.agents.clear"));
+    expect(app.texts()).not.toContain(translate("en", "setup.agents.attention", { count: 2 }));
+    expect(app.texts()).toContain(translate("en", "home.summary.architecture.changed", { commits: 2, modules: 1 }));
+    expect(app.texts()).toContain("Fix Operator Protocol 4 write token");
+  });
+
+  test("RepositorySwitcher lists each repository with its remote and source health, and switches the repository", async () => {
     const app = await open("./test-entries/Batch3AEntry.tsx");
 
-    await app.press("id:switch-repositories");
-    expect(app.shows("id:repositories-page")).toBe(true);
+    await app.press("id:switch-switcher");
+    expect(app.shows("id:header-repo-switcher")).toBe(true);
     expect(app.texts()).toContain("repo-harness");
+    expect(app.texts()).toContain(REPO_ID);
+
+    await app.press("id:header-repo-switcher");
+    expect(app.shows(`id:repo-option-${REPO_ID}`)).toBe(true);
+    expect(app.shows("id:repo-option-repo_fedcba9876543210")).toBe(true);
     expect(app.texts()).toContain("aimpact-inc/repo-harness");
+    expect(app.texts()).toContain("repo-harness-page");
+    expect(app.texts()).toContain(translate("en", "repositories.noRemote"));
+    expect(app.texts()).toContain(translate("en", "repo.accessMode.read_only"));
+    expect(app.texts()).toContain(translate("en", "source.kind.github"));
+    expect(app.texts()).toContain(translate("en", "source.kind.git"));
+
+    await app.press("id:repo-option-repo_fedcba9876543210");
+    expect(app.texts()).toContain("repo_fedcba9876543210");
+    expect(app.shows("id:repo-option-repo_fedcba9876543210")).toBe(false);
   });
 
   test("RuntimeBadges opens the runtime observation with the hc repair commands", async () => {
@@ -600,6 +686,24 @@ describe("Batch 3B workspaces headless UI", () => {
 
     expect(app.texts().join(" ")).toContain("Dot");
     expect(app.texts()).toContain("architecture.map");
+  });
+
+  test("EnvironmentPage holds the documentation language of the current repository and the stale registrations", async () => {
+    const app = await open("./test-entries/Batch3BEntry.tsx");
+    expect(app.shows("id:environment-block-repository")).toBe(true);
+    expect(app.shows("id:documentation-language-card")).toBe(true);
+    expect(app.shows("id:documentation-language")).toBe(true);
+    expect(app.texts()).toContain(translate("en", "language.docs.title"));
+    expect(app.texts()).toContain("repo-harness");
+    for (const option of ["language.option.en", "language.option.zh-CN", "language.option.follow-user"] as const) {
+      expect(app.texts()).toContain(translate("en", option));
+    }
+    expect(app.texts()).not.toContain(translate("en", "language.option.unset"));
+
+    expect(app.texts()).toContain(translate("en", "repositories.stale", { count: 1 }));
+    await app.press("id:stale-registrations");
+    expect(app.texts()).toContain("rh fleet prune");
+    expect(app.texts()).toContain("rh fleet prune --apply --expected-revision <digest>");
   });
 
   test("EnvironmentPage keeps every write control: agents, seats, seat overrides, report language and Antigravity ACP", async () => {
