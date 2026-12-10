@@ -485,7 +485,8 @@ describe("Batch 3A workspaces headless UI", () => {
 
     await app.press("id:repo-option-repo_fedcba9876543210");
     expect(app.texts()).toContain("repo_fedcba9876543210");
-    expect(app.shows("id:repo-option-repo_fedcba9876543210")).toBe(false);
+    // The popover fades out (`popupEndingClass`), so its rows stay in the tree until the transition ends.
+    await app.waitFor("id:repo-option-repo_fedcba9876543210", { state: "gone" });
   });
 
   test("RuntimeBadges opens the runtime observation with the hc repair commands", async () => {
