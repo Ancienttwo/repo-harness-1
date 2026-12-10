@@ -493,9 +493,11 @@ export function environmentRecheckState(actionId: string, snapshot: { readonly s
 export function environmentRepairPrefill(check: { readonly title: string; readonly detail: string; readonly command: string | null }, labels: {
   readonly issue: string; readonly expected: string; readonly command: string; readonly expected_text: string;
 }): string {
-  const lines = [`${labels.issue}: ${check.title}`];
-  if (check.detail.trim().length > 0) lines.push(check.detail.trim());
+  const clean = (text: string) => text.replace(/\r\n?/gu, '\n').replace(new RegExp(CONTROL.source, 'gu'), ' ').trim();
+  const lines = [`${labels.issue}: ${clean(check.title)}`];
+  const detail = clean(check.detail);
+  if (detail.length > 0) lines.push(detail);
   lines.push(`${labels.expected}: ${labels.expected_text}`);
-  if (check.command !== null) lines.push(`${labels.command}: ${check.command}`);
+  if (check.command !== null) lines.push(`${labels.command}: ${clean(check.command)}`);
   return lines.join('\n');
 }

@@ -17,6 +17,7 @@ import {
   environmentChatClaudeLaunchArgs,
   environmentRecheckState,
   environmentRepairPlan,
+  environmentRepairPrefill,
   placeEnvironmentDoc,
   publicEnvironmentChatText,
   type EnvironmentChatToolV1,
@@ -119,6 +120,14 @@ describe('environment chat contract', () => {
     expect(environmentRepairPlan('rm -rf ~/.codex')).toEqual({ kind: 'command_only', reason: 'hard_boundary' });
     expect(environmentRepairPlan('rh install --target claude --location global; rm -rf ~')).toEqual({ kind: 'command_only', reason: 'hard_boundary' });
     expect(environmentRepairPlan(null)).toEqual({ kind: 'command_only', reason: 'no_command' });
+  });
+
+  test('the repair prefill names the issue, the expected state and the command, and the message decoder accepts it', () => {
+    const labels = { issue: 'Issue', expected: 'Expected', command: 'Command', expected_text: 'the check passes' };
+    const text = environmentRepairPrefill({ title: 'Hooks drift', detail: 'line one\r\nline\x1b two\t', command: 'rh install --target claude --location global' }, labels);
+    expect(text).toBe('Issue: Hooks drift\nline one\nline  two\nExpected: the check passes\nCommand: rh install --target claude --location global');
+    expect(decodeEnvironmentChatMessageRequest({ runtime: 'claude', text, source: 'repair_prefill', action_id: 'status.hooks' }).text).toBe(text);
+    expect(environmentRepairPrefill({ title: 'No command', detail: '', command: null }, labels)).toBe('Issue: No command\nExpected: the check passes');
   });
 });
 
