@@ -22,12 +22,17 @@ import {
   publicEnvironmentChatText,
   type EnvironmentChatToolV1,
 } from '../../src/core/operator/environment-chat';
+import { buildSetupCheck } from '../../src/cli/commands/setup-check';
+import { projectSetupBuild } from '../../src/cli/commands/setup-snapshot';
+import { CLI_PORTS } from '../../src/cli/index';
+import { buildManagedHooks } from '../../src/cli/installer/managed-entries';
 import { decodeSetupSnapshot, unavailableSetupSnapshot } from '../../src/core/setup/decode';
 import type { SetupCheck, SetupSnapshotV2 } from '../../src/core/setup/types';
 import type { EnvironmentChatRuntimePort } from '../../src/effects/operator/environment-chat-host';
 import { environmentChatTools, type EnvironmentChatToolPorts, type EnvironmentChatTurnLedger } from '../../src/effects/operator/environment-chat-tools';
 import { startOperatorServer, type OperatorServerHandle } from '../../src/effects/operator/server';
 import { operatorAuditPath } from '../../src/effects/operator/write-audit';
+import { seedGlobalPackageFixture } from '../helpers/install-ownership';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -285,7 +290,10 @@ interface ChatHarness {
 
 type Script = (turn: ScriptedTurn) => void | Promise<void>;
 
-async function startChat(script: Script, enabled: readonly string[] = ['claude']): Promise<ChatHarness> {
+/** Ports that replace the default fake check and rh runner; the factory gets the temporary HOME. */
+type PortOverrides = (home: string) => Partial<Pick<EnvironmentChatToolPorts, 'check' | 'run_rh'>>;
+
+async function startChat(script: Script, enabled: readonly string[] = ['claude'], overrides: PortOverrides = () => ({})): Promise<ChatHarness> {
   const home = temporary('rh-envchat-home-');
   const harnessHome = temporary('rh-envchat-state-');
   mkdirSync(join(home, '.repo-harness'), { recursive: true });
@@ -301,6 +309,7 @@ async function startChat(script: Script, enabled: readonly string[] = ['claude']
     },
   };
   const harness = { home, harnessHome, opened, ran, setup: snapshot([REPAIR, WARN]), recheck: null } as unknown as ChatHarness;
+  const ports = overrides(home);
   const server = await startOperatorServer({
     port: 0,
     env: { HOME: home, REPO_HARNESS_HOME: harnessHome },
@@ -309,8 +318,8 @@ async function startChat(script: Script, enabled: readonly string[] = ['claude']
       home,
       runtime: port,
       tools: {
-        check: async () => harness.recheck === null ? { ok: false } : { ok: true, snapshot: snapshot(harness.recheck()) },
-        run_rh: async (argv) => { ran.push(argv); return true; },
+        check: ports.check ?? (async () => harness.recheck === null ? { ok: false } : { ok: true, snapshot: snapshot(harness.recheck()) }),
+        run_rh: async (argv, signal) => { ran.push(argv); return ports.run_rh === undefined ? true : ports.run_rh(argv, signal); },
         code_roots: () => [],
       },
     },
@@ -334,8 +343,8 @@ async function view(h: ChatHarness, sessionId: string) {
   return decodeEnvironmentChatView(await response.json());
 }
 
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, attempts = 200): Promise<T> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     const value = await read();
     if (done(value)) return value;
     await Bun.sleep(10);
@@ -446,4 +455,156 @@ describe('environment chat routes', () => {
     expect(await errorCode(noToken)).toEqual([403, 'write_token_invalid']);
     expect(await errorCode(await send(h, `/api/v1/environment/chat/${randomUUID()}/abort`, { extra: 1 }))).toEqual([400, 'invalid_body']);
   });
+});
+
+const CLI_ENTRY = join(import.meta.dir, '..', '..', 'src', 'cli', 'index.ts');
+const CLAUDE_ADAPTER = 'status.adapter.claude';
+const SETTINGS = '~/.claude/settings.json';
+type ServedServer = NonNullable<SessionOptions['mcpServers']>[number];
+
+/** The environment of the real setup check and the real rh CLI in a temporary HOME, with the global package fixture seeded. */
+function realSetupEnvironment(home: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { HOME: home, BUN_INSTALL: join(home, '.bun'), REPO_HARNESS_HOME: join(home, '.repo-harness'), PATH: process.env.PATH };
+  seedGlobalPackageFixture(env);
+  return env;
+}
+
+/**
+ * The real setup check: the `rh setup check --target both` builder and the
+ * collector's snapshot projection. The status checks read the real HOME files.
+ * Only the doctor and tooling reports are empty, because their probes read the
+ * machine's binaries and not HOME.
+ */
+function realSetupCheck(env: NodeJS.ProcessEnv): EnvironmentChatToolPorts['check'] {
+  return async () => {
+    const build = buildSetupCheck(CLI_PORTS.doctor, {
+      cwd: env.HOME!, target: 'both', checkUpdates: false, env,
+      doctorReport: { checks: [], summary: { ok: 0, warn: 0, fail: 0, na: 0 } }, toolingReport: { tools: {} },
+    });
+    return { ok: true, snapshot: projectSetupBuild(build, { env, collected_at: new Date().toISOString() }) };
+  };
+}
+
+/** The real `rh <argv>` child with no shell, as the production repair port runs it. */
+function realRh(env: NodeJS.ProcessEnv): EnvironmentChatToolPorts['run_rh'] {
+  return async (argv) => {
+    const child = Bun.spawn([process.execPath, CLI_ENTRY, ...argv], { cwd: env.HOME!, env, stdout: 'ignore', stderr: 'ignore' });
+    return (await child.exited) === 0;
+  };
+}
+
+/** Calls one served rh tool through the session's MCP server, as the runtime's MCP client does. A refused call throws. */
+async function callServed(server: ServedServer | undefined, name: string, args: Record<string, unknown>): Promise<string> {
+  if (server === undefined || !('url' in server)) throw new Error('the session has no served rh tools');
+  const response = await fetch(server.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...server.headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }),
+  });
+  const body = await response.json() as { result?: { content: { text: string }[]; isError?: boolean } };
+  if (body.result === undefined) throw new Error(`${name} answered no result`);
+  if (body.result.isError === true) throw new Error(body.result.content[0]!.text);
+  return body.result.content[0]!.text;
+}
+
+describe('environment chat repair acceptance', () => {
+  /**
+   * A temporary HOME whose `~/.claude/settings.json` holds the managed hooks
+   * with one entry removed: a harmless drift that the real setup check reports
+   * as a needs_agent check. A user key beside `hooks` must survive the repair.
+   */
+  async function driftedChat(script: (fixture: { readonly served: (name: string, args: Record<string, unknown>) => Promise<string> }) => Script) {
+    const real: { env?: NodeJS.ProcessEnv } = {};
+    let served: (name: string, args: Record<string, unknown>) => Promise<string> = async () => { throw new Error('no session'); };
+    const h = await startChat(turn => script({ served: (name, args) => served(name, args) })(turn), ['claude'], (home) => {
+      real.env = realSetupEnvironment(home);
+      return { check: realSetupCheck(real.env), run_rh: realRh(real.env) };
+    });
+    const env = real.env!;
+    served = (name, args) => callServed(h.opened.at(-1)?.mcpServers?.[0], name, args);
+    const managed = buildManagedHooks('claude', env);
+    const [firstEvent] = Object.keys(managed);
+    const drifted = { ...managed, [firstEvent!]: managed[firstEvent!]!.slice(1) };
+    mkdirSync(join(h.home, '.claude'), { recursive: true });
+    const settingsPath = join(h.home, '.claude', 'settings.json');
+    const driftedText = `${JSON.stringify({ theme: 'dark', hooks: drifted }, null, 2)}\n`;
+    writeFileSync(settingsPath, driftedText);
+    const check = realSetupCheck(env);
+    const read = await check(new AbortController().signal);
+    if (!read.ok) throw new Error('the real setup check did not run');
+    // The Environment page lists the drift as a needs_agent check with the install command.
+    expect(read.snapshot.checks.find(entry => entry.id === CLAUDE_ADAPTER)).toMatchObject({ status: 'needs_agent', command: 'rh install --target claude --location global' });
+    h.setup = read.snapshot;
+    return { h, check, managed, settingsPath, driftedText };
+  }
+
+  /** Sends the repair prefill of the drifted check, as the user's Send does, and returns the turn once its recheck ends. The real CLI child can take seconds. */
+  async function sendRepair(h: ChatHarness) {
+    const accepted = decodeEnvironmentChatAccepted(await (await send(h, MESSAGES, {
+      runtime: 'claude', text: `Issue: Claude Code global hook adapter\nCommand: rh install --target claude --location global`, source: 'repair_prefill', action_id: CLAUDE_ADAPTER,
+    })).json());
+    const ended = await until(() => view(h, accepted.session_id), (value) => {
+      const recheck = value.turns.at(-1)?.recheck ?? null;
+      return recheck !== null && recheck.state !== 'running';
+    }, 3000);
+    return ended.turns.at(-1)!;
+  }
+
+  test.each(['write_config_file', 'run_repair_action'] as const)(
+    'a repair through %s fixes the drifted file on disk, the real check passes, and only then the view shows passed',
+    async (way) => {
+      const fixture = await driftedChat(({ served }) => async ({ say, tool }) => {
+        await tool('mcp__rh_environment__setup_check', '{}', () => served('setup_check', {}));
+        await tool('mcp__rh_environment__read_config_file', JSON.stringify({ path: SETTINGS }), () => served('read_config_file', { path: SETTINGS }));
+        if (way === 'write_config_file') {
+          const content = `${JSON.stringify({ theme: 'dark', hooks: fixture.managed }, null, 2)}\n`;
+          await tool('mcp__rh_environment__write_config_file', JSON.stringify({ path: SETTINGS }), () => served('write_config_file', { path: SETTINGS, content }));
+        } else {
+          await tool('mcp__rh_environment__run_repair_action', JSON.stringify({ action_id: CLAUDE_ADAPTER }), () => served('run_repair_action', { action_id: CLAUDE_ADAPTER }));
+        }
+        say('Restored the missing managed hook entry.');
+      });
+      const { h, check, managed, settingsPath, driftedText } = fixture;
+      const turn = await sendRepair(h);
+
+      // The file on disk is fixed: every managed hook is back, and the user key beside it stays.
+      expect(readFileSync(settingsPath, 'utf8')).not.toBe(driftedText);
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as { theme: unknown; hooks: unknown };
+      expect(settings.theme).toBe('dark');
+      expect(settings.hooks).toEqual(managed);
+
+      // The same real check, run again by the test, no longer lists the drift.
+      const after = await check(new AbortController().signal);
+      expect(after.ok && after.snapshot.checks.some(entry => entry.id === CLAUDE_ADAPTER)).toBe(false);
+
+      // The view shows passed, the one success state, from the recheck that ran after the fix.
+      expect(turn.state).toBe('completed');
+      expect(turn.recheck).toEqual({ action_id: CLAUDE_ADAPTER, state: 'passed' });
+      const acting = turn.tools.filter(tool => tool.category === 'write' || tool.category === 'repair');
+      expect(acting).toEqual(way === 'write_config_file'
+        ? [{ name: 'write_config_file', category: 'write', state: 'ok', file: SETTINGS, refusal: null }]
+        : [{ name: 'run_repair_action', category: 'repair', state: 'ok', file: null, refusal: null }]);
+      expect(h.ran).toEqual(way === 'write_config_file' ? [] : [['install', '--target', 'claude', '--location', 'global']]);
+    },
+    60_000,
+  );
+
+  test('a repair turn that leaves the drift ends still_failing and the view never shows passed', async () => {
+    const { h, check, settingsPath, driftedText } = await driftedChat(({ served }) => async ({ say, tool }) => {
+      await tool('mcp__rh_environment__setup_check', '{}', () => served('setup_check', {}));
+      await tool('mcp__rh_environment__read_config_file', JSON.stringify({ path: SETTINGS }), () => served('read_config_file', { path: SETTINGS }));
+      say('The hooks look fixed now.');
+    });
+    const turn = await sendRepair(h);
+
+    expect(readFileSync(settingsPath, 'utf8')).toBe(driftedText);
+    const after = await check(new AbortController().signal);
+    expect(after.ok && after.snapshot.checks.find(entry => entry.id === CLAUDE_ADAPTER)?.status).toBe('needs_agent');
+
+    // The reply claims a fix, but the recheck decides: the turn completed and the check still fails.
+    expect(turn.state).toBe('completed');
+    expect(turn.recheck).toEqual({ action_id: CLAUDE_ADAPTER, state: 'still_failing' });
+    expect(turn.tools.filter(tool => tool.category === 'write' || tool.category === 'repair')).toEqual([]);
+    expect(h.ran).toEqual([]);
+  }, 60_000);
 });
