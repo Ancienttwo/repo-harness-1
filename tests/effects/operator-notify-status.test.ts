@@ -3,26 +3,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startNotifyCollector, type NotifyCacheV1 } from '../../src/effects/operator/notify-collector';
+import { startNotifyCollector } from '../../src/effects/operator/notify-collector';
 import { NotifyStatusUnavailableError, readNotifyChannelStatus, type NotifyStatusReadInput } from '../../src/effects/operator/notify-status';
-import { startOperatorServer } from '../../src/effects/operator/server';
 import { writeNotifyInstallRecord } from '../../src/effects/terminal/herdr-notify-install';
 import { notifyConfigPath, notifyDeliveriesPath, notifyInstallRecordPath } from '../../src/effects/terminal/notify-read';
 
 const SECRET = 'fixture-secret-key-must-not-leak';
-
-const validDelivery = {
-  status: {
-    protocol: 2, kind: 'operator_notify_status', relay: 'live',
-    config: { WEBHOOK_URL: 'configured', WEBHOOK_KEY: 'configured', SLACK_WEBHOOK_URL: 'configured' },
-    last_delivery: { at: null, result: 'succeeded' }, observed_at: '2026-10-27T00:00:00.000Z',
-  },
-  channels: { webhook: 'configured', slack: 'configured', discord: 'configured', telegram: 'configured' },
-  deliveries: {
-    webhook: { at: null, result: 'succeeded' }, slack: { at: null, result: 'succeeded' },
-    discord: { at: null, result: 'succeeded' }, telegram: { at: null, result: 'succeeded' },
-  },
-} as const;
 
 /** The relay status part of one read; most cases here assert only that part. */
 const readNotifyStatus = async (input: NotifyStatusReadInput) => (await readNotifyChannelStatus(input)).status;
@@ -234,58 +220,7 @@ describe('notify relay status', () => {
     } finally { await collector.close(); f.cleanup(); }
   });
 
-  test('the operator route returns the same status and stays read-only', async () => {
-    const f = fixture();
-    const server = await startOperatorServer({
-      port: 0,
-      env: f.env,
-      notify_collector: true,
-    });
-    try {
-      let response = await fetch(`${server.url}/api/v1/notify/status`);
-      for (let attempt = 0; attempt < 200 && response.status === 503; attempt++) {
-        expect((await response.json() as { error: { code: string } }).error.code).toBe('notify_status_pending');
-        await Bun.sleep(25);
-        response = await fetch(`${server.url}/api/v1/notify/status`);
-      }
-      expect(response.status).toBe(200);
-      const body = await response.text();
-      // GETs read the cache: more requests add no hc call.
-      const hcCalls = f.calls().length;
-      for (let index = 0; index < 3; index++) expect((await fetch(`${server.url}/api/v1/notify/status`)).status).toBe(200);
-      expect(f.calls()).toHaveLength(hcCalls);
-      expect(body).toContain('"relay":"live"');
-      expect(body).toContain('"WEBHOOK_KEY":"configured"');
-      expect(body).not.toContain(SECRET);
-      expect(body).not.toContain(SLACK);
-      const denied = await fetch(`${server.url}/api/v1/notify/status`, { method: 'POST', headers: { Origin: server.url, 'Sec-Fetch-Site': 'same-origin' } });
-      expect(denied.status).toBe(405);
-    } finally { await server.close(); f.cleanup(); }
-  });
-
-  test('the notify route answers a failed probe with its reason code, never a status of missing', async () => {
-    for (const [cache, code] of [
-      [{ state: 'pending' }, 'notify_status_pending'],
-      [{ state: 'unavailable', reason: 'hc_unavailable' }, 'hc_unavailable'],
-      [{ state: 'unavailable', reason: 'relay_stopped' }, 'relay_stopped'],
-      [{ state: 'unavailable', reason: 'notify_config_unavailable' }, 'notify_config_unavailable'],
-      [{ state: 'unavailable', reason: 'notify_session_missing' }, 'notify_session_missing'],
-      [{ state: 'unavailable', reason: 'notify_session_invalid' }, 'notify_session_invalid'],
-      // A cached status that fails the decoder is refused, not sent.
-      [{ state: 'ok', value: { ...validDelivery, status: { ...validDelivery.status, relay: 'stopped' } } }, 'notify_status_invalid'],
-    ] as const) {
-      const server = await startOperatorServer({ port: 0, read_notify: () => cache as NotifyCacheV1 });
-      try {
-        const response = await fetch(`${server.url}/api/v1/notify/status`);
-        expect(response.status).toBe(503);
-        const body = await response.json() as { error: { code: string; message: string } };
-        expect(body.error.code).toBe(code);
-        // `notify_session_missing` names a missing record, not a missing status: the rest of the body still says nothing is missing.
-        expect(JSON.stringify(body).replaceAll(code, '')).not.toContain('missing');
-      } finally { await server.close(); }
-    }
-  });
-  test('the reader performs no synchronous filesystem or process call on the server request path', async () => {
+  test('the reader performs no synchronous filesystem or process call in the operator server process', async () => {
     const source = await Bun.file(new URL('../../src/effects/operator/notify-status.ts', import.meta.url)).text();
     expect(source).not.toMatch(/\b\w+Sync\s*\(/u);
     // The relay list call is the async transport call; the files are read in notify-read.ts.

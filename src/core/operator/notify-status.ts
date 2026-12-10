@@ -32,34 +32,6 @@ export interface NotifyStatusV1 {
   readonly observed_at: string;
 }
 
-const PRESENCE = new Set<NotifyPresence>(['configured', 'missing']);
-const DELIVERY = new Set<NotifyDeliveryState>(['succeeded', 'failed', 'unavailable', 'missing']);
-
-export function decodeNotifyStatus(value: unknown): NotifyStatusV1 {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('notify_status_invalid');
-  const record = value as Partial<NotifyStatusV1>;
-  const config = record.config as Partial<Record<NotifyConfigKey, NotifyPresence>> | undefined;
-  const delivery = record.last_delivery;
-  if (record.protocol !== 2 || record.kind !== 'operator_notify_status' || record.relay !== 'live'
-    || typeof record.observed_at !== 'string'
-    || !config || NOTIFY_STATUS_KEYS.some(key => !PRESENCE.has(config[key] as NotifyPresence))
-    || !delivery || (delivery.at !== null && typeof delivery.at !== 'string') || !DELIVERY.has(delivery.result)) {
-    throw new Error('notify_status_invalid');
-  }
-  return {
-    protocol: 2,
-    kind: 'operator_notify_status',
-    relay: 'live',
-    config: {
-      WEBHOOK_URL: config.WEBHOOK_URL as NotifyPresence,
-      WEBHOOK_KEY: config.WEBHOOK_KEY as NotifyPresence,
-      SLACK_WEBHOOK_URL: config.SLACK_WEBHOOK_URL as NotifyPresence,
-    },
-    last_delivery: { at: delivery.at, result: delivery.result },
-    observed_at: record.observed_at,
-  };
-}
-
 const unavailable = (): NotifyDeliveryV1 => ({ at: null, result: 'unavailable' });
 const shown = (value: RelayAttemptV1 | null): NotifyDeliveryV1 => value ?? { at: null, result: 'missing' };
 

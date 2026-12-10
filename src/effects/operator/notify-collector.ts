@@ -1,7 +1,7 @@
 // Background notify status collector. It runs only in the `operator serve`
 // process on a timer. It is the one owner of the notify relay probe
-// (`hc ls --label repo-harness.role=notify-relay`): GET notify_status
-// and the Bot access collector read its cache and run no probe of their own.
+// (`hc ls --label repo-harness.role=notify-relay`): the Bot access
+// collector reads its cache and runs no probe of its own.
 
 import type { NotifyUnavailableReason } from '../../core/operator/notify-status';
 import { startObservationLoop, replaceObservation } from '../observation-loop';

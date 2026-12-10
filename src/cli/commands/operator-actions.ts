@@ -494,7 +494,6 @@ export async function runOperatorServe(options: OperatorServeOptions): Promise<v
     runtime_collector: true,
     dev_activity_collector: true,
     setup_collector: true,
-    notify_collector: true,
     bot_access_collector: true,
     docs_collector: true,
     tests_collector: true,
