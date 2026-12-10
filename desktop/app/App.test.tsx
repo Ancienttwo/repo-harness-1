@@ -340,7 +340,8 @@ describe("NSH desktop shell rendering", () => {
   });
 
   test("renders shell, navigates across workspaces, and switches locale/theme", async () => {
-    const app = await open("./test-entries/ReadyShell.tsx");
+    // The window's minimum size (nsh.json `window.minSize`): the narrowest title bar the console has.
+    const app = await open("./test-entries/ReadyShell.tsx", { width: 920, height: 620 });
     expect(app.shows("id:console-shell")).toBe(true);
     expect(app.shows("id:header-runtime")).toBe(true);
     expect(app.shows("id:nav-item-system")).toBe(false);
@@ -375,6 +376,26 @@ describe("NSH desktop shell rendering", () => {
     }
     await app.press("id:nav-item-environment");
     expect(app.shows("id:environment-page")).toBe(true);
+    // The title bar keeps the breadcrumb in order: the repository switch, then the page name, left of the runtime
+    // status. The frames go into the message, so that a failure shows where each part of the title bar went.
+    const frames = {
+      shell: app.layout("id:console-shell"),
+      switcher: app.layout("id:header-repo-switcher"),
+      title: app.layout("id:header-workspace-title"),
+      runtime: app.layout("id:header-runtime"),
+    };
+    type Frame = { x: number; width: number } | null;
+    const switcher = frames.switcher as Frame;
+    const title = frames.title as Frame;
+    const runtime = frames.runtime as Frame;
+    const breadcrumbInOrder =
+      switcher !== null &&
+      title !== null &&
+      runtime !== null &&
+      title.width > 0 &&
+      title.x >= switcher.x + switcher.width &&
+      title.x + title.width <= runtime.x;
+    expect({ breadcrumbInOrder, frames }).toEqual({ breadcrumbInOrder: true, frames });
     expect(app.shows("id:header-workspace-title")).toBe(true);
     expect(app.texts()).toContain("环境");
   });
