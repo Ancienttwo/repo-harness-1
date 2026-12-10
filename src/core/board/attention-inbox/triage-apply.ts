@@ -3,7 +3,7 @@ import { ISSUE_FLOW_WORKER_LIMIT } from '../seats-dispatch/desk';
 import { GITHUB_REPOSITORY } from '../github-repository';
 import { decodePlanBlock, decodePlanBlockValue, PLAN_BLOCK_KIND, PLAN_BLOCK_PROTOCOL, renderPlanComment, type PlanBlockV3, type PlanOrderEntryV3 } from '../plan-block';
 import { BoardPostFieldsError, checkPlanAdopts, checkPlanSupersedes, checkPostBody, decodePostFields, type BoardPostFieldsV1 } from './post';
-import type { BoardTier } from '../acceptance-gate/review-rules';
+import type { BoardTier } from '../tier';
 import type { RoutingClass } from '../seats-settings';
 import { commentId, type BoardCommentPageV1 } from '../source';
 import {

@@ -46,7 +46,7 @@ import { AttentionWatchError, startAttentionWatch } from './attention-watch';
 import { readLastBoardDispatchAtIfGitRepo, type AutopilotStateReadV1 } from '../seats-dispatch/autopilot-store';
 import { BoardCollectError } from '../collect-gh';
 import { readIssueComments } from '../board-snapshot/collect-github';
-import { readParent } from '../board-snapshot/collect-parent';
+import { readParent } from '../collect-parent';
 import type { BoardParentsReadWithRepositoryV1 } from '../board-snapshot/parents';
 import {
   readBoardFingerprintSnapshot,
@@ -54,7 +54,7 @@ import {
   type BoardFingerprintSnapshotV1,
 } from './advisor-timer-intake';
 
-const CLI_ENTRY = fileURLToPath(new URL('../../cli/index.ts', import.meta.url));
+const CLI_ENTRY = fileURLToPath(new URL('../../../cli/index.ts', import.meta.url));
 
 export interface AdvisorTimerPortsV1 extends AttentionQuotaPorts {
   readonly readState: () => AutopilotStateReadV1;

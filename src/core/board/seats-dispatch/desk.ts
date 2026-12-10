@@ -1,6 +1,6 @@
-import type { BoardItemV1, BoardPullRequestV1, BoardSeatTerminalReadV1, BoardTerminalV1, BoardV1 } from '../board-snapshot/board';
-import { branchPullRequests, itemPullRequests, newestActivePullRequest } from '../board-snapshot/pull-requests';
-import { isWorkerSeat, type SeatId } from '../seats-settings';
+import type { BoardItemV1, BoardPullRequestV1, BoardSeatTerminalReadV1, BoardTerminalV1, BoardV1 } from '../board-contract';
+import { branchPullRequests, itemPullRequests, newestActivePullRequest } from '../pull-requests';
+import { SEAT_IDS, isReviewSeat, isWorkerSeat, type SeatId } from '../seats-settings';
 
 /**
  * The room rules of one board: which seats have a desk, the state of a desk,
@@ -15,7 +15,12 @@ export type BoardSeatTerminal = Extract<BoardTerminalV1, { readonly seat_status:
 export const ISSUE_FLOW_WORKER_LIMIT = 8;
 /** Total live worker seats per parent: twice the busy target so waiting (`done`/`idle`) workers can coexist up to 16. */
 export const ISSUE_FLOW_LIVE_WORKER_LIMIT = ISSUE_FLOW_WORKER_LIMIT * 2;
-const STAGE_SEATS: readonly string[] = ['orchestrator', 'advisor'];
+export const STAGE_SEATS: readonly string[] = ['orchestrator', 'advisor'];
+export const REVIEW_SEATS = new Set<string>(SEAT_IDS.filter(isReviewSeat));
+/** Worker and review task seats monitored for quota reset recovery (A23). */
+export const isTaskSeat = (seat: string): boolean => isWorkerSeat(seat) || REVIEW_SEATS.has(seat);
+/** Every seat observed by A22 liveness monitoring, including `orchestrator` and `advisor` (#3796). */
+export const isA22ObservedSeat = (seat: string): boolean => isTaskSeat(seat) || STAGE_SEATS.includes(seat);
 
 /** The desk states in legend order; `unknown` is a seat with no issue and no pull request. `deskState` holds the rule order. */
 export const DESK_STATES = ['blocked', 'error', 'ci_failed', 'ci_pending', 'acceptance_queue', 'no_claim_status', 'coding', 'done', 'idle', 'unknown'] as const;

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { architecturePort, isArchitectureUnavailable, type ArchctxProviderOptions } from '../../../core/architecture/contracts';
-import { bodyLinks } from '../../../core/board/board-snapshot/board';
+import { bodyLinks } from '../../../core/board/board-contract';
 import {
   clusterIssues,
   extractIssueTargetPaths,
@@ -18,8 +18,8 @@ import {
 } from '../../../core/board/source';
 import { normalizeCapabilityPath } from '../../../core/capabilities/registry';
 import { BoardCollectError, type GhInput } from '../collect-gh';
-import { readBlockedBy, readIssueComments, readOpenPullRequests } from './collect-github';
-import { readParent } from './collect-parent';
+import { readBlockedBy, readIssueComments, readOpenPullRequests } from '../github-reads';
+import { readParent } from '../collect-parent';
 import { readPullRequests } from './collect-pull-requests';
 import { readBoardOpenIssues } from './parents';
 

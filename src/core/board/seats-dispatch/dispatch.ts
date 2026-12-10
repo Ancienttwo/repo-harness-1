@@ -1,9 +1,9 @@
 import { ISSUE_FLOW_LIVE_WORKER_LIMIT, isBusyWorkerStatus, parentWorkerCounts } from './desk';
-import { readParkedItem } from '../acceptance-gate/merge';
+import { readParkedItem } from '../merge-hold';
 import { PlanBlockError, canonicalSubjectKey, decodePlanBlock, parsePlanEntrySubject, planOrderUnits, type PlanBlockV3 } from '../plan-block';
 import { activeCloudIssueClaim } from '../protocol-comments';
 import type { QuotaAccount } from './quota';
-import { tierOf, type BoardTier } from '../acceptance-gate/review-rules';
+import { tierOf, type BoardTier } from '../tier';
 import type { SeatOverridesV1 } from './seat-overrides';
 import { effectiveSeatConfig, seatAccount, selectSeatRoute, type RunningWorkersByAccount, type SeatAccountQuotas, type SeatModelCheck, type SeatRouteV1, type SeatSubstitution } from './seat-routing';
 import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from '../seats-settings';

@@ -11,9 +11,9 @@ import {
   type DispatchAdrSourceV1,
   type DispatchIssueDocumentV1,
 } from '../../../core/board/seats-dispatch/dispatch-input';
-import { tierOf, type BoardTier } from '../../../core/board/acceptance-gate/review-rules';
+import { tierOf, type BoardTier } from '../../../core/board/tier';
 import { piSeatStartupFailedMessage } from '../../../core/board/seats-dispatch/pi-seat-startup';
-import type { BoardHostPortsV1 } from '../../../core/board/board-snapshot/board';
+import type { BoardHostPortsV1 } from '../../../core/board/board-contract';
 import { disabledAgySeat, effectiveSeatConfig, formatSeatSubstitution, isSeatProviderUnavailable, rankWorkerPoolFallback, seatAccountQuotas, seatSubstitution, selectSeatRoute, shownModel, workerQuotaEligible, type RunningWorkersByAccount, type SeatAccountQuotas, type SeatRouteV1, type SeatSubstitution } from '../../../core/board/seats-dispatch/seat-routing';
 import { seatModelBlock, seatPoolRoutes, unavailableDefaultSeatReason, type SeatPoolProbe } from '../../../core/board/seats-dispatch/seat-pool';
 import { withSeatLine } from '../../../core/board/seats-dispatch/seat-line';
@@ -34,8 +34,8 @@ import { type AgyProbe } from '../seats-catalog';
 import { readSeatsConfigurationWithProbes } from './seats-configuration';
 import type { BoardCollectInput } from '../collect';
 import { BoardCollectError, runGhText } from '../collect-gh';
-import { readIssueComments, readRepositoryId } from '../board-snapshot/collect-github';
-import { readParent } from '../board-snapshot/collect-parent';
+import { readIssueComments, readRepositoryId } from '../github-reads';
+import { readParent } from '../collect-parent';
 import { ensureWorktreeInputFile } from './worktree-input-file';
 
 type DispatchedV1 = Extract<DispatchDecisionV1, { action: 'dispatch' }>;

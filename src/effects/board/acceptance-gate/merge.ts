@@ -1,4 +1,4 @@
-import type { BoardPullRequestV1, BoardV1 } from '../../../core/board/board-snapshot/board';
+import type { BoardPullRequestV1, BoardV1 } from '../../../core/board/board-contract';
 import { boardMergeDecisions, type BoardMergeDecisionV1 } from '../../../core/board/acceptance-gate/merge';
 import { BoardSourceError } from '../../../core/board/source';
 import { decodeRestPullRequest } from '../../../core/board/source-pull-request';
@@ -10,7 +10,7 @@ import {
 } from '../../publication/merge-executor';
 import { collectBoard, type BoardCollectInput } from '../collect';
 import { BoardCollectError, GhOutputLimitError, readGhJson } from '../collect-gh';
-import { readRepositoryId } from '../board-snapshot/collect-github';
+import { readRepositoryId } from '../github-reads';
 
 export interface BoardMergeInput extends BoardCollectInput {
   /** The pull request to merge; null takes the first eligible one in plan merge order. */

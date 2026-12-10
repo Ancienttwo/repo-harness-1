@@ -17,7 +17,7 @@ import { githubRemoteRepository } from '../../../core/board/source';
 import { resolveGitCommonDirectory } from '../../git/common-directory';
 import { gitExecFileSync, gitSpawnSync, withoutRepositorySelectingGitEnv } from '../../git/runner';
 import { parseWorktreeTopology } from '../../git/worktree-topology';
-import { readLocalRepositoryIdAsync } from '../board-snapshot/collect-github';
+import { readLocalRepositoryIdAsync } from '../github-reads';
 
 export interface CouncilConsultInput {
   readonly cwd: string;

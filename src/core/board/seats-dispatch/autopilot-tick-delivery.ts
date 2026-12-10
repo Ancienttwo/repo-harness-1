@@ -11,11 +11,11 @@ import {
   type AutopilotTickPlanV1,
   type AutopilotTickSkipReason,
 } from '../autopilot';
-import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../board-snapshot/board';
+import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../board-contract';
 import { CREDENTIALS_LABEL, ROUTE_LABEL_PREFIX } from './dispatch';
 import { canonicalSubjectKey, parsePlanEntrySubject } from '../plan-block';
 import type { QuotaReport } from './quota';
-import { tierOf } from '../acceptance-gate/review-rules';
+import { tierOf } from '../tier';
 import type { SeatOverridesV1 } from './seat-overrides';
 import { selectSeatRoute, type SeatAccountQuotas } from './seat-routing';
 import { ROUTING_CLASSES, isWorkerSeat, type RoutingClass, type SeatId, type SeatsConfigV1 } from '../seats-settings';

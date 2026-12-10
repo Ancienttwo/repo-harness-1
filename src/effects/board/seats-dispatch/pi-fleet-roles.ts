@@ -10,7 +10,7 @@ import { PI_SUB_AGENT_DEFAULTS, isSeatScaffoldSubAgent, piSubAgentModel, type Pi
 import { globalConfigurationPath } from '../../configuration/global-configuration';
 import { parseFrontmatter, validateFrontmatter } from '../../terminal/task-role-profiles';
 
-const FLEET_SOURCE_DIR = fileURLToPath(new URL('../../../agents/fleet/', import.meta.url));
+const FLEET_SOURCE_DIR = fileURLToPath(new URL('../../../../agents/fleet/', import.meta.url));
 const READ_ONLY_TOOLS = 'read, grep, find, ls, bash';
 
 export class PiFleetRolesError extends Error {

@@ -1,4 +1,4 @@
-import type { BoardAcceptanceMergeV1 } from '../../../core/board/board-snapshot/board';
+import type { BoardAcceptanceMergeV1 } from '../../../core/board/board-contract';
 import { isAllowedEditPath, readReviewI3Paths, readReviewScopeLineLimit, workflowEditAllowed } from '../../../core/board/acceptance-gate/hazards';
 import type { BoardPullRequestTierEvidenceV1 } from '../../../core/board/acceptance-gate/review-rules';
 import type { BoardPullRequestReadV1 } from '../../../core/board/source';
@@ -6,7 +6,7 @@ import { parsePublicationPolicy, policyFileFromContents, PUBLICATION_POLICY_PATH
 import { parseGeneratedArtifactsBlock } from '../../../core/publication/generated-artifacts';
 import { POLICY_ABSENT, decodeWorkflowPolicy, policyValue } from '../../../core/workflow/policy-schema';
 import type { GhCallResult } from '../collect-gh';
-import type { GhRunner } from '../board-snapshot/keyed-sources';
+import type { GhRunner } from '../github-reads';
 
 type RunGh = (args: readonly string[]) => GhCallResult;
 type RunGhAsync = (args: readonly string[]) => Promise<GhCallResult>;

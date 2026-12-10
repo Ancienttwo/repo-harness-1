@@ -50,7 +50,7 @@ import { decodePlanBlock, PLAN_COMMENT_HEADER, PlanBlockError, planOrderUnits } 
 import { collectBoardAsync, collectBoardThroughAsync } from '../../effects/board/collect';
 import { BoardCollectError, readGhJson, runGhText, type GhCallResult } from '../../effects/board/collect-gh';
 import { readIssueComments, readPrCiRuns, readRepositoryId } from '../../effects/board/board-snapshot/collect-github';
-import { readParent } from '../../effects/board/board-snapshot/collect-parent';
+import { readParent } from '../../effects/board/collect-parent';
 import { readPullRequests } from '../../effects/board/board-snapshot/collect-pull-requests';
 import { createKeyedSources } from '../../effects/board/board-snapshot/keyed-sources';
 import { renderDependencyMigrationPlan } from '../../core/board/board-snapshot/dependency-migration';
@@ -102,7 +102,7 @@ import { withOsc7577WatchLifecycle } from '../../effects/terminal/osc7577';
 import type { BoardCloseoutV1 } from '../../effects/board/closeout';
 import type { DispatchResultV1 } from '../../effects/board/seats-dispatch/dispatch';
 import type { DispatchSkipReason } from '../../core/board/seats-dispatch/dispatch';
-import type { ReviewSkipReason } from '../../core/board/acceptance-gate/review';
+import type { ReviewSkipReason } from '../../core/board/acceptance-gate/review-gate';
 
 interface BoardOptions {
   readonly parent?: string;

@@ -1,24 +1,17 @@
-import { join } from 'node:path';
 import type { AdvisorTimerHostPortsV1 } from '../../../core/board/attention-inbox/attention-delivery';
 import {
-  AUTOPILOT_STATE_RELATIVE_PATH,
   AutopilotError,
   advisorTickCadenceMinutes,
   isAutopilotEnabled,
   type AutopilotQuotaAuthorityV1,
   type AutopilotStateV1,
-  type BoardWorkerCapacityV1,
   type planAdvisorTimerTick,
 } from '../../../core/board/autopilot';
-import type { BoardHostPortsV1 } from '../../../core/board/board-snapshot/board';
-import { busyRepositoryWorkerCount } from '../../../core/board/seats-dispatch/desk';
 import { accountExhaustedResetAt, decodeQuotaReport, type QuotaReport } from '../../../core/board/seats-dispatch/quota';
 import type { SeatOverridesV1 } from '../../../core/board/seats-dispatch/seat-overrides';
 import { effectiveSeatConfig, seatAccount, seatAccountQuotas, seatOnCredits } from '../../../core/board/seats-dispatch/seat-routing';
 import type { SeatId, SeatsConfigV1 } from '../../../core/board/seats-settings';
-import { resolveGitCommonDirectory } from '../../git/common-directory';
-import { configuredGitBinary, withoutRepositorySelectingGitEnv } from '../../git/runner';
-import { readAutopilotStateAtPath, type AutopilotStateReadV1 } from '../seats-dispatch/autopilot-store';
+import type { AutopilotStateReadV1 } from '../seats-dispatch/autopilot-store';
 
 export interface AttentionSeatConfiguration {
   readonly seats: SeatsConfigV1;
@@ -154,28 +147,5 @@ export function checkAdvisorTimerSchedule(
   return { ready: true, scheduleKey, cadenceMs };
 }
 
-/** Reports capacity only when local auto-pilot state and the post-action seat inventory are known. */
-export function readBoardWorkerCapacity(
-  repoRoot: string,
-  repositoryId: string,
-  readTerminals: BoardHostPortsV1['seatTerminals'],
-  env: NodeJS.ProcessEnv = process.env,
-): BoardWorkerCapacityV1 | undefined {
-  let state: AutopilotStateV1;
-  try {
-    const gitEnv = withoutRepositorySelectingGitEnv(env);
-    const commonDir = resolveGitCommonDirectory(repoRoot, configuredGitBinary(gitEnv), undefined, gitEnv);
-    state = readAutopilotStateAtPath(join(commonDir, AUTOPILOT_STATE_RELATIVE_PATH)).state;
-  } catch (error) {
-    // Capacity is optional after cleanup. State decode errors and filesystem failures omit it.
-    if (error instanceof AutopilotError || (error instanceof Error && 'code' in error)) return undefined;
-    throw error;
-  }
-  if (!isAutopilotEnabled(state)) return undefined;
-  const read = readTerminals(repositoryId);
-  if (read.status === 'unavailable') return undefined;
-  const busy = busyRepositoryWorkerCount(read.terminals);
-  const target = state.target_parallel_workers;
-  if (busy >= target) return undefined;
-  return { busy, target, free_slots: target - busy };
-}
+import { readBoardWorkerCapacity } from '../seats-dispatch/autopilot-store';
+export { readBoardWorkerCapacity };

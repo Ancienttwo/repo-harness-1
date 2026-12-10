@@ -1,4 +1,4 @@
-import { GITHUB_REPOSITORY } from '../../../core/board/github-repository';
+import { GITHUB_REPOSITORY } from '../../core/board/github-repository';
 import {
   BOARD_PAGE,
   BOARD_PARENT_COMMENT_LIMIT,
@@ -11,7 +11,7 @@ import {
   mergePrCandidateMeta,
   type BoardParentReadV1,
   type BoardPullRequestCandidateMetaV1,
-} from '../../../core/board/source';
+} from '../../core/board/source';
 import {
   decodeGraphqlParentPageMeta,
   decodeGraphqlParentRead,
@@ -20,11 +20,11 @@ import {
   subIssueBlockedByNextCursor,
   subIssuePaginationNeeds,
   subIssueTimelinePreviousCursor,
-} from '../../../core/board/source-graphql';
-import { isRecord } from '../../../core/evidence/is-record';
-import type { InstallProfile } from '../../../core/skill-surface/plugin-manifest';
-import { ISSUE_TIMELINE_PAGE_SIZE, readIssueTimelinePages } from '../../github/command';
-import { readRecordedInstallProfile } from '../../host-config/install-state';
+} from '../../core/board/source-graphql';
+import { isRecord } from '../../core/evidence/is-record';
+import type { InstallProfile } from '../../core/skill-surface/plugin-manifest';
+import { ISSUE_TIMELINE_PAGE_SIZE, readIssueTimelinePages } from '../github/command';
+import { readRecordedInstallProfile } from '../host-config/install-state';
 import {
   BOARD_GH_CONCURRENCY,
   BoardCollectError,
@@ -39,13 +39,13 @@ import {
   type GhAsyncInput,
   type GhInput,
   type LeafGhAsync,
-} from '../collect-gh';
+} from './collect-gh';
 import {
   readBlockedBy,
   readBlockedByAsync,
   readKnownIssueComments,
   readKnownIssueCommentsAsync,
-} from './collect-github';
+} from './github-reads';
 import {
   GRAPHQL_COMMENT_MAX_PAGES,
   GRAPHQL_COMMENT_PAGE_SIZE,
@@ -61,7 +61,7 @@ import {
   runGraphql,
   runGraphqlAsync,
   type GraphqlVarSpec,
-} from '../collect-graphql';
+} from './collect-graphql';
 
 function validateSubIssues(
   children: readonly ReturnType<typeof decodeRestIssue>[],

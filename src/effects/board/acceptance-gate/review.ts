@@ -1,29 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { BoardPullRequestV1, BoardSeatTerminalReadV1, BoardV1 } from '../../../core/board/board-snapshot/board';
+import type { BoardPullRequestV1, BoardSeatTerminalReadV1, BoardV1 } from '../../../core/board/board-contract';
 import { collectBoard, type BoardCollectInput } from '../collect';
 import { BoardCollectError, runGh, runGhText } from '../collect-gh';
-import { readIssueComments, readRepositoryId } from '../board-snapshot/collect-github';
+import { readIssueComments, readRepositoryId } from '../github-reads';
 import { piSeatStartupFailedMessage } from '../../../core/board/seats-dispatch/pi-seat-startup';
 import {
-  extractOpenReviewPublishThreads,
-  type ReviewPublishThreadSourceV1,
-  isHarnessOwnedReviewInput,
   planReview,
-  renderReviewInputDocument,
-  reviewGateSkip,
   reviewPacket,
   reviewPacketHeader,
   REVIEW_LAUNCH_LINE,
   REVIEW_START_HEADER,
   REVIEW_START_STATUS_HEADER,
   type ReviewDecisionV1,
+  type ReviewSeatStartV1,
+} from '../../../core/board/acceptance-gate/review';
+import {
+  reviewGateSkip,
+} from '../../../core/board/acceptance-gate/review-gate';
+import {
+  extractOpenReviewPublishThreads,
+  type ReviewPublishThreadSourceV1,
+  isHarnessOwnedReviewInput,
+  renderReviewInputDocument,
   type ReviewIssueReadV1,
   type ReviewOpenThreadsStateV1,
-  type ReviewSeatStartV1,
   type ReviewTextReadV1,
-} from '../../../core/board/acceptance-gate/review';
+} from '../../../core/board/acceptance-gate/review-input';
 import type { BoardCommentPageV1 } from '../../../core/board/source';
 import { errorMessage } from '../../../core/evidence/error-message';
 import { isRecord } from '../../../core/evidence/is-record';

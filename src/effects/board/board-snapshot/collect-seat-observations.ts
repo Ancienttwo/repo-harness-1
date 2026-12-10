@@ -1,5 +1,6 @@
 import { ADVISOR_SEAT } from '../../../core/board/seats-dispatch/advisor-seat';
-import { isA22ObservedSeat, STALLED_WORKING_MS } from '../../../core/board/attention';
+import { STALLED_WORKING_MS } from '../../../core/board/attention-constants';
+import { isA22ObservedSeat } from '../../../core/board/seats-dispatch/desk';
 import { seatTerminal, type BoardExecutionV1, type BoardHostPortsV1, type BoardSeatLivenessV1, type BoardSeatTerminalInputV1, type BoardSeatTerminalReadV1, type BoardToolingV1 } from '../../../core/board/board-snapshot/board';
 import { isResetSeat } from '../../../core/board/seats-dispatch/seat-reset';
 import { sha256Hex } from '../../../core/evidence/sha256';

@@ -1,4 +1,4 @@
-import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../board-snapshot/board';
+import type { BoardHostPortsV1, BoardSeatTerminalReadV1 } from '../board-contract';
 import { hasUnredactedSecret } from '../../security/secret-patterns';
 import { HC_LOCAL_ADDRESS } from '../../terminal/hc-address';
 import { ADVISOR_BOSS_COMMANDS, type AdvisorBossCommand } from './advisor-boss-commands';

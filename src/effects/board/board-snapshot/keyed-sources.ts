@@ -19,8 +19,8 @@ const UNSTABLE_BLOCKERS: ReadonlySet<string> = new Set([
   'unresolved_threads', 'unanswered_bot_threads',
 ]);
 
-type GhAnswer = { readonly status: number; readonly stdout: string; readonly stderr?: string };
-export type GhRunner = (args: readonly string[]) => GhAnswer;
+import type { GhAnswer, GhRunner } from '../github-reads';
+export type { GhRunner };
 
 interface Entry<T> {
   readonly value: T;

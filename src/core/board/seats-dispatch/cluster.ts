@@ -3,7 +3,7 @@ import type { Nodes } from 'mdast';
 import { capabilityIdentityFromNodeId } from '../../capabilities/registry';
 import { bundleRouteClass, CREDENTIALS_LABEL, ROUTE_LABEL_PREFIX } from './dispatch';
 import { decodePlanBlockValue, PLAN_BLOCK_KIND, PLAN_BLOCK_PROTOCOL, type PlanOrderEntryV3 } from '../plan-block';
-import { tierOf } from '../acceptance-gate/review-rules';
+import { tierOf } from '../tier';
 import { ROUTING_CLASSES, type RoutingClass } from '../seats-settings';
 import { BoardSourceError } from '../source';
 

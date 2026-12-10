@@ -27,11 +27,11 @@ import {
   reviewRule,
   round3DualFixCheckContext,
   round3FixCheckContext,
-  tierOf,
   type BoardPullRequestTierEvidenceV1,
   type BoardReviewEvidenceV1,
   type FixDeltaInputV1,
 } from '../../core/board/acceptance-gate/review-rules';
+import { tierOf } from '../../core/board/tier';
 import {
   decodeRestIssue,
   type BoardParentReadV1,
@@ -76,7 +76,7 @@ import {
   readKnownIssueCommentsAsync,
   type BaseProtectionReadV1,
 } from './board-snapshot/collect-github';
-import { readParent, readParentWithRunner } from './board-snapshot/collect-parent';
+import { readParent, readParentWithRunner } from './collect-parent';
 import { readPullRequests, readPullRequestsWithRunner } from './board-snapshot/collect-pull-requests';
 import {
   acceptanceMerge,

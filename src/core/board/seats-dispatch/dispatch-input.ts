@@ -1,10 +1,10 @@
 import type { Nodes, Paragraph } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { sha256Hex } from '../../evidence/sha256';
-import { A12_NO_PR_MS } from '../attention';
+import { A12_NO_PR_MS } from '../attention-constants';
 import { planOrderUnits, type PlanBlockV3 } from '../plan-block';
-import { redactReviewInputText } from '../acceptance-gate/review';
-import type { BoardTier } from '../acceptance-gate/review-rules';
+import { redactReviewInputText } from '../redaction';
+import type { BoardTier } from '../tier';
 import type { RoutingClass } from '../seats-settings';
 import {
   BOUNDARY_QUESTION_HEADER, DECISION_HEADER, WRITE_ACCESS, commentId, field, parseDecisionComment,

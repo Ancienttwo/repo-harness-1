@@ -7,7 +7,6 @@ import { ACCEPTANCE_CLAIM_HEADER, claimedRows, highRuleMet, mediumRuleMet, resol
 import { contextReports, joinStatuses, reportStatus } from './review-required-checks';
 import {
   ACCEPTANCE_DISPOSITION_HEADER,
-  BoardSourceError,
   claimStatusTarget,
   commentId,
   field,
@@ -23,67 +22,40 @@ import {
   type BoardRollupContextV1,
   type AcceptanceRowV1,
 } from '../source';
+import type { BoardTier } from '../tier';
 
 export const REVIEW_START_HEADER = 'repo-harness review start';
 export const REVIEW_START_STATUS_HEADER = 'repo-harness review start status';
 
-export type BoardTier = 'low' | 'medium' | 'high';
-const TIER_LABELS: Readonly<Record<string, BoardTier>> = { 'tier:low': 'low', 'tier:medium': 'medium', 'tier:high': 'high' };
 const CLAIM_HEADER = 'repo-harness issue claim';
-export const ACCEPTANCE_RECORD_HEADER = 'repo-harness acceptance record';
-
-/** One required status context of the base protection and the state of its newest check run on the head. */
-export interface BoardRequiredContextV1 {
-  readonly name: string;
-  readonly status: 'success' | 'failure' | 'pending' | 'missing';
-}
-
-/**
- * The join of every required context: `missing` when one has no run, else `pending` when one is not complete, else `failure` when one
- * failed, else `success`. `completed_at` is the newest completion of the failed runs, or of all runs on success. `unavailable`: the
- * protection read of the base gave no context list.
- */
-export type BoardRequiredCheckV1 =
-  | { readonly status: 'success' | 'failure'; readonly completed_at: string; readonly contexts: readonly BoardRequiredContextV1[] }
-  | { readonly status: 'pending' | 'missing'; readonly contexts: readonly BoardRequiredContextV1[] }
-  | { readonly status: 'unavailable'; readonly reason: string };
-
-/** The required status contexts of one base branch, from the `required_status_checks.contexts` of its protection read. */
-export type BoardRequiredContextsV1 =
-  | { readonly status: 'observed'; readonly contexts: readonly string[] }
-  | { readonly status: 'unavailable'; readonly reason: string };
-
-export type BoardAcceptanceV1 =
-  /**
-   * `record`: an acceptance record has a PASS row for the head and no record has a FAIL row for it; an open High or unknown-tier pull request
-   * also needs PASS rows of two distinct claims, one recorded `different-family`; an open Medium one needs one claimed PASS row recorded `different-family` (`acceptor.md` section 2.2). `tier_low`: every closed issue is `tier:low` and the required check passed. */
-  | { readonly status: 'accepted'; readonly via: 'record' | 'tier_low'; readonly accepted_at: string; readonly evidence_url: string }
-  | { readonly status: 'not_accepted' }
-  | { readonly status: 'unknown'; readonly reason: 'acceptance_record_unparsed' | 'comments_truncated'; readonly evidence_url: string | null };
-
-export type BoardSecondReviewV1 = 'not_required' | 'pending' | 'recorded';
-
-/**
- * The verdict of `BoardPullRequestV1.gatekeeper_review`, the relay order of the second review (#2910): the reviewer seat starts for this head
- * only after the seat that is not the reviewer reviewed it. `pass`: a `PASS` row of the head that is not the reviewer's, and no unresolved `FAIL`
- * row of the head that is not the reviewer's. `fail`: such a `FAIL` row. `none`: no `PASS` row of the head that is not the reviewer's. `unknown`: an
- * older comment outside the read, or a record without a table row, can change either answer.
- */
-export type BoardGatekeeperReviewV1 = 'pass' | 'fail' | 'none' | 'unknown';
-
-/**
- * The comment time of the newest acceptance record with a row of each review seat, any subject SHA; null when no record has one.
- * `head` marks the seats with a row for the current PR head.
- * A row belongs to a seat only when GitHub facts on the record, its cited claim, or an unambiguous start marker establish `gatekeeper`
- * or `reviewer` (`acceptanceRowSeat`). Unestablished legacy rows without `Seat:` belong to no seat (`null`).
- * `unknown`: an older comment outside the read, or a record without a table row, can hold a row of any seat.
- */
-export type BoardReviewRecordsV1 =
-  | { readonly status: 'observed'; readonly gatekeeper: string | null; readonly reviewer: string | null; readonly head: Readonly<Record<'gatekeeper' | 'reviewer', boolean>> }
-  | { readonly status: 'unknown'; readonly reason: 'comments_truncated' | 'acceptance_record_unparsed' };
-
-/** The model family of a writer, from `modelFamily` on the `Model:` line of its claim. */
-export type BoardWriterFamily = string;
+import {
+  ACCEPTANCE_RECORD_HEADER,
+  type BoardAcceptanceV1,
+  type BoardGatekeeperReviewV1,
+  type BoardPullRequestTierEvidenceV1,
+  type BoardRequiredCheckV1,
+  type BoardRequiredContextV1,
+  type BoardRequiredContextsV1,
+  type BoardReviewEvidenceV1,
+  type BoardReviewRecordsV1,
+  type BoardSecondReviewV1,
+  type BoardWriterFamily,
+  type CarryHopDeltaFilesV1,
+} from '../board-contract';
+export {
+  ACCEPTANCE_RECORD_HEADER,
+  type BoardAcceptanceV1,
+  type BoardGatekeeperReviewV1,
+  type BoardPullRequestTierEvidenceV1,
+  type BoardRequiredCheckV1,
+  type BoardRequiredContextV1,
+  type BoardRequiredContextsV1,
+  type BoardReviewEvidenceV1,
+  type BoardReviewRecordsV1,
+  type BoardSecondReviewV1,
+  type BoardWriterFamily,
+  type CarryHopDeltaFilesV1,
+};
 
 export const DRAFT_FAST_CHECK_NAMES = Object.freeze([
   'Select test coverage',
@@ -255,12 +227,6 @@ export interface CarryHopV1 {
   readonly to: string;
 }
 
-/** Observed changed files for one carry hop (`from...to`); `files` is null when compare failed, diverged, or truncated. */
-export interface CarryHopDeltaFilesV1 {
-  readonly from: string;
-  readonly to: string;
-  readonly files: readonly string[] | null;
-}
 
 export type FixDeltaInputV1 =
   | readonly string[]
@@ -748,30 +714,6 @@ function sizeExempt(read: BoardPullRequestReadV1, files: readonly string[]): boo
   return read.head_ref === PROJECTION_WRITER_DEFAULT_BRANCH || documentationOnly(files) || files.every(path => path.startsWith('tests/'));
 }
 
-/** The diff evidence of one open pull request that the tier reads beyond its path list. */
-export interface BoardPullRequestTierEvidenceV1 {
-  /** The source path of each renamed file; null when the PR files read failed. Read only while I3 globs exist. */
-  readonly rename_sources: readonly string[] | null;
-  /**
-   * The modified workflow files whose diff the board read at both commits and proved on the workflow edit allowlist
-   * (`workflowEditAllowed`). A failed or incomplete read proves no file, so its `.github/**` hit stays.
-   */
-  readonly cleared_paths: readonly string[];
-  /**
-   * Files touched between a candidate round-1 carry subject and `read.head_sha`, when a single-hop carry candidate exists;
-   * null when compare failed, diverged, or truncated, and undefined when the PR has no single-hop carry candidate.
-   */
-  readonly fix_delta_files?: readonly string[] | null;
-  /** Ordered per-hop changed files for carry chains (R1->R2, direct R2->R3, or multi-hop R1->R2->R3). */
-  readonly fix_delta_hops?: readonly CarryHopDeltaFilesV1[];
-}
-
-/** The review evidence of a board read: the I3 globs of the default-branch policy and the diff evidence of each open pull request. */
-export interface BoardReviewEvidenceV1 {
-  /** `review.i3_paths`; null when the policy read or the value failed. */
-  readonly i3_paths: readonly string[] | null;
-  readonly pull_requests: ReadonlyMap<number, BoardPullRequestTierEvidenceV1>;
-}
 
 /** A closed pull request takes no review, so the board reads no diff evidence for it and its path list alone sets its tier. */
 const NO_DIFF_EVIDENCE: BoardPullRequestTierEvidenceV1 = { rename_sources: [], cleared_paths: [] };
@@ -906,10 +848,4 @@ export function writerAttribution(read: BoardPullRequestReadV1, closes: readonly
     writer_models: Object.freeze([...models]),
     writer_family: families.size === 1 ? ([...families][0] ?? null) : null,
   };
-}
-
-export function tierOf(labels: readonly string[]): BoardTier | null {
-  const tiers = [...new Set(labels.flatMap(label => (TIER_LABELS[label] ? [TIER_LABELS[label]] : [])))];
-  if (tiers.length > 1) throw new BoardSourceError(`an issue carries more than one tier label: ${tiers.join(', ')}`);
-  return tiers[0] ?? null;
 }

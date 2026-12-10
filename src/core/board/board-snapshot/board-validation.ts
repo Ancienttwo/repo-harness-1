@@ -2,7 +2,7 @@ import { GITHUB_REPOSITORY } from '../github-repository';
 import { isMergePark } from '../acceptance-gate/merge';
 import { parseSeatSubstitution } from '../seats-dispatch/seat-routing';
 import type { BoardGatekeeperReviewV1, BoardSecondReviewV1 } from '../acceptance-gate/review-rules';
-import type { BoardAcceptanceMergeV1, BoardItemV1, BoardPullRequestV1, BoardV1 } from './board';
+import type { BoardAcceptanceMergeV1, BoardItemV1, BoardPullRequestV1, BoardV1 } from '../board-contract';
 import { AdvisorPlanBlockError, decodeAdvisorPlanBlockValue } from '../source';
 
 const SECOND_REVIEWS: ReadonlySet<unknown> = new Set<BoardSecondReviewV1>(['not_required', 'pending', 'recorded']);

@@ -168,7 +168,8 @@ export function formatSeatModes(seats: SeatsConfigV1, quota: SeatAccountQuotas):
 export const isSeatProviderUnavailable = (error: unknown): boolean =>
   error instanceof Error && 'code' in error && error.code === 'seat_provider_unavailable';
 
-const SUBSTITUTION_REASONS = ['seat_provider_unavailable', 'Pi exited with unknown provider'] as const;
+import { SUBSTITUTION_REASONS, type SeatSubstitution } from '../board-contract';
+export type { SeatSubstitution };
 const PUBLIC_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export function seatRouteLabel(id: SeatId, seat: SeatConfigV1): string {
@@ -176,12 +177,6 @@ export function seatRouteLabel(id: SeatId, seat: SeatConfigV1): string {
   return [seat.runtime, shownModel(seatConfigField(id, 'model'), seat.model), effort].filter(value => value !== undefined).join(' ');
 }
 
-export interface SeatSubstitution {
-  readonly seat: SeatId;
-  readonly configured: string;
-  readonly used: string;
-  readonly reason: typeof SUBSTITUTION_REASONS[number];
-}
 
 export function seatSubstitution(id: SeatId, configured: SeatConfigV1, used: SeatConfigV1, reason: string): SeatSubstitution {
   return { seat: id, configured: seatRouteLabel(id, configured), used: seatRouteLabel(id, used),

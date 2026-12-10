@@ -7,13 +7,18 @@ import {
   AutopilotError,
   decodeAutopilotState,
   defaultAutopilotState,
+  isAutopilotEnabled,
   recordAdvisorTickState,
   startAutopilotState,
   stopAutopilotState,
   type AutopilotStateV1,
+  type BoardWorkerCapacityV1,
 } from '../../../core/board/autopilot';
+import type { BoardHostPortsV1 } from '../../../core/board/board-contract';
+import { busyRepositoryWorkerCount } from '../../../core/board/seats-dispatch/desk';
 import { publishFileByRename } from '../../atomic-append';
 import { resolveGitCommonDirectory } from '../../git/common-directory';
+import { configuredGitBinary, withoutRepositorySelectingGitEnv } from '../../git/runner';
 import { withExclusiveDirectoryLock } from '../../locking/exclusive-directory-lock';
 import { isSeatResetActive } from './seat-reset-store';
 
@@ -234,4 +239,30 @@ export function readLastBoardDispatchAt(repoRoot: string): string | null {
 export function readLastBoardDispatchAtIfGitRepo(repoRoot: string): string | null {
   if (!hasGitDiscoveryMetadata(repoRoot)) return null;
   return readLastBoardDispatchAt(repoRoot);
+}
+
+/** Reports capacity only when local auto-pilot state and the post-action seat inventory are known. */
+export function readBoardWorkerCapacity(
+  repoRoot: string,
+  repositoryId: string,
+  readTerminals: BoardHostPortsV1['seatTerminals'],
+  env: NodeJS.ProcessEnv = process.env,
+): BoardWorkerCapacityV1 | undefined {
+  let state: AutopilotStateV1;
+  try {
+    const gitEnv = withoutRepositorySelectingGitEnv(env);
+    const commonDir = resolveGitCommonDirectory(repoRoot, configuredGitBinary(gitEnv), undefined, gitEnv);
+    state = readAutopilotStateAtPath(join(commonDir, AUTOPILOT_STATE_RELATIVE_PATH)).state;
+  } catch (error) {
+    // Capacity is optional after cleanup. State decode errors and filesystem failures omit it.
+    if (error instanceof AutopilotError || (error instanceof Error && 'code' in error)) return undefined;
+    throw error;
+  }
+  if (!isAutopilotEnabled(state)) return undefined;
+  const read = readTerminals(repositoryId);
+  if (read.status === 'unavailable') return undefined;
+  const busy = busyRepositoryWorkerCount(read.terminals);
+  const target = state.target_parallel_workers;
+  if (busy >= target) return undefined;
+  return { busy, target, free_slots: target - busy };
 }

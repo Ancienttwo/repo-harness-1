@@ -23,11 +23,10 @@ import {
   round3DualFixCheckContext,
   round3FixCheckContext,
   secondReview,
-  tierOf,
   writerAttribution,
-  type BoardTier,
   type FixDeltaInputV1,
 } from '../acceptance-gate/review-rules';
+import { tierOf, type BoardTier } from '../tier';
 import {
   issueClaim,
   newestProtocolComment,
@@ -48,7 +47,7 @@ import type {
   BoardItemV1,
   BoardPathOwnersV1,
   BoardPullRequestV1,
-} from './board';
+} from '../board-contract';
 
 const CLAIM_STATUS_HEADER = 'repo-harness issue claim status';
 

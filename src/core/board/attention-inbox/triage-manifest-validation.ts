@@ -1,4 +1,4 @@
-import type { BoardTier } from '../acceptance-gate/review-rules';
+import type { BoardTier } from '../tier';
 import { ROUTING_CLASSES, type RoutingClass } from '../seats-settings';
 import type { TriageManifestDuplicate, TriageManifestIssue } from './triage-apply';
 
