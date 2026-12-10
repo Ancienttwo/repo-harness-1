@@ -7,7 +7,7 @@ import {
 } from "@rh/core/operator/runtime-status";
 import { formatRelativeAge, t } from "../../i18n";
 import { Alert, AlertDescription, AlertTitle, Badge, Card, CardHeader, CardTitle } from "../../ui";
-import { CommandLine } from "../tools/ToolsPage";
+import { CommandLine } from "../../components/CommandLine";
 
 export const HC_RESTART_COMMAND = "hc server restart";
 export const hcRepairCommands = (min: string) =>

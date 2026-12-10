@@ -130,22 +130,15 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Node selection on a canvas | The canvas redraws the selection at once; the inspector swaps its content | Identical |
 | Map refresh, layer and lens change | Instant re-render of the canvas marks and the inspector; the side summary keeps the layer it opened with (`LayerSummary`, as on main) | Identical |
 
-### Rules and docs motion inventory (`app/features/rules/`: `RulesPage`, `RulesCandidateDrawer`; `app/features/docs/`: `DocsPage`, `DocsMarkdown`)
+### Docs motion inventory (`app/features/docs/`: `DocsPage`, `DocsMarkdown`)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Candidates / Ledger switch | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
-| Candidate row hover and press | `Item` (`outline`) `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`); a `warning` badge and a link on the row keep 4.5:1 under both | `motion-reduce:transition-none` |
-| Evidence list disclosure | Instant re-render of the rows; the chevron swaps `chevron-right` / `chevron-down` | Identical |
-| Candidate drawer open and close | `Sheet` on `ModalLayer`: the layer fades (`dialogAnimation()`) | No fade (`animation="none"`) |
-| Action switch in the drawer | `Button` `selected`: `motion.color` to `bg-accent`; instant swap of the action body | `motion-reduce:transition-none` |
-| Route pick | `RadioGroupItem` `motion.color` hover wash; the dot appears in place | `motion-reduce:transition-none` |
-| Submit and reconcile | `Button` `loading`: a `Spinner` before the label while the write runs | The spinner stops turning |
-| Copy (prompt, Mermaid, diagram source) | `Button` `motion.press`; the label swaps to `Copied` / `Copy failed` for 1.8 s | Scale clamps to `1`, no transition; the label swap stays |
-| Write result, ledger and refusal notices | `Alert` appears in place, no motion | Identical |
+| Copy (Mermaid, diagram source) | `Button` `motion.press`; the label swaps to `Copied` / `Copy failed` for 1.8 s | Scale clamps to `1`, no transition; the label swap stays |
+| Refusal notices | `Alert` appears in place, no motion | Identical |
 | Docs tree folder toggle | `Button` (`ghost`) `motion.color`; the chevron swaps and the children appear in place | `motion-reduce:transition-none` |
 | Docs file pick | `Button` (`ghost`) `selected`: `motion.color` to `bg-accent`; instant swap of the preview | `motion-reduce:transition-none` |
-| Reads in flight (rules, docs tree, docs file) | `Spinner` (`animate-spin` on `loader-circle`) | The spinner stops turning |
+| Reads in flight (docs tree, docs file) | `Spinner` (`animate-spin` on `loader-circle`) | The spinner stops turning |
 | Mermaid and diagram images | Instant swap from the status text to the image; while an image is pending or stale, the diagram check re-polls every 5 s with no motion | Identical |
 | Theme switch in the docs preview | Mermaid redraws in the new appearance; instant swap | Identical |
 
@@ -222,11 +215,11 @@ Covers `ArchitectureWorkspace`, `ArchitectureHistory`, `ArchitectureLayers`, `Ar
 | Copy command or prompt text | `CopyButton`: instant swap to `check` and "Copied" (or "Copy failed"), back after 1.8 s | Identical |
 | Layer size bars | `Progress` at a fixed value, no animation | Identical |
 
-### System, agent settings, CLI and tools motion inventory (`app/features/system/`, `settings/`, `cli/`, `tools/`, #4110 b6)
+### System, agent settings and tool catalog motion inventory (`app/features/system/`, `settings/`, `app/components/ToolGroup.tsx`, #4110 b6)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Reporting language choice (System) and kind filter (Tools) | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; `TabsTrigger` labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
+| Reporting language choice (System) | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; `TabsTrigger` labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
 | Theme and UI language buttons (System), Discard, Reload | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Theme and UI language switch | Instant re-render of the copy and tokens | Identical |
 | Docs and review use toggles on a runtime row | `Button` `outline` `sm` with `selected` (`selected:bg-accent`, dark `selected:bg-input`); `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
@@ -234,12 +227,8 @@ Covers `ArchitectureWorkspace`, `ArchitectureHistory`, `ArchitectureLayers`, `Ar
 | Default docs runtime choice | `RadioGroupItem` `motion.color` hover wash; the dot appears in place | `motion-reduce:transition-none` |
 | Save agent settings, idle | `Button` `motion.press` and `motion.color` | Scale clamps to `1`, no transition |
 | Save agent settings | `Button` `loading`: a `Spinner` before the label while the write runs; the label says `Saving…` | The spinner stops turning |
-| Agent settings, notify relay and CLI inventory loading | `Spinner` with its label | The spinner stops turning |
-| Collector, language, runtime, notify and CLI badges; saved words; refusal, stale and version-mismatch alerts | Instant re-render on the next snapshot or answer | Identical |
-| CLI uninstall disclosure | `Button` `ghost` with `expanded`: `motion.press` and `motion.color`; the chevron swaps (`chevron-right` / `chevron-down`); the steps appear in the same layout pass | Scale clamps to `1`, no transition; the swap stays |
-| Tool row hover and press | `Item` with `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
-| Tool search field | `Input` field frame `motion.color` and the focus ring | No transition |
-| Search and filter results | Instant re-render of the groups | Identical |
-| Tool detail open and close | `Sheet` on `ModalLayer`: the layer fades (`dialogAnimation()`) | No fade (`animation="none"`) |
-| External links (upstream, docs, GitHub repository) | `Button` `link`: no hover change; the underline and the `link` color mark it | Identical |
+| Agent settings and notify relay loading | `Spinner` with its label | The spinner stops turning |
+| Collector, language, runtime and notify badges; saved words; refusal, stale and version-mismatch alerts | Instant re-render on the next snapshot or answer | Identical |
+| Tool row hover and press (opens the upstream page in the browser) | `Item` with `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
+| External links | `Button` `link`: no hover change; the underline and the `link` color mark it | Identical |
 | Copy feedback on a command line (`Copy` → `Copied` / `Copy failed`, back after 1.8 s) | Instant label and icon swap; the copy `Button` keeps `motion.press` and `motion.color` | Scale clamps to `1`, no transition |

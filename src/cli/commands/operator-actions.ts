@@ -30,9 +30,6 @@ import {
 import type { OperatorAntigravityAcpAdapter } from '../../effects/operator/antigravity-acp-route';
 import { acquireRuntimeTransactionLock, globalRuntimeScope } from '../../effects/locking/runtime-transaction-lock';
 import { ExclusiveLockContentionError } from '../../effects/locking/exclusive-directory-lock';
-import { readRepoHarnessRegistryStrictSnapshot } from '../../effects/repo-registry';
-import type { CliUsageSource } from '../../effects/setup/cli-inventory';
-import { HOOK_EVENT_TELEMETRY_PATH } from '../hook/event-telemetry';
 import { OPERATOR_SERVER_PROTOCOL, OperatorServerError, runCleanupInvestigationJob, startOperatorServer, type CleanupReviewHost, type OperatorLanguageSettingsAdapter, type OperatorServerOptions } from '../../effects/operator/server';
 export type { CleanupReviewHost } from '../../effects/operator/server';
 import { OPERATOR_DEFAULT_HOST, OPERATOR_DEFAULT_MAX_CONCURRENCY, OPERATOR_DEFAULT_PORT, OPERATOR_DEFAULT_TIMEOUT_MS } from '../../core/review/operator-console-port';
@@ -113,11 +110,6 @@ function outputOperatorError(error: unknown): void {
     || (error instanceof OperatorServerError && error.code === 'invalid_argument');
   process.stderr.write(`${JSON.stringify({ ok: false, error: invalid ? 'invalid_argument' : 'operator_server_unavailable', message })}\n`);
   process.exitCode = invalid ? 2 : 1;
-}
-
-/** Agent use for the CLI inventory: the hook telemetry of every registered repository. An invalid registry fails the cycle. */
-function registeredHookTelemetry(): readonly CliUsageSource[] {
-  return readRepoHarnessRegistryStrictSnapshot().repos.map(repo => ({ repo_root: repo.path, telemetry_path: HOOK_EVENT_TELEMETRY_PATH }));
 }
 
 export function createOperatorLanguageSettings(
@@ -491,8 +483,8 @@ export function createOperatorAntigravityAcpAdapter(env: NodeJS.ProcessEnv = pro
  * Start the local server and keep the CLI alive until an interrupt signal, or
  * until stdin reaches EOF when `exit_on_stdin_close` is set: a parent that is
  * killed leaves the child one last signal to read, its own closed pipe.
- * `serve` owns the background Dev Activity, setup, notify, Bot access, CLI
- * inventory, docs, tests and rules collectors; the server stops them on close.
+ * `serve` owns the background Dev Activity, setup, notify, Bot access, docs
+ * and tests collectors; the server stops them on close.
  */
 export async function runOperatorServe(options: OperatorServeOptions): Promise<void> {
   const server = await startOperatorServer({
@@ -506,11 +498,9 @@ export async function runOperatorServe(options: OperatorServeOptions): Promise<v
     bot_access_collector: true,
     docs_collector: true,
     tests_collector: true,
-    rules_collector: true,
     execution_collector: true,
     worktree_collector: true,
     architecture_map_collector: true,
-    cli_inventory_collector: { usage_sources: registeredHookTelemetry },
   });
   process.stdout.write(`${JSON.stringify({ url: server.url, write_token: server.write_token, protocol: OPERATOR_SERVER_PROTOCOL })}\n`);
   const stdin = process.stdin;

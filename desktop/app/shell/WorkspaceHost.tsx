@@ -1,24 +1,17 @@
 import { computed, effect, signal, View } from "nsh";
 import type { OperatorStore } from "../api/client";
-import {
-  RULES_LEDGER_ITEM,
-  rulesCandidateId,
-} from "../api/location";
 import { createSnapshotLoader } from "../api/observation";
 import { AntigravityAcpPage } from "../features/antigravity-acp/AntigravityAcpPage";
 import { ArchitectureWorkspace } from "../features/architecture/ArchitectureWorkspace";
 import { BoardPage } from "../features/board/BoardPage";
 import { BotsPage } from "../features/bots/BotsPage";
-import { CliPage } from "../features/cli/CliPage";
 import { DocsPage } from "../features/docs/DocsPage";
 import { HomePage } from "../features/home/HomePage";
 import { RepositoriesPage } from "../features/repositories/RepositoriesPage";
-import { RulesPage } from "../features/rules/RulesPage";
 import { AgentsPage, HooksPage, SkillsPage } from "../features/setup/SetupPages";
 import { fetchSetupSnapshot } from "../features/setup/setup-api";
 import { SystemPage } from "../features/system/SystemPage";
 import { TestsPage } from "../features/tests/TestsPage";
-import { ToolsPage } from "../features/tools/ToolsPage";
 import { WorktreesPage } from "../features/worktrees/WorktreesPage";
 import { fetchWorktrees } from "../features/worktrees/worktrees-api";
 
@@ -32,7 +25,7 @@ export interface WorkspaceHostProps {
 
 /**
  * Primary workspace router inside the native NSH shell.
- * Routes all 16 operator workspaces to native NSH components.
+ * Routes all 13 operator workspaces to native NSH components.
  */
 export function WorkspaceHost(props: WorkspaceHostProps) {
   const loc = props.store.location;
@@ -167,9 +160,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
           loading={setupPending()}
           failedReason={setupFailedReason()}
           refreshFailed={setupLoader.data() !== null && setupLoader.error() !== null}
-          onOpenTool={(id) =>
-            props.store.navigate({ workspace: "tools", module: null, item: id })
-          }
         />
       </If>
 
@@ -179,16 +169,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
           loading={setupPending()}
           failedReason={setupFailedReason()}
           refreshFailed={setupLoader.data() !== null && setupLoader.error() !== null}
-        />
-      </If>
-
-      <If when={workspace() === "cli"}>
-        <CliPage
-          origin={props.origin}
-          refreshTick={props.store.refreshTick()}
-          onOpenTool={(id) =>
-            props.store.navigate({ workspace: "tools", module: null, item: id })
-          }
         />
       </If>
 
@@ -207,31 +187,12 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         />
       </If>
 
-      <If when={workspace() === "rules"}>
-        <RulesPage
-          repositoryId={props.store.selectedRepoId()}
-          origin={props.origin}
-          refreshTick={props.store.refreshTick()}
-          segment={loc().item === RULES_LEDGER_ITEM ? "ledger" : "candidates"}
-          candidateId={rulesCandidateId(loc().item)}
-          onOpen={props.store.navigate}
-        />
-      </If>
-
       <If when={workspace() === "system"}>
         <SystemPage
           devActivity={props.store.devActivity()}
           origin={props.origin}
           version={props.version}
           refreshTick={props.store.refreshTick()}
-        />
-      </If>
-
-      <If when={workspace() === "tools"}>
-        <ToolsPage
-          toolId={loc().item}
-          onOpen={(id) => props.store.navigate({ workspace: "tools", module: null, item: id })}
-          onClose={() => props.store.navigate({ workspace: "tools", module: null, item: null })}
         />
       </If>
 

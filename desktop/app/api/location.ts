@@ -1,5 +1,3 @@
-import { TOOL_CATALOG } from "@rh/core/tools/catalog";
-
 export const CAPABILITY_ID = /^capability\.[a-z0-9-]+(\.[a-z0-9-]+)+$/u;
 
 export const WORKSPACES = [
@@ -12,13 +10,10 @@ export const WORKSPACES = [
   { id: "antigravity-acp", group: "setup" },
   { id: "skills", group: "setup" },
   { id: "hooks", group: "setup" },
-  { id: "cli", group: "setup" },
   { id: "bots", group: "setup" },
   { id: "architecture", group: "observe" },
   { id: "tests", group: "observe" },
-  { id: "rules", group: "observe" },
   { id: "system", group: "observe" },
-  { id: "tools", group: "observe" },
 ] as const;
 
 export type NavWorkspace = (typeof WORKSPACES)[number]["id"];
@@ -30,7 +25,7 @@ export interface WorkspaceLocation {
   readonly workspace: Workspace;
   /** `#architecture/<cap>` selects a module. */
   readonly module: string | null;
-  /** Page subject (`#board/office/...`, `#tools/<id>`, `#docs/<path>`, `#rules/ledger`). */
+  /** Page subject (`#board/office/...`, `#docs/<path>`). */
   readonly item: string | null;
 }
 
@@ -139,18 +134,6 @@ function decodeItem(value: string): string | null {
     : null;
 }
 
-export const RULES_LEDGER_ITEM = "ledger";
-const RULES_CANDIDATE_ITEM = /^candidate\/([0-9a-f]{64})$/u;
-
-export const rulesCandidateLocation = (candidateId: string): WorkspaceLocation => ({
-  workspace: "rules",
-  module: null,
-  item: `candidate/${candidateId}`,
-});
-
-export const rulesCandidateId = (item: string | null): string | null =>
-  item === null ? null : (RULES_CANDIDATE_ITEM.exec(item)?.[1] ?? null);
-
 /** Parses `#workspace/...` or bare `workspace/...` fragment. Unknown/malformed falls to DEFAULT_LOCATION. */
 export function parseWorkspaceLocation(fragment: string): WorkspaceLocation {
   const [name, parameter, ...rest] = fragment.replace(/^#/u, "").split("/");
@@ -173,25 +156,11 @@ export function parseWorkspaceLocation(fragment: string): WorkspaceLocation {
     const place = boardPlace(item);
     return place === null ? DEFAULT_LOCATION : boardLocation(place);
   }
-  if (name === "rules") {
-    if (parameter === undefined) return { workspace: "rules", module: null, item: null };
-    if (parameter === RULES_LEDGER_ITEM && rest.length === 0) {
-      return { workspace: "rules", module: null, item: RULES_LEDGER_ITEM };
-    }
-    const candidate = rulesCandidateId([parameter, ...rest].join("/"));
-    return candidate === null ? DEFAULT_LOCATION : rulesCandidateLocation(candidate);
-  }
   if (rest.length > 0) return DEFAULT_LOCATION;
   if (name === "architecture") {
     if (parameter === undefined) return { workspace: "architecture", module: null, item: null };
     return CAPABILITY_ID.test(parameter)
       ? { workspace: "architecture", module: parameter, item: null }
-      : DEFAULT_LOCATION;
-  }
-  if (name === "tools") {
-    if (parameter === undefined) return { workspace: "tools", module: null, item: null };
-    return TOOL_CATALOG.tools.some((tool) => tool.id === parameter)
-      ? { workspace: "tools", module: null, item: parameter }
       : DEFAULT_LOCATION;
   }
   const entry = WORKSPACES.find((workspace) => workspace.id === name);
@@ -203,8 +172,6 @@ export function parseWorkspaceLocation(fragment: string): WorkspaceLocation {
 export function workspaceFragment({ workspace, module, item }: WorkspaceLocation): string {
   if (workspace === "board") return item === null ? "board" : `board/${item}`;
   if (workspace === "architecture" && module !== null) return `architecture/${module}`;
-  if (workspace === "tools" && item !== null) return `tools/${item}`;
-  if (workspace === "rules" && item !== null) return `rules/${item}`;
   if (workspace === "docs" && item !== null) {
     return `docs/${item.split("/").map(encodeURIComponent).join("/")}`;
   }

@@ -32,7 +32,7 @@ import {
   type BadgeVariant,
   type IconName,
 } from "../../ui";
-import { KeyValue } from "../tools/ToolsPage";
+import { KeyValue } from "../../components/KeyValue";
 import { NotifyStatusCard } from "./NotifyStatusCard";
 import { RuntimeBadges } from "./RuntimeBadges";
 

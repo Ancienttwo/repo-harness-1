@@ -1,19 +1,17 @@
 import "../theme/fonts";
 import { mount, signal, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { rulesCandidateId, type WorkspaceLocation } from "../api/location";
+import type { WorkspaceLocation } from "../api/location";
 import type { DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import type { AntigravityAcpStatusV1 } from "@rh/core/operator/antigravity-acp";
 import type { BotAccessSnapshotV1 } from "@rh/core/operator/bot-access";
 import type { SlackReviewsSnapshotV1 } from "@rh/core/operator/slack-review";
-import type { CliInventorySnapshotV1 } from "@rh/core/setup/cli-inventory";
 import type { SetupSnapshotV2 } from "@rh/core/setup/types";
 import type { AgentsSettingsV1 } from "@rh/core/board/agents-settings";
 import { DEFAULT_SEATS_CONFIG, SEAT_IDS, type SeatsSettingsV1 } from "@rh/core/board/seats-settings";
 import type { SeatOverridesResponseV1 } from "@rh/core/board/seat-overrides";
 import type { QuotaReport } from "@rh/core/board/quota";
-import type { RulesSnapshotV1 } from "@rh/core/operator/rules";
 import type { BoardV1 } from "@rh/core/board/board";
 import type { BoardParentsV1, BoardSeatsV1 } from "@rh/core/board/parents";
 import { Button } from "../ui";
@@ -25,8 +23,6 @@ import {
   createSeatsSettingsForm,
 } from "../features/board/seats-api";
 import { BotsPage } from "../features/bots/BotsPage";
-import { CliPage } from "../features/cli/CliPage";
-import { RulesPage, type RulesSegment } from "../features/rules/RulesPage";
 import { createAgentsSettingsForm } from "../features/settings/settings-api";
 import { AgentsPage, HooksPage, SkillsPage } from "../features/setup/SetupPages";
 
@@ -309,36 +305,6 @@ const SAMPLE_ACP: AntigravityAcpStatusV1 = {
   },
 };
 
-const SAMPLE_CLI: CliInventorySnapshotV1 = {
-  projection_version: "repo-harness.cli-inventory.v1",
-  status: "ready",
-  reason: null,
-  collected_at: "2026-12-04T10:00:00.000Z",
-  entries: [
-    {
-      id: "npm:ripgrep-bin",
-      source: "brew",
-      package: "ripgrep",
-      version: "14.1.0",
-      commands: ["rg"],
-      location: "~/homebrew/bin",
-      size_bytes: 5_400_000,
-      last_used_at: "2026-12-04T09:00:00.000Z",
-      unused: false,
-      github: {
-        repo: "BurntSushi/ripgrep",
-        candidates: [],
-        monorepo: false,
-        stars: 49000,
-        archived: false,
-        moved: false,
-      },
-      deprecated: false,
-      uninstall: null,
-    },
-  ],
-};
-
 const SAMPLE_BOT_ACCESS: BotAccessSnapshotV1 = {
   protocol: 2,
   kind: "operator_bot_access",
@@ -405,56 +371,6 @@ const SAMPLE_REVIEWS: SlackReviewsSnapshotV1 = {
   truncated: false,
   collected_at: "2026-12-04T10:00:00.000Z",
   threads: [],
-};
-
-const CANDIDATE_ID = "c".repeat(64);
-const SAMPLE_RULES: RulesSnapshotV1 = {
-  protocol: 1,
-  kind: "operator_rules",
-  repository_id: REPO_ID,
-  collected_at: "2026-12-04T10:00:00.000Z",
-  herdr: "ready",
-  routes: [
-    { class: "important_deep", seat: "worker-deep", runtime: "codex", model: "gpt-6.2-sol" },
-  ],
-  prompts: [
-    {
-      candidate_id: CANDIDATE_ID,
-      route: "important_deep",
-      prompt: "Enforce no-silent-catch guard in operator handlers",
-    },
-  ],
-  status: {
-    kind: "repo-harness.rules.status",
-    protocol: 1,
-    repository_id: REPO_ID,
-    ledger: {
-      head: "a".repeat(40),
-      blob: "b".repeat(40),
-      dirty: false,
-      path: "tasks/lessons.md",
-      valid: true,
-      entries: 2,
-      field_errors: [],
-      evidence_errors: [],
-    },
-    themes: [
-      {
-        key: "theme-no-silent-catch",
-        theme: "no-silent-catch",
-        name: "No silent catches",
-        prevention_rule: "Surface structured error codes on decode failures",
-        why: "Silent catches hide contract drift",
-        correction_sources: ["review"],
-        seen: 2,
-        enforced_by: "judgment",
-        promoted: null,
-        lines: [12, 34],
-        governance: "judgment_unpromoted",
-        actions: [{ kind: "enforce", candidate_id: CANDIDATE_ID, task: null }],
-      },
-    ],
-  },
 };
 
 const SAMPLE_PARENTS: BoardParentsV1 = {
@@ -530,7 +446,7 @@ const SAMPLE_BOARD: BoardV1 = {
       merged_at: null,
       closes: [501],
       refs: [],
-      files: ["app/features/rules/RulesPage.tsx"],
+      files: ["app/features/board/BoardPage.tsx"],
       cleared_hazard_paths: [],
       required_check: {
         status: "success",
@@ -564,16 +480,13 @@ const SAMPLE_BOARD: BoardV1 = {
   tooling: { hc: { status: "unavailable", reason: "hc_missing" }, herdr_app: { status: "not_pinned" } },
 };
 
-type Tab = "agents" | "skills" | "hooks" | "acp" | "cli" | "bots" | "rules" | "board";
+type Tab = "agents" | "skills" | "hooks" | "acp" | "bots" | "board";
 
 function Batch3BTestRoot() {
   const tab = signal<Tab>("agents");
   const setupReady = signal(false);
-  const rulesSegment = signal<RulesSegment>("candidates");
-  const rulesCandidate = signal<string | null>(null);
   const boardItem = signal<string | null>(null);
   const seatsUnavailable = signal(false);
-  const openedTools = signal(0);
 
   const sharedSaves = signal(0);
   const agentsForm = createAgentsSettingsForm(
@@ -604,10 +517,7 @@ function Batch3BTestRoot() {
   );
 
   const handleOpen = (next: WorkspaceLocation) => {
-    if (next.workspace === "rules") {
-      rulesSegment.set(next.item === "ledger" ? "ledger" : "candidates");
-      rulesCandidate.set(rulesCandidateId(next.item));
-    } else if (next.workspace === "board") {
+    if (next.workspace === "board") {
       boardItem.set(next.item);
     }
   };
@@ -620,9 +530,7 @@ function Batch3BTestRoot() {
           <Button testID="switch-skills" variant="outline" size="sm" onPress={() => tab.set("skills")}>Skills</Button>
           <Button testID="switch-hooks" variant="outline" size="sm" onPress={() => tab.set("hooks")}>Hooks</Button>
           <Button testID="switch-acp" variant="outline" size="sm" onPress={() => tab.set("acp")}>ACP</Button>
-          <Button testID="switch-cli" variant="outline" size="sm" onPress={() => tab.set("cli")}>CLI</Button>
           <Button testID="switch-bots" variant="outline" size="sm" onPress={() => tab.set("bots")}>Bots</Button>
-          <Button testID="switch-rules" variant="outline" size="sm" onPress={() => tab.set("rules")}>Rules</Button>
           <Button testID="switch-board" variant="outline" size="sm" onPress={() => tab.set("board")}>Board</Button>
           <Button
             testID="toggle-seats-unavailable"
@@ -674,7 +582,6 @@ function Batch3BTestRoot() {
               loading={false}
               failedReason={null}
               refreshFailed={false}
-              onOpenTool={() => openedTools.update((n) => n + 1)}
             />
           </If>
 
@@ -691,33 +598,12 @@ function Batch3BTestRoot() {
             <AntigravityAcpPage origin={null} refreshTick={0} initialStatus={SAMPLE_ACP} />
           </If>
 
-          <If when={tab() === "cli"}>
-            <CliPage
-              origin={null}
-              refreshTick={0}
-              initialSnapshot={SAMPLE_CLI}
-              onOpenTool={() => openedTools.update((n) => n + 1)}
-            />
-          </If>
-
           <If when={tab() === "bots"}>
             <BotsPage
               origin={null}
               refreshTick={0}
               initialAccess={SAMPLE_BOT_ACCESS}
               initialReviews={SAMPLE_REVIEWS}
-            />
-          </If>
-
-          <If when={tab() === "rules"}>
-            <RulesPage
-              repositoryId={REPO_ID}
-              origin={null}
-              refreshTick={0}
-              segment={rulesSegment()}
-              candidateId={rulesCandidate()}
-              onOpen={handleOpen}
-              initialRead={{ state: "ok", snapshot: SAMPLE_RULES }}
             />
           </If>
 

@@ -18,13 +18,10 @@ const WORKSPACE_TITLE_KEY: Readonly<Record<Workspace, OperatorMessageKey>> = {
   "antigravity-acp": "nav.antigravity-acp",
   skills: "nav.skills",
   hooks: "nav.hooks",
-  cli: "nav.cli",
   bots: "nav.bots",
   architecture: "nav.architecture",
   tests: "nav.tests",
-  rules: "nav.rules",
   system: "nav.system",
-  tools: "nav.tools",
 };
 
 export interface OperatorHeaderProps {

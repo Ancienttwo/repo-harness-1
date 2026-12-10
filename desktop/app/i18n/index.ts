@@ -11,10 +11,8 @@ import * as docs from "./docs";
 import * as tools from "./tools";
 import * as setup from "./setup";
 import * as antigravityAcp from "./antigravity-acp";
-import * as cli from "./cli";
 import * as home from "./home";
 import * as tests from "./tests";
-import * as rules from "./rules";
 import * as system from "./system";
 import * as worktrees from "./worktrees";
 import * as skills from "./skills";
@@ -38,10 +36,8 @@ const en = {
   ...tools.en,
   ...setup.en,
   ...antigravityAcp.en,
-  ...cli.en,
   ...home.en,
   ...tests.en,
-  ...rules.en,
   ...system.en,
   ...worktrees.en,
   ...skills.en,
@@ -65,10 +61,8 @@ const zh: Readonly<Record<OperatorMessageKey, string>> = {
   ...tools.zh,
   ...setup.zh,
   ...antigravityAcp.zh,
-  ...cli.zh,
   ...home.zh,
   ...tests.zh,
-  ...rules.zh,
   ...system.zh,
   ...worktrees.zh,
   ...skills.zh,

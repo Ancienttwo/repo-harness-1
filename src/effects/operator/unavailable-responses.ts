@@ -1,6 +1,5 @@
 import type { NotifyUnavailableReason } from '../../core/operator/notify-status';
 import type { TestsUnavailableReason } from '../../core/operator/tests';
-import type { RulesUnavailableReason } from '../../core/operator/rules';
 import type { ArchitectureMapUnavailableV1 } from '../../core/operator/architecture-map';
 import type { ExecutionStateUnavailableReason } from '../../core/operator/execution-state';
 import type { TaskMessagesRefusal } from '../../core/operator/task-messages';
@@ -32,14 +31,6 @@ export const TESTS_UNAVAILABLE: Readonly<Record<TestsUnavailableReason, { readon
   artifact_too_large: { status: 503, message: 'A test artifact is larger than the collector reads.', next_action: 'Check the size of the junit-daily and test-projection artifacts.' },
   artifact_download_failed: { status: 503, message: 'A test artifact could not be downloaded.', next_action: 'Check `gh auth status`, then wait for the next collection.' },
   tests_invalid: { status: 503, message: 'The test results failed validation.', next_action: OPERATOR_DIAGNOSTIC_ACTION },
-};
-
-export const RULES_UNAVAILABLE: Readonly<Record<RulesUnavailableReason, { readonly status: number; readonly message: string; readonly next_action: string }>> = {
-  rules_pending: { status: 503, message: 'The rules status is not collected yet.', next_action: 'Retry in a minute.' },
-  registry_unavailable: { status: 503, message: 'The repository registry is unreadable.', next_action: OPERATOR_REGISTRY_ACTION },
-  repository_not_found: { status: 404, message: 'No registered repository has this id.', next_action: OPERATOR_ADOPT_ACTION },
-  rules_command_failed: { status: 503, message: 'The rules status command failed.', next_action: OPERATOR_DIAGNOSTIC_ACTION },
-  rules_invalid: { status: 503, message: 'The rules status failed validation.', next_action: OPERATOR_DIAGNOSTIC_ACTION },
 };
 
 const ARCHITECTURE_MAP_RETRY = 'Wait for the next collection in 5 minutes.';

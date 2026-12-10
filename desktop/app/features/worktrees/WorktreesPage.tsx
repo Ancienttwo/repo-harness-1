@@ -36,7 +36,8 @@ import {
   Spinner,
   type BadgeVariant,
 } from "../../ui";
-import { CleanupPlanReview, KeyValue } from "./CleanupPlanReview";
+import { KeyValue } from "../../components/KeyValue";
+import { CleanupPlanReview } from "./CleanupPlanReview";
 import {
   allWorktrees,
   cleanupCommand,

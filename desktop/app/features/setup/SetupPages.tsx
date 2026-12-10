@@ -29,6 +29,7 @@ import {
   type SetupSkill,
   type SetupSnapshotV2,
 } from "@rh/core/setup/types";
+import { ToolGroup } from "../../components/ToolGroup";
 import { t, type OperatorMessageKey } from "../../i18n";
 import { FONT_DISPLAY } from "../../theme/fonts";
 import type { SemanticTone } from "../../theme/tokens";
@@ -73,7 +74,6 @@ import {
 } from "../board/SeatsPage";
 import { AgentSettings, HostRuntimeControls } from "../settings/SettingsPage";
 import { createAgentsSettingsForm, type AgentsSettingsForm } from "../settings/settings-api";
-import { ToolGroup } from "../tools/ToolsPage";
 import {
   hostCommand,
   hostSentence,
@@ -858,7 +858,6 @@ export interface SkillsPageProps {
   readonly loading: boolean;
   readonly failedReason: string | null;
   readonly refreshFailed: boolean;
-  readonly onOpenTool: (id: string) => void;
 }
 
 export function SkillsPage(props: SkillsPageProps) {
@@ -1077,7 +1076,7 @@ export function SkillsPage(props: SkillsPageProps) {
             }}
           </If>
 
-          <ToolGroup kind="skill" onOpen={props.onOpenTool} />
+          <ToolGroup kind="skill" />
         </View>
       )}
     </SetupFrame>

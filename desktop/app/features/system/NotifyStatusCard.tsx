@@ -7,7 +7,7 @@ import {
 } from "@rh/core/operator/notify-status";
 import { t } from "../../i18n";
 import { Badge, Card, CardHeader, CardTitle, Spinner } from "../../ui";
-import { KeyValue } from "../tools/ToolsPage";
+import { KeyValue } from "../../components/KeyValue";
 
 export interface NotifyStatusCardProps {
   readonly origin: string | null;

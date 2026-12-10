@@ -29,7 +29,6 @@ import type { SetupSnapshotV2 } from '../../src/core/setup/types';
 import { ROUTES } from '../../src/cli/hook/route-registry';
 import type { BotAccessSnapshotV1 } from '../../src/core/operator/bot-access';
 import type { BotAccessCacheV1 } from '../../src/effects/operator/bot-access';
-import { CLI_INVENTORY_PROJECTION, unavailableCliInventory, type CliInventorySnapshotV1 } from '../../src/core/setup/cli-inventory';
 import { DocsReader } from '../../src/effects/operator/docs-reader';
 import type { DocsRepositoryCache } from '../../src/effects/operator/docs-collector';
 import type { DocsTreeV1 } from '../../src/core/operator/docs';
@@ -783,7 +782,7 @@ describe('operator serve command and HTTP boundary', () => {
     }
   });
 
-  test('serves only the Bot access and CLI inventory caches on GET, with typed unavailable states', async () => {
+  test('serves only the Bot access cache on GET, with typed unavailable states', async () => {
     const bots: BotAccessSnapshotV1 = {
       protocol: 2, kind: 'operator_bot_access', observed_at: '2026-10-27T00:00:00.000Z',
       bots: { state: 'unavailable', reason: 'bot_registry_invalid' },
@@ -792,17 +791,12 @@ describe('operator serve command and HTTP boundary', () => {
       hc: { state: 'unavailable', reason: 'hc_unreachable' },
       notify: { state: 'unavailable', reason: 'notify_session_missing' },
     };
-    const entry = { id: 'brew:gh', source: 'brew', package: 'gh', version: '2.62.0', commands: ['gh'], location: '~/.local/bin',
-      size_bytes: null, last_used_at: null, unused: true, github: null, deprecated: false, uninstall: null };
-    const inventory = { projection_version: CLI_INVENTORY_PROJECTION, status: 'ready', reason: null, collected_at: '2026-10-27T00:00:00.000Z', entries: [entry] } as CliInventorySnapshotV1;
     let botCache: BotAccessCacheV1 = { state: 'pending' };
-    let cli: unknown = inventory;
     let reads = 0;
     const spawnSpy = spyOn(childProcess, 'spawn');
     const spawnSyncSpy = spyOn(childProcess, 'spawnSync');
     const execFileSpy = spyOn(childProcess, 'execFile');
-    const server = await startOperatorServer({ port: 0,
-      read_bot_access: () => { reads++; return botCache; }, read_cli_inventory: () => { reads++; return cli as CliInventorySnapshotV1; } });
+    const server = await startOperatorServer({ port: 0, read_bot_access: () => { reads++; return botCache; } });
     const get = (path: string, init?: RequestInit) => fetch(`${server.url}${path}`, init);
     try {
       const pending = await get('/api/v1/bot-access');
@@ -825,27 +819,30 @@ describe('operator serve command and HTTP boundary', () => {
       expect(JSON.parse(invalidText)).toMatchObject({ error: { code: 'bot_access_invalid' } });
       expect(invalidText).not.toContain('/Users/');
 
-      expect(await (await get('/api/v1/cli-inventory')).json()).toEqual(inventory);
-      cli = { ...inventory, entries: [{ ...entry, location: '/Users/someone/.local/bin' }] };
-      const leaked = await (await get('/api/v1/cli-inventory')).text();
-      expect(JSON.parse(leaked)).toEqual(unavailableCliInventory('collection_failed'));
-      expect(leaked).not.toContain('/Users/');
+      const path = '/api/v1/bot-access';
+      const head = await get(path, { method: 'HEAD' });
+      expect(head.status).toBe(503);
+      expect(await head.text()).toBe('');
+      expect((await get(`${path}?repo=x`)).status).toBe(400);
+      expect((await get(path, { headers: { Host: 'foreign.invalid' } })).status).toBe(421);
+      expect((await get(path, { headers: { Origin: 'http://foreign.invalid' } })).status).toBe(403);
+      for (const site of ['cross-site', 'same-site']) expect((await get(path, { headers: { 'Sec-Fetch-Site': site } })).status).toBe(403);
+      expect((await get(path, { method: 'POST', headers: { Origin: server.url, 'Sec-Fetch-Site': 'same-origin' } })).status).toBe(405);
 
-      for (const path of ['/api/v1/bot-access', '/api/v1/cli-inventory']) {
-        const head = await get(path, { method: 'HEAD' });
-        expect(head.status).toBe(path === '/api/v1/bot-access' ? 503 : 200);
-        expect(await head.text()).toBe('');
-        expect((await get(`${path}?repo=x`)).status).toBe(400);
-        expect((await get(path, { headers: { Host: 'foreign.invalid' } })).status).toBe(421);
-        expect((await get(path, { headers: { Origin: 'http://foreign.invalid' } })).status).toBe(403);
-        for (const site of ['cross-site', 'same-site']) expect((await get(path, { headers: { 'Sec-Fetch-Site': site } })).status).toBe(403);
-        expect((await get(path, { method: 'POST', headers: { Origin: server.url, 'Sec-Fetch-Site': 'same-origin' } })).status).toBe(405);
+      // The CLI inventory and rules routes are gone: a GET is a missing API route and a POST is refused.
+      for (const removed of ['/api/v1/cli-inventory', '/api/v1/repositories/repo-a/rules']) {
+        const missing = await get(removed);
+        expect(missing.status).toBe(404);
+        expect(await missing.json()).toMatchObject({ error: { code: 'not_found' } });
+      }
+      for (const removed of ['/api/v1/repositories/repo-a/rules/promotions', '/api/v1/repositories/repo-a/rules/promotions/reconcile']) {
+        expect((await get(removed, { method: 'POST', headers: { Origin: server.url, 'Sec-Fetch-Site': 'same-origin' } })).status).toBe(405);
       }
       expect(spawnSpy).not.toHaveBeenCalled();
       expect(spawnSyncSpy).not.toHaveBeenCalled();
       expect(execFileSpy).not.toHaveBeenCalled();
-      // One read per GET above, including the bot_access_unavailable case.
-      expect(reads).toBe(8);
+      // One read per GET and HEAD of the Bot access route above, including the bot_access_unavailable case.
+      expect(reads).toBe(5);
     } finally {
       spawnSpy.mockRestore();
       spawnSyncSpy.mockRestore();
@@ -853,11 +850,10 @@ describe('operator serve command and HTTP boundary', () => {
       await server.close();
     }
 
-    // Without a collector both routes report pending, never empty data.
+    // Without a collector the route reports pending, never empty data.
     const bare = await startOperatorServer({ port: 0 });
     try {
       expect(await (await fetch(`${bare.url}/api/v1/bot-access`)).json()).toMatchObject({ error: { code: 'bot_access_pending' } });
-      expect(await (await fetch(`${bare.url}/api/v1/cli-inventory`)).json()).toEqual(unavailableCliInventory('collection_pending'));
     } finally { await bare.close(); }
 
     // The serve collectors take the session only from the install record: HERDR_SESSION in the server

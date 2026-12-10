@@ -163,15 +163,6 @@ describe("workspace location round-trip and validation", () => {
     const docsFile = parseWorkspaceLocation("#docs/docs%2Farchitecture%2FREADME.md");
     expect(docsFile.workspace).toBe("docs");
     expect(docsFile.item).toBe("docs/architecture/README.md");
-
-    const rulesLedger = parseWorkspaceLocation("#rules/ledger");
-    expect(rulesLedger).toEqual({ workspace: "rules", module: null, item: "ledger" });
-
-    const firstTool = TOOL_CATALOG.tools[0];
-    if (firstTool) {
-      const parsedTool = parseWorkspaceLocation(`#tools/${firstTool.id}`);
-      expect(parsedTool).toEqual({ workspace: "tools", module: null, item: firstTool.id });
-    }
   });
 
   test("falls back to DEFAULT_LOCATION on empty or malformed fragments", () => {
@@ -180,6 +171,22 @@ describe("workspace location round-trip and validation", () => {
     expect(parseWorkspaceLocation("#architecture/bad_id")).toEqual(DEFAULT_LOCATION);
     expect(parseWorkspaceLocation("#board/office/not-a-repo/abc")).toEqual(DEFAULT_LOCATION);
     expect(parseWorkspaceLocation("#tools/missing-tool-id")).toEqual(DEFAULT_LOCATION);
+  });
+
+  test("falls back to DEFAULT_LOCATION for the removed CLI, Tools and Rules workspaces", () => {
+    const firstTool = TOOL_CATALOG.tools[0]!;
+    for (const fragment of [
+      "#cli",
+      "#tools",
+      `#tools/${firstTool.id}`,
+      "#rules",
+      "#rules/ledger",
+      `#rules/candidate/${"c".repeat(64)}`,
+    ]) {
+      expect(parseWorkspaceLocation(fragment)).toEqual(DEFAULT_LOCATION);
+    }
+    const ids: readonly string[] = WORKSPACES.map((entry) => entry.id);
+    for (const removed of ["cli", "tools", "rules"]) expect(ids).not.toContain(removed);
   });
 });
 
@@ -335,24 +342,6 @@ describe("worktrees API helpers", () => {
 });
 
 describe("Batch 3A workspaces headless UI", () => {
-  test("ToolsPage filters catalog and opens/closes detail drawer", async () => {
-    const app = await open("./test-entries/Batch3AEntry.tsx");
-    const firstTool = TOOL_CATALOG.tools[0]!;
-    expect(app.shows("id:tools-page")).toBe(true);
-    expect(app.shows(`id:tool-row-${firstTool.id}`)).toBe(true);
-
-    await app.type("id:tools-search", firstTool.name);
-    expect(app.shows(`id:tool-row-${firstTool.id}`)).toBe(true);
-
-    await app.press(`id:tool-row-${firstTool.id}`);
-    expect(app.shows("id:drawer-close")).toBe(true);
-    expect(app.texts()).toContain(firstTool.author);
-    expect(app.texts()).toContain("Open the upstream README");
-
-    await app.press("id:drawer-close");
-    expect(app.shows("id:drawer-close")).toBe(false);
-  });
-
   test("HomePage reactively transitions from error empty state to ready KPIs", async () => {
     const app = await open("./test-entries/Batch3AEntry.tsx");
     await app.press("id:switch-home");
@@ -608,12 +597,16 @@ describe("Batch 3B workspaces headless UI", () => {
     expect(app.shows("id:quota-refresh-btn")).toBe(true);
   });
 
-  test("SkillsPage, HooksPage, AntigravityAcpPage, CliPage, and BotsPage render fixture content", async () => {
+  test("SkillsPage, HooksPage, AntigravityAcpPage, and BotsPage render fixture content", async () => {
     const app = await open("./test-entries/Batch3BEntry.tsx");
 
     await app.press("id:switch-skills");
     expect(app.shows("id:setup-page-skills")).toBe(true);
     expect(app.texts()).toContain("think");
+    for (const skill of TOOL_CATALOG.tools.filter((entry) => entry.kind === "skill")) {
+      expect(app.shows(`id:tool-row-${skill.id}`)).toBe(true);
+      expect(app.texts()).toContain(skill.name);
+    }
 
     await app.press("id:switch-hooks");
     expect(app.shows("id:setup-page-hooks")).toBe(true);
@@ -624,29 +617,10 @@ describe("Batch 3B workspaces headless UI", () => {
     expect(app.shows("id:acp-install-btn")).toBe(true);
     expect(app.shows("id:acp-permission-save")).toBe(true);
 
-    await app.press("id:switch-cli");
-    expect(app.shows("id:cli-page")).toBe(true);
-    expect(app.texts()).toContain("rg");
-    expect(app.texts()).toContain("BurntSushi/ripgrep");
-
     await app.press("id:switch-bots");
     expect(app.shows("id:bots-page")).toBe(true);
     expect(app.texts().join(" ")).toContain("Dot");
     expect(app.texts()).toContain("architecture.map");
-  });
-
-  test("RulesPage opens/closes RulesCandidateDrawer and switches to ledger", async () => {
-    const app = await open("./test-entries/Batch3BEntry.tsx");
-    await app.press("id:switch-rules");
-    expect(app.shows("id:rules-page")).toBe(true);
-    expect(app.shows("id:rules-candidate-theme-no-silent-catch")).toBe(true);
-
-    await app.press("id:rules-candidate-theme-no-silent-catch");
-    expect(app.shows("id:rules-prompt-input")).toBe(true);
-    expect(app.shows("id:drawer-close")).toBe(true);
-
-    await app.press("id:drawer-close");
-    expect(app.shows("id:drawer-close")).toBe(false);
   });
 
   test("BoardPage navigates parent list -> items -> TaskDrawer open/close", async () => {
