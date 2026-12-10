@@ -47,7 +47,7 @@ export const en = {
 
   'nav.label': 'Console sections',
   'nav.home': 'Home',
-  'nav.board': 'Board',
+  'nav.board': 'Progress',
   'nav.repositories': 'Repositories',
   'nav.worktrees': 'Worktrees',
   'nav.docs': 'Docs',
@@ -174,7 +174,7 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
 
   'nav.label': '控制台分区',
   'nav.home': '首页',
-  'nav.board': '看板',
+  'nav.board': '进度',
   'nav.repositories': '仓库',
   'nav.worktrees': 'Worktree',
   'nav.docs': '文档',

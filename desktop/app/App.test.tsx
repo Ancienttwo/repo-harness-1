@@ -251,7 +251,8 @@ describe("desktop attention and diagnostics", () => {
 
     expect(translate("en", "nav.worktrees")).toBe("Worktrees");
     expect(translate("zh", "nav.worktrees")).toBe("Worktree");
-    expect(translate("zh", "nav.board")).toBe("看板");
+    expect(translate("en", "nav.board")).toBe("Progress");
+    expect(translate("zh", "nav.board")).toBe("进度");
     expect(translate("en", "age.minutes", { count: 7 })).toBe("7m");
   });
 
@@ -311,7 +312,8 @@ describe("NSH desktop shell rendering", () => {
     expect(app.shows("id:header-runtime")).toBe(true);
     expect(app.shows("id:nav-item-system")).toBe(false);
     expect(app.shows("id:nav-item-tests")).toBe(false);
-    expect(app.texts()).toContain("Board");
+    expect(app.texts()).toContain("Progress");
+    expect(app.texts()).not.toContain("Board");
     expect(app.texts()).toContain("Office");
 
     await app.press("id:nav-item-worktrees");
