@@ -509,6 +509,7 @@ function LayerSummary(props: {
 function MapUnavailable(props: {
   readonly read: Exclude<ArchitectureMapRead, { readonly state: "ok" }>;
   readonly kept: boolean;
+  readonly onBrowse?: () => void;
 }) {
   const code = () => (props.read.reason === "archctx_error" ? archctxCode(props.read) : undefined);
   const pending = () => props.read.reason === "architecture_map_pending";
@@ -527,6 +528,15 @@ function MapUnavailable(props: {
       <AlertDescription>
         {t(`architecture.map.unavailable.${props.read.reason}.next` as OperatorMessageKey)}
       </AlertDescription>
+      <If when={props.kept ? undefined : props.onBrowse}>
+        {(browse) => (
+          <View class="flex-row pt-1">
+            <Button testID="arch-map-browse-modules" size="sm" variant="outline" onPress={() => browse()()}>
+              {t("architecture.map.browse")}
+            </Button>
+          </View>
+        )}
+      </If>
     </Alert>
   );
 }
@@ -567,6 +577,8 @@ export function ArchitectureMap(props: {
   readonly selections: ArchitectureSelections;
   readonly select: (action: ArchitectureSelect) => void;
   readonly onModule: (id: string) => void;
+  /** Opens the module list without a map. The module index is read without the map. */
+  readonly onBrowse?: () => void;
   readonly onSummary: (summary: ArchitectureMapSummary | null) => void;
   /** More of the decision layer, under its summary while the layer is on. */
   readonly decisions?: () => JSX.Element;
@@ -679,6 +691,7 @@ export function ArchitectureMap(props: {
         <MapUnavailable
           read={currentRead() as Exclude<ArchitectureMapRead, { readonly state: "ok" }>}
           kept={activeMap() !== null}
+          onBrowse={props.onBrowse}
         />
       </If>
 

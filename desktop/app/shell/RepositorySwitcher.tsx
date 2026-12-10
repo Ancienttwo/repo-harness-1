@@ -2,7 +2,7 @@ import { computed, signal, Text, View } from "nsh";
 import type { DevActivitySnapshotV2, DevActivitySourceHealth } from "@rh/core/dev-activity/types";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
 import { ageWords, registeredLabel, repositoryById } from "../api/reads";
-import { t } from "../i18n";
+import { t, type OperatorMessageKey } from "../i18n";
 import {
   Badge,
   Button,
@@ -24,17 +24,46 @@ const SOURCE_TONE: Readonly<Record<DevActivitySourceHealth["status"], StatusTone
   not_configured: "muted",
 };
 
+/**
+ * The remote line of one registered repository. The registry and Dev Activity reads succeed or fail independently,
+ * so a repository without a Dev Activity record has an unknown remote: the line then tells that the read is in
+ * progress, that it failed, or that the last collection did not include the repository. Only a record with
+ * `github === null` states that the repository has no GitHub remote.
+ */
+export type RemoteLine =
+  | { readonly kind: "remote"; readonly github: string }
+  | { readonly kind: "message"; readonly key: OperatorMessageKey };
+
+export function remoteLine(
+  devActivity: DevActivitySnapshotV2 | null,
+  devActivityError: string | null,
+  repositoryId: string,
+): RemoteLine {
+  if (devActivity === null) {
+    return {
+      kind: "message",
+      key: devActivityError === null ? "repositories.remote.loading" : "repositories.remote.unavailable",
+    };
+  }
+  const record = repositoryById(devActivity, repositoryId);
+  if (record === null) return { kind: "message", key: "repositories.remote.notCollected" };
+  return record.github === null
+    ? { kind: "message", key: "repositories.noRemote" }
+    : { kind: "remote", github: record.github };
+}
+
 export interface RepositorySwitcherProps {
   readonly repositories: readonly OperatorRepositoryV1[];
   readonly selectedRepoId: string | null;
   readonly devActivity: DevActivitySnapshotV2 | null;
+  readonly devActivityError: string | null;
   readonly onSelect: (repoId: string) => void;
   readonly now?: number;
 }
 
 /**
  * The console's one repository switch, in the title bar. Each row shows the
- * repository's GitHub remote and the health and age of its Dev Activity sources.
+ * repository's GitHub remote (see `remoteLine`) and the health and age of its Dev Activity sources.
  */
 export function RepositorySwitcher(props: RepositorySwitcherProps) {
   const open = signal(false);
@@ -83,6 +112,11 @@ export function RepositorySwitcher(props: RepositorySwitcherProps) {
               const id = () => repo().repository_id;
               const collected = () =>
                 props.devActivity ? repositoryById(props.devActivity, id()) : null;
+              const remote = () => remoteLine(props.devActivity, props.devActivityError, id());
+              const remoteText = () => {
+                const line = remote();
+                return line.kind === "remote" ? line.github : t(line.key);
+              };
               const observed = () =>
                 collected()
                   ?.sources.map((s) => s.observed_at)
@@ -100,8 +134,8 @@ export function RepositorySwitcher(props: RepositorySwitcherProps) {
                 >
                   <ItemContent class="gap-0.5">
                     <ItemTitle wrap>{registeredLabel(props.repositories, id())}</ItemTitle>
-                    <ItemDescription wrap class="font-mono text-xs">
-                      {collected()?.github ?? t("repositories.noRemote")}
+                    <ItemDescription wrap class={remote().kind === "remote" ? "font-mono text-xs" : "text-xs"}>
+                      {remoteText()}
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>

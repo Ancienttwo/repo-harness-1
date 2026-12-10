@@ -135,6 +135,28 @@ const SAMPLE_DEV_ACTIVITY: DevActivitySnapshotV2 = {
   ],
 };
 
+/** The switcher's snapshot: the second repository has a record and no GitHub remote. */
+const SWITCHER_DEV_ACTIVITY: DevActivitySnapshotV2 = {
+  ...SAMPLE_DEV_ACTIVITY,
+  repositories: [
+    ...SAMPLE_DEV_ACTIVITY.repositories,
+    {
+      repository_id: OTHER_REPO_ID,
+      display_name: "repo-harness-page",
+      github: null,
+      default_branch: "main",
+      sources: [{ kind: "git", status: "ok", reason: null, observed_at: "2026-12-04T09:59:00.000Z" }],
+    },
+  ],
+};
+
+/**
+ * The switcher's Dev Activity read before it has a record of each registered repository: the first read is in
+ * progress, the read failed, or the snapshot has no record of the second repository.
+ */
+type ColdSwitcherState = "loading" | "failed" | "partial";
+const COLD_SWITCHER_STATES: readonly ColdSwitcherState[] = ["loading", "failed", "partial"];
+
 /** The PR merged at load time counts as merged today; the open PR with failed checks counts as a failed check. */
 const MERGED_NOW = new Date().toISOString();
 const HOME_DEV_ACTIVITY: DevActivitySnapshotV2 = {
@@ -300,14 +322,15 @@ const SAMPLE_RUNTIME: RuntimeOverlay = {
   native_sources: [],
 };
 
-type Tab = "home" | "home-live" | "switcher" | "runtime";
-const TABS: readonly Tab[] = ["home", "home-live", "switcher", "runtime"];
+type Tab = "home" | "home-live" | "switcher" | "switcher-cold" | "runtime";
+const TABS: readonly Tab[] = ["home", "home-live", "switcher", "switcher-cold", "runtime"];
 
 function Batch3ATestRoot() {
   const tab = signal<Tab>("home");
   const homeErrorFirst = signal(true);
   const setupTimedOut = signal(false);
   const selectedRepo = signal<string | null>(REPO_ID);
+  const coldSwitcher = signal<ColdSwitcherState>("loading");
   // Every read that the Home page sends, in order: the page has no other read port.
   const homeReads = signal<readonly string[]>([]);
   const record = async (read: string) => {
@@ -398,11 +421,35 @@ function Batch3ATestRoot() {
               <RepositorySwitcher
                 repositories={SAMPLE_REPOS}
                 selectedRepoId={selectedRepo()}
-                devActivity={SAMPLE_DEV_ACTIVITY}
+                devActivity={SWITCHER_DEV_ACTIVITY}
+                devActivityError={null}
                 onSelect={(id) => selectedRepo.set(id)}
                 now={Date.parse("2026-12-04T10:05:00.000Z")}
               />
               <Text testID="switcher-selected">{selectedRepo() ?? ""}</Text>
+            </View>
+          </If>
+
+          <If when={tab() === "switcher-cold"}>
+            <View class="flex-row items-center gap-2 p-3">
+              {COLD_SWITCHER_STATES.map((state) => (
+                <Button
+                  testID={`switcher-cold-${state}`}
+                  size="sm"
+                  variant={coldSwitcher() === state ? "default" : "outline"}
+                  onPress={() => coldSwitcher.set(state)}
+                >
+                  {state}
+                </Button>
+              ))}
+              <RepositorySwitcher
+                repositories={SAMPLE_REPOS}
+                selectedRepoId={REPO_ID}
+                devActivity={coldSwitcher() === "partial" ? SAMPLE_DEV_ACTIVITY : null}
+                devActivityError={coldSwitcher() === "failed" ? "network_error: fetch failed" : null}
+                onSelect={() => {}}
+                now={Date.parse("2026-12-04T10:05:00.000Z")}
+              />
             </View>
           </If>
 
