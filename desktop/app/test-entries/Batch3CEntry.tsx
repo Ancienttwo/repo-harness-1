@@ -11,7 +11,11 @@ import type { ModuleDetailV1, ModuleIndexV1 } from "@rh/core/architecture/module
 import { docsLines, type DocsFileV1, type DocsTreeV1 } from "@rh/core/operator/docs";
 import { ArchitectureWorkspace } from "../features/architecture/ArchitectureWorkspace";
 import type { Timeline } from "../features/architecture/ArchitectureHistory";
-import type { ArchitectureConditionalReader } from "../features/architecture/architecture-api";
+import {
+  repositoryArchitecturePath,
+  type ArchitectureConditionalReader,
+  type ArchitectureMapReader,
+} from "../features/architecture/architecture-api";
 import { BoardOfficeOverview, BoardOfficeRoom } from "../features/board/BoardOffice";
 import { officeRoom, officeRepositoryView, type OfficeRepositoryView } from "../features/board/office-model";
 import type { OfficeSetupReads } from "../features/board/OfficeSetupChecklist";
@@ -495,7 +499,15 @@ const SAMPLE_TIMELINE: Timeline = {
   ],
 };
 
-type Tab = "docs" | "docs-source" | "docs-refusal" | "office-overview" | "office-room" | "arch" | "arch-read";
+type Tab =
+  | "docs"
+  | "docs-source"
+  | "docs-refusal"
+  | "office-overview"
+  | "office-room"
+  | "arch"
+  | "arch-read"
+  | "arch-pending";
 
 const UNADOPTED_REFACTOR: ArchitectureRefactorDecisionsV1 = {
   schema_version: "repo-harness.architecture-refactor.v1",
@@ -510,10 +522,23 @@ const readRefactorLater: ArchitectureConditionalReader = (_origin, path) =>
     setTimeout(() => resolve(path.endsWith("/refactor") ? { body: UNADOPTED_REFACTOR, etag: null } : null), 20),
   );
 
+// The collector has no map yet, while the module index and the module detail read from the model.
+const readMapPending: ArchitectureMapReader = async () => ({
+  state: "unavailable",
+  reason: "architecture_map_pending",
+});
+const readModelLater: ArchitectureConditionalReader = (_origin, path) => {
+  const root = repositoryArchitecturePath(REPO_ID);
+  const body =
+    path === root ? SAMPLE_INDEX : path === `${root}/${SAMPLE_DETAIL.module.id}` ? SAMPLE_DETAIL : null;
+  return new Promise((resolve) => setTimeout(() => resolve(body === null ? null : { body, etag: null }), 20));
+};
+
 function Batch3CTestRoot() {
   const tab = signal<Tab>("docs");
   const docsPath = signal<string | null>("docs/README.md");
   const moduleId = signal<string | null>(null);
+  const pendingModuleId = signal<string | null>(null);
   const sampleRoom = officeRoom(SAMPLE_SEATS_DOC, { board: SAMPLE_BOARD, attention: SAMPLE_ATTENTION });
 
   return (
@@ -554,6 +579,9 @@ function Batch3CTestRoot() {
         </Button>
         <Button testID="switch-arch" variant="outline" size="sm" onPress={() => tab.set("arch")}>Architecture</Button>
         <Button testID="switch-arch-read" variant="outline" size="sm" onPress={() => tab.set("arch-read")}>Architecture read</Button>
+        <Button testID="switch-arch-pending" variant="outline" size="sm" onPress={() => tab.set("arch-pending")}>
+          Architecture pending
+        </Button>
       </View>
 
       <If when={tab() === "docs"}>
@@ -662,6 +690,19 @@ function Batch3CTestRoot() {
           initialMap={SAMPLE_MAP}
           initialLayer="decisions"
           readConditional={readRefactorLater}
+        />
+      </If>
+
+      <If when={tab() === "arch-pending"}>
+        <ArchitectureWorkspace
+          repositoryId={REPO_ID}
+          github={null}
+          origin="http://127.0.0.1:43123"
+          moduleId={pendingModuleId()}
+          onModule={(id) => pendingModuleId.set(id)}
+          refreshGeneration={0}
+          readMap={readMapPending}
+          readConditional={readModelLater}
         />
       </If>
     </View>

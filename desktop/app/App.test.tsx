@@ -990,6 +990,31 @@ describe("Batch 3C headless native views", () => {
     expect(app.shows("id:arch-view-tabs")).toBe(true);
   });
 
+  test("ArchitectureWorkspace opens the module list from the map empty state while the map is pending", async () => {
+    const app = await open("./test-entries/Batch3CEntry.tsx", { width: 1440, height: 900 });
+    await app.press("id:switch-arch-pending");
+    await app.waitFor("id:arch-map-unavailable-architecture_map_pending");
+    expect(app.shows("id:arch-view-modules")).toBe(false);
+
+    await app.press("id:arch-map-browse-modules");
+    expect(app.shows("id:arch-module-drawer")).toBe(true);
+    expect(app.shows("id:arch-view-tabs")).toBe(false);
+    await app.waitFor("id:arch-module-list");
+    expect(app.shows("id:arch-module-page")).toBe(false);
+
+    await app.press("id:arch-open-module-capability.core.operator");
+    await app.waitFor("id:arch-module-page");
+    expect(app.shows("id:arch-module-list")).toBe(true);
+    // The drawer's own map is pending too, and it offers no second way into the list.
+    expect(app.shows("id:arch-map-unavailable-architecture_map_pending")).toBe(true);
+    expect(app.shows("id:arch-map-browse-modules")).toBe(false);
+
+    await app.press("id:arch-back-modules");
+    await app.waitFor("id:arch-module-drawer", { state: "gone" });
+    expect(app.shows("id:arch-view-tabs")).toBe(true);
+    expect(app.shows("id:arch-map-browse-modules")).toBe(true);
+  });
+
   test("ArchitectureWorkspace drops its loading banner once a read answers", async () => {
     const app = await open("./test-entries/Batch3CEntry.tsx", { width: 1440, height: 900 });
     await app.press("id:switch-arch-read");
