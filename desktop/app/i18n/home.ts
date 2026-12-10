@@ -12,7 +12,12 @@ export const en = {
   'home.summary.architecture.changed': '{commits} commits today changed {modules} modules',
   'home.summary.progress.clear': 'No work is in progress',
   'home.summary.progress.stuck': '{column} for {age}',
-  'home.summary.progress.failed': 'Failed checks on {count} open PRs',
+  'home.today': 'Today',
+  'home.today.merged': 'Merged',
+  'home.today.mergedCount': 'PRs merged: {count}',
+  'home.today.failed': 'Failed checks',
+  'home.today.failedCount': 'Open PRs: {count}',
+  'home.today.unavailable': 'Unavailable',
 } as const;
 
 export const zh: Readonly<Record<keyof typeof en, string>> = {
@@ -29,5 +34,10 @@ export const zh: Readonly<Record<keyof typeof en, string>> = {
   'home.summary.architecture.changed': '今天 {commits} 个提交改了 {modules} 个模块',
   'home.summary.progress.clear': '没有进行中的工作',
   'home.summary.progress.stuck': '在「{column}」停了 {age}',
-  'home.summary.progress.failed': '{count} 个打开的 PR 检查失败',
+  'home.today': '今天',
+  'home.today.merged': '合并',
+  'home.today.mergedCount': '合并了 {count} 个 PR',
+  'home.today.failed': '检查失败',
+  'home.today.failedCount': '{count} 个打开的 PR',
+  'home.today.unavailable': '不可用',
 };

@@ -1,5 +1,9 @@
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import type { DevActivityItem, DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
+import {
+  DEV_ACTIVITY_COLUMNS,
+  type DevActivityItem,
+  type DevActivitySnapshotV2,
+} from "@rh/core/dev-activity/types";
 import type { SetupSnapshotV2 } from "@rh/core/setup/types";
 import type { WorkspaceLocation } from "../../api/location";
 import {
@@ -64,6 +68,12 @@ function greetingKey(now: number): "home.greeting.morning" | "home.greeting.afte
   if (hour >= 5 && hour < 12) return "home.greeting.morning";
   if (hour >= 12 && hour < 18) return "home.greeting.afternoon";
   return "home.greeting.evening";
+}
+
+function startOfToday(now: number): number {
+  const day = new Date(now);
+  day.setHours(0, 0, 0, 0);
+  return day.getTime();
 }
 
 function parseTime(value: string | null | undefined): number {
@@ -206,7 +216,7 @@ function architectureLine(
   };
 }
 
-/** The progress line: the item that has stayed longest in its stage (of the items with a stage time), and the open PRs whose checks failed. */
+/** The progress line: the item that has stayed longest in its stage (of the items with a stage time). The Today card counts the failed checks. */
 function progressLine(snapshot: DevActivitySnapshotV2, now: number): SummaryLine {
   if (snapshot.status === "unavailable") {
     return { tone: "warning", value: t("board.unavailable.title"), detail: t("board.unavailable.body") };
@@ -218,19 +228,11 @@ function progressLine(snapshot: DevActivitySnapshotV2, now: number): SummaryLine
         MOVING_COLUMNS.has(item.column) && item.column_since !== null,
     )
     .sort((a, b) => parseTime(a.column_since) - parseTime(b.column_since) || (a.id < b.id ? -1 : 1))[0];
-  const failed = visible.filter(
-    (item) => item.pull_request?.state === "open" && item.pull_request.ci === "failure",
-  ).length;
-  const failedWords = failed > 0 ? t("home.summary.progress.failed", { count: failed }) : null;
   if (stuck === undefined) {
-    return {
-      tone: failed > 0 ? "destructive" : "success",
-      value: t("home.summary.progress.clear"),
-      detail: failedWords,
-    };
+    return { tone: "success", value: t("home.summary.progress.clear"), detail: null };
   }
   return {
-    tone: failed > 0 ? "destructive" : "info",
+    tone: "info",
     value: stuck.title,
     detail: [
       t("home.summary.progress.stuck", {
@@ -238,11 +240,57 @@ function progressLine(snapshot: DevActivitySnapshotV2, now: number): SummaryLine
         age: ageWords(stuck.column_since, now),
       }),
       itemWhere(snapshot, stuck, stuck.repository_id),
-      failedWords,
     ]
       .filter(Boolean)
       .join(" · "),
   };
+}
+
+/** The number of visible items in each stage, in stage order. */
+export function stageCounts(
+  snapshot: DevActivitySnapshotV2,
+): readonly { readonly column: DevActivityItem["column"]; readonly count: number }[] {
+  return DEV_ACTIVITY_COLUMNS.map((column) => ({
+    column,
+    count: snapshot.items.filter((item) => item.hidden === null && item.column === column).length,
+  }));
+}
+
+/**
+ * The Today card figures from the Dev Activity snapshot: the PRs merged since local midnight and the open PRs whose
+ * checks failed. Null when every repository with a GitHub remote has a failed GitHub source, because then both
+ * figures are unknown.
+ */
+export function todayCounts(
+  snapshot: DevActivitySnapshotV2,
+  now: number,
+): { readonly merged: number; readonly failed: number } | null {
+  const github = snapshot.repositories.filter((r) => r.github !== null);
+  const failedGithub = github.filter((r) => failedSources(r).some((s) => s.kind === "github"));
+  if (github.length > 0 && failedGithub.length === github.length) return null;
+  const since = startOfToday(now);
+  return {
+    merged: snapshot.items.filter(
+      (item) => item.pull_request?.state === "merged" && parseTime(item.pull_request.merged_at) >= since,
+    ).length,
+    failed: snapshot.items.filter(
+      (item) =>
+        item.hidden === null && item.pull_request?.state === "open" && item.pull_request.ci === "failure",
+    ).length,
+  };
+}
+
+/** One figure of the Today card: its name, its value, a hairline under it. */
+function TodayRow(props: { readonly id: string; readonly label: string; readonly value: string }) {
+  return (
+    <View testID={`home-today-${props.id}`}>
+      <View class="flex-row items-baseline justify-between gap-4 py-2">
+        <Text class="text-sm text-muted-foreground">{props.label}</Text>
+        <Text class="shrink text-sm text-strong">{props.value}</Text>
+      </View>
+      <Separator />
+    </View>
+  );
 }
 
 export interface HomePageProps {
@@ -262,11 +310,12 @@ export interface HomePageProps {
 
 /**
  * The summary of the console's two cores, then the items that wait on the user
- * and the work that continues. The summary has three lines: the environment
- * (setup checks to repair), the architecture (today's changes of the current
- * repository) and the progress (where work stays). The page reads Dev
- * Activity, the setup snapshot, the architecture map cache and the execution
- * state, and no other data.
+ * (oldest wait first, so the preview starts with the longest waits) and the
+ * work that continues, then the stage counts and the Today card at the bottom.
+ * The summary has three lines: the environment (setup checks to repair), the
+ * architecture (today's changes of the current repository) and the progress
+ * (where work stays). The page reads Dev Activity, the setup snapshot, the
+ * architecture map cache and the execution state, and no other data.
  */
 export function HomePage(props: HomePageProps) {
   const waitingExpanded = signal(false);
@@ -370,6 +419,7 @@ export function HomePage(props: HomePageProps) {
           const hasTrouble = () =>
             Boolean(props.devActivityError) ||
             ready().repositories.some((r) => failedSources(r).length > 0);
+          const today = () => todayCounts(ready(), now());
 
           return (
             <View class="gap-5">
@@ -547,6 +597,46 @@ export function HomePage(props: HomePageProps) {
                     </Button>
                   </If>
                 </If>
+              </Card>
+
+              <View testID="home-stages" class="gap-2">
+                <Text class="text-xs font-semibold text-muted-foreground uppercase">
+                  {t("board.columns")}
+                </Text>
+                <View class="flex-row flex-wrap gap-2.5">
+                  <Each of={stageCounts(ready())} key={(stage) => stage.column}>
+                    {(stage) => (
+                      <Card testID={`home-stage-${stage().column}`} size="xs" class="flex-1 min-w-36 gap-1">
+                        <Text class="text-xs text-muted-foreground">{t(`column.${stage().column}`)}</Text>
+                        <Text class="font-mono text-xl font-semibold text-strong">{String(stage().count)}</Text>
+                      </Card>
+                    )}
+                  </Each>
+                </View>
+              </View>
+
+              <Card testID="home-today" size="sm" class="gap-2.5">
+                <CardHeader>
+                  <CardTitle>{t("home.today")}</CardTitle>
+                </CardHeader>
+                <TodayRow
+                  id="merged"
+                  label={t("home.today.merged")}
+                  value={
+                    today() === null
+                      ? t("home.today.unavailable")
+                      : t("home.today.mergedCount", { count: today()!.merged })
+                  }
+                />
+                <TodayRow
+                  id="failed"
+                  label={t("home.today.failed")}
+                  value={
+                    today() === null
+                      ? t("home.today.unavailable")
+                      : t("home.today.failedCount", { count: today()!.failed })
+                  }
+                />
               </Card>
             </View>
           );

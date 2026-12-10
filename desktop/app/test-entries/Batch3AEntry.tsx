@@ -135,6 +135,67 @@ const SAMPLE_DEV_ACTIVITY: DevActivitySnapshotV2 = {
   ],
 };
 
+/** The PR merged at load time counts as merged today; the open PR with failed checks counts as a failed check. */
+const MERGED_NOW = new Date().toISOString();
+const HOME_DEV_ACTIVITY: DevActivitySnapshotV2 = {
+  ...SAMPLE_DEV_ACTIVITY,
+  items: [
+    ...SAMPLE_DEV_ACTIVITY.items,
+    {
+      id: "item-pr-103",
+      repository_id: REPO_ID,
+      title: "Retry the dev activity collector",
+      column: "verifying",
+      column_since: "2026-12-04T09:55:00.000Z",
+      hidden: null,
+      branch: "fix/collector-retry",
+      worktrees: [],
+      pull_request: {
+        number: 103,
+        title: "Retry the dev activity collector",
+        url: "https://github.com/aimpact-inc/repo-harness/pull/103",
+        state: "open",
+        is_draft: false,
+        base_branch: "main",
+        merge_state: "BLOCKED",
+        ci: "failure",
+        review: "review_required",
+        updated_at: "2026-12-04T09:56:00.000Z",
+        merged_at: null,
+        closed_at: null,
+        head_sha: "fed9876",
+        changed_files: { state: "ok", paths: ["src/effects/dev-activity/collect.ts"] },
+      },
+    },
+    {
+      id: "item-pr-104",
+      repository_id: REPO_ID,
+      title: "Ship the title bar switch",
+      column: "shipped",
+      column_since: MERGED_NOW,
+      hidden: null,
+      branch: "feat/title-bar-switch",
+      worktrees: [],
+      pull_request: {
+        number: 104,
+        title: "Ship the title bar switch",
+        url: "https://github.com/aimpact-inc/repo-harness/pull/104",
+        state: "merged",
+        is_draft: false,
+        base_branch: "main",
+        merge_state: "UNKNOWN",
+        ci: null,
+        review: "approved",
+        updated_at: MERGED_NOW,
+        merged_at: MERGED_NOW,
+        closed_at: MERGED_NOW,
+        head_sha: null,
+        changed_files: null,
+      },
+    },
+  ],
+};
+
 const SAMPLE_SETUP: SetupSnapshotV2 = {
   projection_version: "repo-harness.setup.v2",
   status: "ready",
@@ -317,7 +378,7 @@ function Batch3ATestRoot() {
                 </Each>
               </View>
               <HomePage
-                devActivity={SAMPLE_DEV_ACTIVITY}
+                devActivity={HOME_DEV_ACTIVITY}
                 devActivityError={null}
                 setup={setupTimedOut() ? SETUP_TIMEOUT : SAMPLE_SETUP}
                 setupLoading={false}

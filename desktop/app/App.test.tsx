@@ -7,6 +7,7 @@ import {
 } from "./api/location";
 import { writeFailureFromResult } from "./api/write-result";
 import type { BoardAttentionV1 } from "@rh/core/board/attention";
+import type { DevActivityItem, DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
 import type { BoardV1 } from "@rh/core/board/board";
 import type { BoardSeatsV1 } from "@rh/core/board/parents";
 import {
@@ -41,6 +42,7 @@ import { sceneAgent } from "./features/board/office-sprites";
 import { officeSetupRows } from "./features/board/OfficeSetupChecklist";
 import { setOptionalSeat, setSeatRuntime, workerDeepStarter } from "./features/board/seats-api";
 import { directoryTree, docsLink } from "./features/docs/docs-api";
+import { stageCounts, todayCounts } from "./features/home/HomePage";
 import { orderChecks, skillCell } from "./features/setup/setup-api";
 import { translate } from "./i18n";
 
@@ -411,6 +413,27 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts()).not.toContain("Open Pull Requests");
   });
 
+  test("HomePage keeps the stage counts and the Today card with merged and failed rows at the bottom", async () => {
+    const app = await open("./test-entries/Batch3AEntry.tsx");
+    await app.press("id:switch-home-live");
+    await app.waitFor("id:home-read-architecture_map");
+    expect(app.shows("id:home-stages")).toBe(true);
+    expect(app.texts()).toContain(translate("en", "board.columns"));
+    for (const column of ["planned", "building", "verifying", "ready_to_merge", "shipped"] as const) {
+      expect(app.shows(`id:home-stage-${column}`)).toBe(true);
+      expect(app.texts()).toContain(translate("en", `column.${column}`));
+    }
+    expect(app.shows("id:home-today")).toBe(true);
+    expect(app.shows("id:home-today-merged")).toBe(true);
+    expect(app.shows("id:home-today-failed")).toBe(true);
+    expect(app.texts()).toContain(translate("en", "home.today"));
+    expect(app.texts()).toContain(translate("en", "home.today.mergedCount", { count: 1 }));
+    expect(app.texts()).toContain(translate("en", "home.today.failedCount", { count: 1 }));
+    expect(app.texts()).not.toContain(translate("en", "home.today.unavailable"));
+    expect(app.texts()).not.toContain("CI repair");
+    expect(app.texts()).not.toContain(translate("en", "environment.reclaimableSpace"));
+  });
+
   test("HomePage reads only the execution state and the architecture map, never worktree or CI repair data", async () => {
     const app = await open("./test-entries/Batch3AEntry.tsx");
     await app.press("id:switch-home-live");
@@ -477,6 +500,95 @@ describe("Batch 3A workspaces headless UI", () => {
     expect(app.texts()).toContain(translate("en", "runtimeObservation.unclaimed", { count: 2 }));
     expect(app.texts()).toContain("hc update --version 0.9.1");
     expect(app.texts()).toContain("hc server restart");
+  });
+});
+
+describe("Home pure helpers", () => {
+  const TODAY_NOW = Date.parse("2026-12-10T15:00:00");
+  const homeItem = (
+    id: string,
+    column: DevActivityItem["column"],
+    pr: { state: "open" | "merged" | "closed"; ci: "success" | "failure" | null; merged_at: string | null } | null,
+    hidden: DevActivityItem["hidden"] = null,
+  ): DevActivityItem => ({
+    id,
+    repository_id: REPO_ID,
+    title: id,
+    column,
+    column_since: null,
+    hidden,
+    branch: id,
+    worktrees: [],
+    pull_request:
+      pr === null
+        ? null
+        : {
+            number: 1,
+            title: id,
+            url: `https://github.com/aimpact-inc/repo-harness/pull/${id}`,
+            state: pr.state,
+            is_draft: false,
+            base_branch: "main",
+            merge_state: "UNKNOWN",
+            ci: pr.ci,
+            review: "none",
+            updated_at: "2026-12-10T08:00:00.000Z",
+            merged_at: pr.merged_at,
+            closed_at: pr.merged_at,
+            head_sha: null,
+            changed_files: null,
+          },
+  });
+  const homeSnapshot = (githubStatus: "ok" | "unavailable"): DevActivitySnapshotV2 => ({
+    projection_version: "repo-harness.dev-activity.v2",
+    collected_at: "2026-12-10T14:59:00.000Z",
+    status: "ready",
+    unreadable_registrations: 0,
+    repositories: [
+      {
+        repository_id: REPO_ID,
+        display_name: "repo-harness",
+        github: "aimpact-inc/repo-harness",
+        default_branch: "main",
+        sources: [
+          {
+            kind: "github",
+            status: githubStatus,
+            reason: githubStatus === "ok" ? null : "gh_failed",
+            observed_at: "2026-12-10T14:58:00.000Z",
+          },
+        ],
+      },
+    ],
+    items: [
+      homeItem("planned-a", "planned", null),
+      homeItem("building-a", "building", { state: "open", ci: "failure", merged_at: null }),
+      homeItem("closed-hidden", "building", { state: "closed", ci: "failure", merged_at: null }, "closed_unmerged"),
+      homeItem("verifying-a", "verifying", { state: "open", ci: "success", merged_at: null }),
+      homeItem("ready-a", "ready_to_merge", { state: "open", ci: "failure", merged_at: null }),
+      homeItem("shipped-today", "shipped", { state: "merged", ci: null, merged_at: "2026-12-10T09:00:00" }),
+      homeItem("shipped-today-2", "shipped", { state: "merged", ci: null, merged_at: "2026-12-10T00:00:00" }),
+      homeItem("shipped-yesterday", "shipped", { state: "merged", ci: null, merged_at: "2026-12-09T23:59:00" }),
+    ],
+    attention: [],
+  });
+
+  test("stageCounts counts the visible items of each stage in stage order", () => {
+    expect(stageCounts(homeSnapshot("ok"))).toEqual([
+      { column: "planned", count: 1 },
+      { column: "building", count: 1 },
+      { column: "verifying", count: 1 },
+      { column: "ready_to_merge", count: 1 },
+      { column: "shipped", count: 3 },
+    ]);
+  });
+
+  test("todayCounts counts PRs merged since local midnight and open PRs with failed checks", () => {
+    expect(todayCounts(homeSnapshot("ok"), TODAY_NOW)).toEqual({ merged: 2, failed: 2 });
+  });
+
+  test("todayCounts is null when every GitHub source failed", () => {
+    expect(todayCounts(homeSnapshot("unavailable"), TODAY_NOW)).toBeNull();
   });
 });
 
