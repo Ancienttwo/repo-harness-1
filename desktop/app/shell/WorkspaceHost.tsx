@@ -53,7 +53,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
       setupLoader.reset();
       return;
     }
-    if (ws === "agents" || ws === "skills" || ws === "hooks" || ws === "board") {
+    if (ws === "agents" || ws === "skills" || ws === "hooks") {
       void setupLoader.load(`${o}:${tick}`);
     }
   });
@@ -98,7 +98,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
           devActivity={props.store.devActivity()}
           devActivityError={props.store.devActivityError()}
           repositoriesError={props.store.repositoriesError()}
-          setupSnapshot={setupLoader.data()}
           origin={props.origin}
           refreshTick={props.store.refreshTick()}
           onSelectRepo={(id) => props.store.selectRepo(id)}

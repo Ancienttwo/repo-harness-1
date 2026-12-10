@@ -50,7 +50,7 @@ Sizes are the design system's `type.groups` (`app/theme/tokens.ts` `TYPE`):
 
 - Base spacing step: `4pt` (Tailwind scale `p-1` = 4pt, `p-2` = 8pt, `p-3` = 12pt, `p-4` = 16pt, `p-6` = 24pt).
 - Window minimum size: `920 x 620` pt; default size: `1440 x 900` pt with macOS hidden title bar (`TitleBar` 44pt height clearing traffic lights).
-- Left Navigation Rail: the kit's `Sidebar` under the title bar, `256pt` expanded / `64pt` collapsed (Architecture starts collapsed; each scope's choice is kept on the device): carrot mark + `repo-harness` wordmark (Space Grotesk 700), repository `Select`, 32pt `SidebarMenuButton` rows with 16pt Lucide icons and a `Tooltip` while collapsed, `SidebarGroupLabel` group names, the waiting count on Board as a `SidebarMenuBadge`, and a footer with the operator status (icon and words), language and theme; switches cleanly between Overview, Development (`Board`, `Overview`, `Workflow`, `Antigravity ACP`), Architecture (`Architecture`, `Boundaries`), Workspace (`Worktrees`, `Docs`, `Agents`, `Sessions`), Automation & Health (`Automation`, `Health`, `Logs`, `Settings`, `Operator`).
+- Left Navigation Rail: the kit's `Sidebar` under the title bar, `256pt` expanded / `64pt` collapsed (Architecture starts collapsed; each scope's choice is kept on the device): carrot mark + `repo-harness` wordmark (Space Grotesk 700), repository `Select`, 32pt `SidebarMenuButton` rows with 16pt Lucide icons and a `Tooltip` while collapsed, `SidebarGroupLabel` group names, the waiting count on Progress as a `SidebarMenuBadge`, and a footer with the operator status (icon and words), language and theme; switches cleanly between Overview, Development (`Progress`, `Overview`, `Workflow`, `Antigravity ACP`), Architecture (`Architecture`, `Boundaries`), Workspace (`Worktrees`, `Docs`, `Agents`, `Sessions`), Automation & Health (`Automation`, `Health`, `Logs`, `Settings`, `Operator`).
 - Title bar: one full-width row (`TitleBar`, `52pt`) above the rail and the page. The window is opened with `titleBar: { style: "hidden", height: 52 }`, so the system centers the traffic lights in it; the sidebar toggle (ghost icon button, `panel-left`) sits right after them on the same center line, then the breadcrumb (aligned with the page's left edge while the rail is expanded), then the runtime status and the page actions at the right. The runtime status is one ghost button (status mark and `Runtime`); its `Popover` holds the observation details and, for an hc core below the floor, the repair commands.
 - Radii: `3px` (`xs`, micro tags), `5px` (`sm`, buttons/inputs), `8px` (`md`, nav rows/banners), `12px` (`lg`, cards/dialogs), `18px` (`xl`, hero containers), `full` (status dots/pills).
 
@@ -82,11 +82,11 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Refresh | `Button` `loading`: a `Spinner` replaces the icon while the reads run | The spinner stops turning |
 | Language and theme switch | Instant re-render of the copy and tokens | Identical |
 
-### Board motion inventory (`app/features/board/`: `BoardPage`, `BoardOffice`, `TaskDrawer`, `OfficeAdvisorDialog`, `OfficeSetupChecklist`)
+### Progress motion inventory (`app/features/board/`: `BoardPage`, `BoardOffice`, `TaskDrawer`, `OfficeAdvisorDialog`, `OfficeSetupChecklist`)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|
-| Office / List / Seats switch, board stage tabs | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
+| Office / List switch, board stage tabs | `TabsList` (`default`): the `nsh/base` indicator slides to the chosen tab; labels `motion.color` | The indicator snaps; `motion-reduce:transition-none` |
 | Parent, finding and in-flight row hover and press | `Item` `onPress`: `motion.color` wash (`hover:bg-accent/30`, `active:bg-accent/50`; dark `accent/50`, `accent`) | `motion-reduce:transition-none` |
 | Repository select | `Select` `motion.popup` fade and scale from `scale-95` | `motion-reduce:transition-none` |
 | Show more in flight, shipped today disclosure | Instant re-render of the rows; the chevron swaps `chevron-right` / `chevron-down` | Identical |
@@ -144,7 +144,7 @@ Every control is a component of the app's shadcn/ui kit (`app/ui/README.md`): sh
 | Mermaid and diagram images | Instant swap from the status text to the image; while an image is pending or stale, the diagram check re-polls every 5 s with no motion | Identical |
 | Theme switch in the docs preview | Mermaid redraws in the new appearance; instant swap | Identical |
 
-### Seats motion inventory (`app/features/board/SeatsPage.tsx`, #4110 batch b2b)
+### Seats motion inventory (`app/features/board/SeatsPage.tsx` on the Agents page, #4110 batch b2b)
 
 | State change | Tool and tokens | Reduced motion |
 |---|---|---|

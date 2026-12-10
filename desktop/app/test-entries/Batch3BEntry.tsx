@@ -615,7 +615,6 @@ function Batch3BTestRoot() {
               devActivity={SAMPLE_DEV_ACTIVITY}
               devActivityError={null}
               repositoriesError={null}
-              setupSnapshot={SAMPLE_SETUP}
               origin={null}
               refreshTick={0}
               onSelectRepo={() => {}}

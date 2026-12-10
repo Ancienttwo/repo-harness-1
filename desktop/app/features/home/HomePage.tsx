@@ -304,7 +304,7 @@ export function HomePage(props: HomePageProps) {
                           linked() ? itemOwner(executions(), linked()!) : null;
                         return (
                           <View class="py-2.5 flex-row flex-wrap items-center justify-between gap-3">
-                            <View class="flex-row items-start gap-2.5 flex-1 min-w-0">
+                            <View class="flex-row items-start gap-2.5 flex-1 min-w-60">
                               <View class="pt-0.5">
                                 <StatusMark tone="accent" />
                               </View>

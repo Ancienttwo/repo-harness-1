@@ -196,6 +196,12 @@ describe("workspace location round-trip and validation", () => {
     const ids: readonly string[] = WORKSPACES.map((entry) => entry.id);
     for (const removed of ["system", "tests"]) expect(ids).not.toContain(removed);
   });
+
+  test("falls back to DEFAULT_LOCATION for the removed seats tab of the Progress page", () => {
+    for (const fragment of ["#board/seats", "board/seats"]) {
+      expect(parseWorkspaceLocation(fragment)).toEqual(DEFAULT_LOCATION);
+    }
+  });
 });
 
 describe("desktop attention and diagnostics", () => {
@@ -245,7 +251,8 @@ describe("desktop attention and diagnostics", () => {
 
     expect(translate("en", "nav.worktrees")).toBe("Worktrees");
     expect(translate("zh", "nav.worktrees")).toBe("Worktree");
-    expect(translate("zh", "nav.board")).toBe("看板");
+    expect(translate("en", "nav.board")).toBe("Progress");
+    expect(translate("zh", "nav.board")).toBe("进度");
     expect(translate("en", "age.minutes", { count: 7 })).toBe("7m");
   });
 
@@ -305,7 +312,8 @@ describe("NSH desktop shell rendering", () => {
     expect(app.shows("id:header-runtime")).toBe(true);
     expect(app.shows("id:nav-item-system")).toBe(false);
     expect(app.shows("id:nav-item-tests")).toBe(false);
-    expect(app.texts()).toContain("Board");
+    expect(app.texts()).toContain("Progress");
+    expect(app.texts()).not.toContain("Board");
     expect(app.texts()).toContain("Office");
 
     await app.press("id:nav-item-worktrees");
@@ -641,6 +649,11 @@ describe("Batch 3B workspaces headless UI", () => {
     const app = await open("./test-entries/Batch3BEntry.tsx");
     await app.press("id:switch-board");
     expect(app.shows("id:board-page")).toBe(true);
+    expect(app.texts()).toContain(translate("en", "nav.board"));
+    expect(app.texts()).toContain(translate("en", "board.office.layout.office"));
+    expect(app.texts()).toContain(translate("en", "board.office.layout.list"));
+    expect(app.texts()).not.toContain(translate("en", "seats.title"));
+    expect(app.shows("id:seats-section")).toBe(false);
     expect(app.shows("id:board-parent-row-500")).toBe(true);
 
     await app.press("id:board-parent-row-500");

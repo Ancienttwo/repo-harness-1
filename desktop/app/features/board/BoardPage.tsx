@@ -5,6 +5,7 @@ import {
   boardLocation,
   boardPlace,
   boardRoom,
+  type BoardLayout,
   type BoardPlace,
   type WorkspaceLocation,
 } from "../../api/location";
@@ -27,7 +28,6 @@ import { isTaskMessagesTaskId } from "@rh/core/operator/task-messages";
 import type { BotAccessSnapshotV1 } from "@rh/core/operator/bot-access";
 import type { DevActivitySnapshotV2 } from "@rh/core/dev-activity/types";
 import type { OperatorRepositoryV1 } from "@rh/core/operator/repositories";
-import type { SetupSnapshotV2 } from "@rh/core/setup/types";
 import { t, type OperatorMessageKey } from "../../i18n";
 import { FONT_DISPLAY } from "../../theme/fonts";
 import { CommandLine } from "../../components/CommandLine";
@@ -62,7 +62,6 @@ import {
   type BadgeVariant,
   type StatusTone,
 } from "../../ui";
-import { createAgentsSettingsForm } from "../settings/settings-api";
 import { fetchBotAccess } from "../bots/bots-api";
 import {
   BOARD_CACHE_POLL_MS,
@@ -99,12 +98,6 @@ import {
   officeToolingFails,
   SKILL_UPDATE_COMMAND,
 } from "./OfficeSetupChecklist";
-import { createQuotaController } from "./quota-api";
-import {
-  createSeatOverridesController,
-  createSeatsSettingsForm,
-} from "./seats-api";
-import { SeatsSection } from "./SeatsPage";
 import { TaskDrawer } from "./TaskDrawer";
 
 const INFLIGHT_PREVIEW = 4;
@@ -170,7 +163,6 @@ export interface BoardPageProps {
   readonly devActivity: DevActivitySnapshotV2 | null;
   readonly devActivityError: string | null;
   readonly repositoriesError: string | null;
-  readonly setupSnapshot: SetupSnapshotV2 | null;
   readonly origin: string | null;
   readonly refreshTick: number;
   readonly onSelectRepo: (id: string) => void;
@@ -209,9 +201,7 @@ export function BoardPage(props: BoardPageProps) {
   } | null>(null);
   const botAccess = signal<BotAccessSnapshotV1 | null>(props.initialBotAccess ?? null);
   const botAccessReason = signal<string | null>(null);
-  const dummySharedSaves = signal(0);
 
-  const isSeatsSubpage = computed(() => props.locationItem === "seats");
   const layout = computed(() => boardLayout(props.locationItem));
   const place = computed<BoardPlace | null>(() => boardPlace(props.locationItem));
   const room = computed<string | null>(() => boardRoom(props.locationItem));
@@ -234,7 +224,7 @@ export function BoardPage(props: BoardPageProps) {
     const o = props.origin;
     const rid = activeRepoId();
     const _tick = props.refreshTick;
-    if (isSeatsSubpage() || !o || !rid || (props.initialParents && props.initialSeats)) {
+    if (!o || !rid || (props.initialParents && props.initialSeats)) {
       return;
     }
     const ctrl = new AbortController();
@@ -291,7 +281,7 @@ export function BoardPage(props: BoardPageProps) {
     const o = props.origin;
     const sub = activeBoardTarget();
     const _tick = props.refreshTick;
-    if (isSeatsSubpage() || !o || !sub || props.initialBoard) return;
+    if (!o || !sub || props.initialBoard) return;
     const key = `${sub.repository_id}#${sub.parent}`;
     const ctrl = new AbortController();
     const run = () => {
@@ -394,30 +384,6 @@ export function BoardPage(props: BoardPageProps) {
     return () => ctrl.abort();
   });
 
-  // Seats subpage controllers (enabled only when #board/seats is active)
-  const agentsForm = createAgentsSettingsForm(
-    () => props.origin,
-    () => props.refreshTick,
-    dummySharedSaves,
-    isSeatsSubpage,
-  );
-  const seatsForm = createSeatsSettingsForm(
-    () => props.origin,
-    () => props.refreshTick,
-    agentsForm.saves,
-    isSeatsSubpage,
-  );
-  const seatOverrides = createSeatOverridesController(
-    () => props.origin,
-    () => props.refreshTick,
-    () => seatsForm.saves() + agentsForm.saves(),
-    isSeatsSubpage,
-  );
-  const quota = createQuotaController(
-    () => props.origin,
-    () => (isSeatsSubpage() && props.origin ? `${props.origin}:${props.refreshTick}` : null),
-  );
-
   const seatsUnavailable = computed<BoardParentsReason | null>(() => {
     const s = curSeats();
     return s?.state === "unavailable" ? s.reason : null;
@@ -444,14 +410,7 @@ export function BoardPage(props: BoardPageProps) {
   });
 
   const now = () => Date.now();
-  const modeTab = computed<"office" | "list" | "seats">(() =>
-    isSeatsSubpage() ? "seats" : layout() === "office" ? "office" : "list",
-  );
-  const handleModeSwitch = (next: "office" | "list" | "seats") => {
-    if (next === "seats") {
-      props.onOpen({ workspace: "board", module: null, item: "seats" });
-      return;
-    }
+  const handleLayoutSwitch = (next: BoardLayout) => {
     const p = place();
     if (p) {
       props.onOpen(boardLocation({ ...p, layout: next }));
@@ -467,28 +426,17 @@ export function BoardPage(props: BoardPageProps) {
           <Text class="text-xl font-semibold text-foreground" style={{ fontFamily: FONT_DISPLAY }}>
             {t("nav.board")}
           </Text>
-          <Tabs value={modeTab()} onValueChange={(next) => handleModeSwitch(next as "office" | "list" | "seats")}>
+          <Tabs value={layout()} onValueChange={(next) => handleLayoutSwitch(next as BoardLayout)}>
             <TabsList>
               <TabsTrigger value="office">{t("board.office.layout.office")}</TabsTrigger>
               <TabsTrigger value="list">{t("board.office.layout.list")}</TabsTrigger>
-              <TabsTrigger value="seats">{t("seats.title")}</TabsTrigger>
             </TabsList>
           </Tabs>
         </View>
         <ItemSeparator />
       </View>
 
-      <If when={isSeatsSubpage()}>
-        <SeatsSection
-          form={seatsForm}
-          overrides={seatOverrides}
-          agents={agentsForm}
-          setup={props.setupSnapshot}
-          quota={quota}
-        />
-      </If>
-
-      <If when={!isSeatsSubpage() && layout() === "office"}>
+      <If when={layout() === "office"}>
         <If
           when={room()}
           else={
@@ -631,7 +579,7 @@ export function BoardPage(props: BoardPageProps) {
         </If>
       </If>
 
-      <If when={!isSeatsSubpage() && layout() === "list" && place() === null}>
+      <If when={layout() === "list" && place() === null}>
         <View class="gap-4">
           <View class="flex-row flex-wrap items-center justify-between gap-3">
             <Text class="text-lg font-semibold text-foreground">{t("board.subject.title")}</Text>
@@ -755,7 +703,7 @@ export function BoardPage(props: BoardPageProps) {
         </View>
       </If>
 
-      <If when={!isSeatsSubpage() && layout() === "list" && place() !== null}>
+      <If when={layout() === "list" && place() !== null}>
         <If
           when={activeBoard() && activeAttention()}
           else={
