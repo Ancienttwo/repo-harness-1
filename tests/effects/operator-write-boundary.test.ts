@@ -34,7 +34,7 @@ import {
   OPERATOR_SETTINGS_SEAT_OVERRIDES_REVOKE_ROUTE,
   OPERATOR_SETTINGS_SEAT_OVERRIDES_ROUTE,
 } from '../../src/effects/operator/seats-settings-route';
-import { OPERATOR_QUOTA_PATH } from '../../src/core/board/quota';
+import { OPERATOR_QUOTA_PATH } from '../../src/core/board/seats-dispatch/quota';
 import { OPERATOR_WORKTREES_CLEANUP_ROUTE } from '../../src/effects/operator/worktree-cleanup';
 import { OPERATOR_WORKTREES_CLEANUP_INVESTIGATION_ROUTE, OPERATOR_WORKTREES_CLEANUP_INVESTIGATION_STATUS_ROUTE } from '../../src/effects/operator/worktree-cleanup-investigation';
 import { OPERATOR_ADVISOR_BOSS_COMMANDS_ROUTE, OPERATOR_ADVISOR_MESSAGES_ROUTE, OPERATOR_ADVISOR_TRANSCRIPT_PATH } from '../../src/effects/operator/advisor-seat-route';

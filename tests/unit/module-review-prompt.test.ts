@@ -10,7 +10,7 @@ import { sha256Hex } from '../../src/core/evidence/sha256';
 import type { JsonValue } from '../../src/core/evidence/types';
 import { canonicalize } from '../../src/core/evidence/canonical-json';
 import { redactMcpText } from '../../src/cli/mcp/redaction';
-import { extractIssueReviewSections, redactReviewInputText, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/review';
+import { extractIssueReviewSections, redactReviewInputText, renderReviewInputDocument, reviewInputRelativePath, reviewPacket } from '../../src/core/board/acceptance-gate/review';
 import { containsSecret, replaceSecrets } from '../../src/core/security/secret-patterns';
 import { applyRedactionSpans } from '../../src/core/security/secret-text-utils';
 import { MODULE_DOC, MODULE_FLOW, MODULE_ID, MODULE_NODE, fixtureCommit, fixtureGit, fixtureWrite, fixtureYaml, moduleRepository, projectionCheckResult } from '../helpers/module-repository';

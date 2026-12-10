@@ -1,11 +1,11 @@
-import type { BoardItemV1, BoardPullRequestV1, BoardV1 } from '../../core/board/board';
+import type { BoardItemV1, BoardPullRequestV1, BoardV1 } from '../../core/board/board-snapshot/board';
 import { BoardSourceError, field, issueClaim, type BoardParentReadV1 } from '../../core/board/source';
 import type { RuleOrchestrationV1, RuleStatusV1, RuleTaskV1 } from '../../core/ci/rule-candidates';
 import { RULES_PARENT_MARKER } from '../../core/ci/rule-prompt';
 import { isRecord } from '../../core/evidence/is-record';
 import { collectBoard, type BoardCollectInput } from '../board/collect';
 import { BoardCollectError, readGhJson, runGh } from '../board/collect-gh';
-import { readParent } from '../board/collect-parent';
+import { readParent } from '../board/board-snapshot/collect-parent';
 import { promptMarker } from './promote';
 
 interface TaskIssue {

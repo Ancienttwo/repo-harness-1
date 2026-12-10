@@ -1,11 +1,11 @@
 import { planIssues, planOrderIssues, planOrderUnits } from './plan-block';
-import { boardMergeDecisions, planSkipReason, prHasCommentHold } from './merge';
-import type { BoardItemV1, BoardPullRequestV1, BoardSeatProbeV1, BoardTerminalV1, BoardV1 } from './board';
-import { ADVISOR_SEAT } from './advisor-seat';
-import { moduleOf } from './cluster';
-import { hcStatusClass, liveSeats, seatItem, seatPullRequest } from './desk';
-import { branchPullRequests } from './pull-requests';
-import { pathHazardHits, pathHighHits } from './hazards';
+import { boardMergeDecisions, planSkipReason, prHasCommentHold } from './acceptance-gate/merge';
+import type { BoardItemV1, BoardPullRequestV1, BoardSeatProbeV1, BoardTerminalV1, BoardV1 } from './board-snapshot/board';
+import { ADVISOR_SEAT } from './seats-dispatch/advisor-seat';
+import { moduleOf } from './seats-dispatch/cluster';
+import { hcStatusClass, liveSeats, seatItem, seatPullRequest } from './seats-dispatch/desk';
+import { branchPullRequests } from './board-snapshot/pull-requests';
+import { pathHazardHits, pathHighHits } from './acceptance-gate/hazards';
 import { compareHcVersions } from '../terminal/herdr-pin';
 import { SEAT_IDS, isReviewSeat, isWorkerSeat } from './seats-settings';
 

@@ -14,12 +14,12 @@ import {
   SEAT_RESET_TRANSCRIPT_BYTES,
   seatResetDirectory, seatResetIdentity, seatResetReason, workerMeterDirectory, workerMeterIdentity,
   type ResetSeat, type SeatResetIdentity, type WorkerMeterIdentity,
-} from '../../core/board/seat-reset';
+} from '../../core/board/seats-dispatch/seat-reset';
 import type { WorkerSeatId } from '../../core/board/seats-settings';
 import {
   readSeatSession, readTranscriptBytes, seatResetRequestState, writeSeatResetRequest,
   type SeatSessionRecord,
-} from '../../effects/board/seat-reset';
+} from '../../effects/board/seats-dispatch/seat-reset';
 
 const MIB = 1024 * 1024;
 
