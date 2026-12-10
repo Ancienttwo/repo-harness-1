@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { ageWords } from "../../api/reads";
 import { NOTIFY_CHANNELS, NOTIFY_INSTALL_COMMAND, NOTIFY_START_COMMAND } from "@rh/core/decision/notify-relay-record";
 import type {
@@ -9,7 +9,6 @@ import type {
 } from "@rh/core/operator/bot-access";
 import type { NotifyDeliveryState } from "@rh/core/operator/notify-status";
 import { t } from "../../i18n";
-import { FONT_DISPLAY } from "../../theme/fonts";
 import {
   Alert,
   AlertDescription,
@@ -223,13 +222,14 @@ function HcOkView(props: { readonly hc: Extract<BotAccessSnapshotV1["hc"], { sta
   );
 }
 
-export interface BotsPageProps {
+export interface BotAccessSectionProps {
   readonly origin: string | null;
   readonly refreshTick: number;
   readonly initialAccess?: BotAccessSnapshotV1;
 }
 
-export function BotsPage(props: BotsPageProps) {
+/** MCP access, notify delivery and hc health from the read-only Bot access snapshot. */
+export function BotAccessSection(props: BotAccessSectionProps) {
   const accessState = signal<
     | { readonly kind: "loading" }
     | { readonly kind: "unavailable"; readonly reason: BotAccessReason }
@@ -279,14 +279,7 @@ export function BotsPage(props: BotsPageProps) {
   });
 
   return (
-    <Scroll testID="bots-page" class="flex-1 bg-background" contentClass="px-8 pt-6 pb-12 gap-6 max-w-6xl">
-      <View class="gap-4">
-        <Text role="header" class="text-xl font-semibold text-strong" style={{ fontFamily: FONT_DISPLAY }}>
-          {t("nav.bots")}
-        </Text>
-        <Separator />
-      </View>
-
+    <View testID="bot-access-section" class="gap-4">
       <If when={pendingAccess()}>
         <Spinner label={t("bots.pending.title")} />
       </If>
@@ -541,6 +534,6 @@ export function BotsPage(props: BotsPageProps) {
           </View>
         )}
       </If>
-    </Scroll>
+    </View>
   );
 }

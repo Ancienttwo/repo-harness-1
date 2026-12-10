@@ -14,16 +14,14 @@ import type { QuotaReport } from "@rh/core/board/quota";
 import type { BoardV1 } from "@rh/core/board/board";
 import type { BoardParentsV1, BoardSeatsV1 } from "@rh/core/board/parents";
 import { Button } from "../ui";
-import { AntigravityAcpPage } from "../features/antigravity-acp/AntigravityAcpPage";
 import { BoardPage } from "../features/board/BoardPage";
+import { EnvironmentPage } from "../features/environment/EnvironmentPage";
 import { createQuotaController } from "../features/board/quota-api";
 import {
   createSeatOverridesController,
   createSeatsSettingsForm,
 } from "../features/board/seats-api";
-import { BotsPage } from "../features/bots/BotsPage";
 import { createAgentsSettingsForm } from "../features/settings/settings-api";
-import { AgentsPage, HooksPage, SkillsPage } from "../features/setup/SetupPages";
 
 const REPO_ID = "repo_0123456789abcdef";
 
@@ -246,7 +244,15 @@ const SAMPLE_OVERRIDES: SeatOverridesResponseV1 = {
   protocol: 1,
   kind: "operator_seat_overrides",
   config_revision: "absent",
-  overrides: {},
+  overrides: {
+    advisor: {
+      runtime: "claude",
+      model: "opus",
+      effort: "high",
+      authorized_at: "2026-12-04T09:00:00.000Z",
+      instruction: "Use Opus for advice this week",
+    },
+  },
 };
 
 const SAMPLE_QUOTA: QuotaReport = {
@@ -469,10 +475,10 @@ const SAMPLE_BOARD: BoardV1 = {
   tooling: { hc: { status: "unavailable", reason: "hc_missing" }, herdr_app: { status: "not_pinned" } },
 };
 
-type Tab = "agents" | "skills" | "hooks" | "acp" | "bots" | "board";
+type Tab = "environment" | "board";
 
 function Batch3BTestRoot() {
-  const tab = signal<Tab>("agents");
+  const tab = signal<Tab>("environment");
   const setupReady = signal(false);
   const boardItem = signal<string | null>(null);
   const seatsUnavailable = signal(false);
@@ -515,11 +521,7 @@ function Batch3BTestRoot() {
     <Window id="main" title="Batch 3B Test" titleBar={{ style: "hidden" }}>
       <View class="flex-1 bg-background">
         <View class="flex-row flex-wrap gap-2 p-2 border-b border-hairline">
-          <Button testID="switch-agents" variant="outline" size="sm" onPress={() => tab.set("agents")}>Agents</Button>
-          <Button testID="switch-skills" variant="outline" size="sm" onPress={() => tab.set("skills")}>Skills</Button>
-          <Button testID="switch-hooks" variant="outline" size="sm" onPress={() => tab.set("hooks")}>Hooks</Button>
-          <Button testID="switch-acp" variant="outline" size="sm" onPress={() => tab.set("acp")}>ACP</Button>
-          <Button testID="switch-bots" variant="outline" size="sm" onPress={() => tab.set("bots")}>Bots</Button>
+          <Button testID="switch-environment" variant="outline" size="sm" onPress={() => tab.set("environment")}>Environment</Button>
           <Button testID="switch-board" variant="outline" size="sm" onPress={() => tab.set("board")}>Board</Button>
           <Button
             testID="toggle-seats-unavailable"
@@ -548,50 +550,21 @@ function Batch3BTestRoot() {
         </View>
 
         <View class="flex-1">
-          <If when={tab() === "agents"}>
-            <AgentsPage
+          <If when={tab() === "environment"}>
+            <EnvironmentPage
               snapshot={setupReady() ? SAMPLE_SETUP : null}
               loading={!setupReady()}
               failedReason={null}
               refreshFailed={false}
               origin={null}
               refreshTick={0}
-              onOpen={handleOpen}
               agentsForm={agentsForm}
               seatsForm={seatsForm}
               seatOverrides={seatOverrides}
               quota={quota}
               initialReportingHosts={[{ host: "claude", state: "configured", preset: "follow" }]}
-            />
-          </If>
-
-          <If when={tab() === "skills"}>
-            <SkillsPage
-              snapshot={SAMPLE_SETUP}
-              loading={false}
-              failedReason={null}
-              refreshFailed={false}
-            />
-          </If>
-
-          <If when={tab() === "hooks"}>
-            <HooksPage
-              snapshot={SAMPLE_SETUP}
-              loading={false}
-              failedReason={null}
-              refreshFailed={false}
-            />
-          </If>
-
-          <If when={tab() === "acp"}>
-            <AntigravityAcpPage origin={null} refreshTick={0} initialStatus={SAMPLE_ACP} />
-          </If>
-
-          <If when={tab() === "bots"}>
-            <BotsPage
-              origin={null}
-              refreshTick={0}
-              initialAccess={SAMPLE_BOT_ACCESS}
+              initialAcpStatus={SAMPLE_ACP}
+              initialBotAccess={SAMPLE_BOT_ACCESS}
             />
           </If>
 
