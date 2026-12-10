@@ -8,7 +8,6 @@ import type { BoardParentsV1, BoardSeatsV1 } from "@rh/core/board/parents";
 import type { ArchitectureRefactorDecisionsV1 } from "@rh/core/operator/architecture";
 import type { ArchitectureMapV1 } from "@rh/core/operator/architecture-map";
 import type { ModuleDetailV1, ModuleIndexV1 } from "@rh/core/architecture/module-view";
-import type { ModuleReviewPromptV1 } from "@rh/core/review/module-review-prompt";
 import { docsLines, type DocsFileV1, type DocsTreeV1 } from "@rh/core/operator/docs";
 import { ArchitectureWorkspace } from "../features/architecture/ArchitectureWorkspace";
 import type { Timeline } from "../features/architecture/ArchitectureHistory";
@@ -352,7 +351,7 @@ const SAMPLE_MAP: ArchitectureMapV1 = {
   flows: [
     {
       id: "flow.dispatch",
-      capability: "capability.core.board",
+      capability: "capability.core.operator",
       name: "Dispatch Issue",
       applicability: "required",
       participants: [
@@ -449,28 +448,6 @@ const SAMPLE_DETAIL: ModuleDetailV1 = {
   section3: "Section 3 specification body.",
   linked_docs: [{ path: "docs/README.md", kind: "contract", status: "accepted" }],
   state: { model_valid: "valid", generated_summary: "fresh", section3: "present" },
-};
-
-const SAMPLE_PROMPT: ModuleReviewPromptV1 = {
-  schema_version: "repo-harness.module-review-prompt.v1",
-  prompt_version: "1",
-  package_version: "0.2.0",
-  repository_id: REPO_ID,
-  capability_id: "capability.core.operator",
-  commit: COMMIT_A,
-  mode: "module",
-  base: null,
-  head: null,
-  worktree_dirty_paths: [],
-  dirty_content_sha256: null,
-  model_sha256: "d".repeat(64),
-  doc_sha256: null,
-  sources: [],
-  budget: { input_cap_bytes: 65536, used_bytes: 1024, incomplete: false, omitted_sections: [] },
-  shard: { index: 1, count: 1, bytes: 1024 },
-  full_prompt_sha256: "e".repeat(64),
-  prompt: "Review capability.core.operator contracts.",
-  digest: "f".repeat(64),
 };
 
 const SAMPLE_REFACTOR: ArchitectureRefactorDecisionsV1 = {
@@ -671,7 +648,6 @@ function Batch3CTestRoot() {
           initialDetail={SAMPLE_DETAIL}
           initialRefactor={SAMPLE_REFACTOR}
           initialHistory={SAMPLE_TIMELINE}
-          initialPrompt={SAMPLE_PROMPT}
         />
       </If>
 
@@ -683,7 +659,8 @@ function Batch3CTestRoot() {
           moduleId={null}
           onModule={() => {}}
           refreshGeneration={0}
-          initialView="refactor"
+          initialMap={SAMPLE_MAP}
+          initialLayer="decisions"
           readConditional={readRefactorLater}
         />
       </If>
