@@ -340,7 +340,8 @@ describe("NSH desktop shell rendering", () => {
   });
 
   test("renders shell, navigates across workspaces, and switches locale/theme", async () => {
-    const app = await open("./test-entries/ReadyShell.tsx");
+    // The window's minimum size (nsh.json `window.minSize`): the narrowest title bar the console has.
+    const app = await open("./test-entries/ReadyShell.tsx", { width: 920, height: 620 });
     expect(app.shows("id:console-shell")).toBe(true);
     expect(app.shows("id:header-runtime")).toBe(true);
     expect(app.shows("id:nav-item-system")).toBe(false);
@@ -380,11 +381,8 @@ describe("NSH desktop shell rendering", () => {
     const frames = {
       shell: app.layout("id:console-shell"),
       switcher: app.layout("id:header-repo-switcher"),
-      switcherPopover: app.layout("id:header-repo-popover"),
       title: app.layout("id:header-workspace-title"),
       runtime: app.layout("id:header-runtime"),
-      runtimePopover: app.layout("id:header-runtime-popover"),
-      refresh: app.layout("id:header-refresh"),
     };
     type Frame = { x: number; width: number } | null;
     const switcher = frames.switcher as Frame;
